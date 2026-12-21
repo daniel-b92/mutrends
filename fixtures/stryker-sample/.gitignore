@@ -1,0 +1,5 @@
+# Output of running StrykerJS in this folder; the committed fixtures are reports/*.json
+node_modules/
+.stryker-tmp/
+reports/mutation/
+reports/stryker-incremental.json

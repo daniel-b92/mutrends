@@ -155,7 +155,7 @@ pub struct Location {
 
 /// Line and column, both starting at 1.
 ///
-/// The schema does not say in which unit columns are counted.
+/// The schema does not say in which unit columns are counted, see [`crate::locate`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 pub struct Position {
     pub line: NonZeroU32,

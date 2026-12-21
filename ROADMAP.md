@@ -171,22 +171,49 @@ decide which results were actually re-tested in this run.
 
 ## Phase 1 – Ingest + fingerprint (StrykerJS)
 
-**Tasks**
-- [ ] `mutrends ingest <report> --engine <name> --base <ref>` (explicit ingest)
-- [ ] Capture run metadata (commit, branch, dirty flag, engine, mode, scope, origin, duration)
-- [ ] Local archive backend (`.mutrends/archive/`), append-only, gzipped raw reports
-- [ ] `mutrends rebuild`: recreate SQLite entirely from the archive
-- [ ] Mark dirty-tree runs as ephemeral
-- [ ] Check how StrykerJS incremental reports mark reused results (see "Trap – reused results")
-- [ ] Parse mutation-testing-elements JSON with `serde` (handle schema versions)
-- [ ] Re-parse each file's `source` with tree-sitter (JS/TS), locate the mutated node
-- [ ] Compute stable fingerprints (incl. fuzzy fallback)
-- [ ] SQLite schema: runs, commits, mutants (by fingerprint), results per run
-- [ ] Record git context per run (commit, branch, changed files) via `gix`
-- [ ] Implement the current-state merge for partial (diff/incremental) runs
-- [ ] **ID stability test:** run StrykerJS at 10–20 consecutive commits of a real repo
+**Tasks** – each one is a separate PR. Fingerprinting and the stability test come before any
+storage work, because stable IDs are the riskiest assumption and testing them needs neither the
+archive nor SQLite.
+
+**A: Prove the IDs are stable**
+- [ ] **1. Fixtures and incremental check:** small JS/TS sample project with real full and
+      incremental StrykerJS reports; document how incremental reports mark reused results
+      (see "Trap – reused results")
+- [ ] **2. Report parsing:** parse mutation-testing-elements JSON with `serde` (handle schema
+      versions and missing optional fields) – *needs 1*
+- [ ] **3. Locate mutants:** re-parse each file's `source` with tree-sitter (JS/TS), map the
+      location to the mutated node and its enclosing function – *needs 2*
+  - Check the column units: tree-sitter counts bytes, StrykerJS probably UTF-16 code units.
+    Test with non-ASCII characters before the mutant on the same line.
+- [ ] **4. Fingerprints:** compute stable IDs, incl. fuzzy fallback – *needs 3*
+  - Identical mutants in the same function must not share an ID
+    (e.g. add an occurrence index within the function).
+- [ ] **5. ID stability test:** run StrykerJS at 10–20 consecutive commits of a real repo
       and measure how many mutants are matched across commits
-      (line insertions, renames, moved functions)
+      (line insertions, renames, moved functions) – *needs 4*
+
+**Checkpoint:** if the match rate is poor, fix the fingerprints before building on them.
+
+**B: Store runs**
+- [ ] **6. Git context:** capture commit, parent(s), branch and dirty flag via `gix`
+- [ ] **7. Local archive backend** (`.mutrends/archive/`): run metadata format, gzipped raw
+      reports, append-only
+- [ ] **8. `mutrends ingest <report> --engine <name>`:** explicit ingest incl. engine, mode, origin
+      and duration; mark dirty-tree runs as ephemeral; print a short summary – *needs 2, 6, 7*
+- [ ] **9. SQLite schema and `mutrends rebuild`:** runs, commits, mutants (by fingerprint) and
+      results per run, recreated entirely from the archive; print a short summary – *needs 4, 8*
+
+**C: Handle partial runs**
+- [ ] **10. Run scope:** `--base <ref>` → changed files and line ranges; tell fresh results from
+      reused ones – *needs 1, 8*
+- [ ] **11. Current-state merge** for partial (diff/incremental) runs: last known status and last
+      tested commit per mutant – *needs 9, 10*
+- [ ] **12. Retire mutants** whose code is gone or changed according to git – *needs 11*
+
+Tasks 6 and 7 don't depend on group A and can be done in parallel.
+
+**Known limitation:** the file path is part of both the ID and the fuzzy match, so renaming a file
+loses its mutants' history. Follow-up: use git rename detection.
 
 **Crates:** `serde`, `serde_json`, `tree-sitter`, `tree-sitter-javascript`,
 `tree-sitter-typescript`, `rusqlite`, `gix`, `clap`, `anyhow`/`thiserror`, `sha2` or `blake3`

@@ -182,7 +182,7 @@ archive nor SQLite.
 - [x] **1. Fixtures and incremental check:** small JS/TS sample project with real full and
       incremental StrykerJS reports; document how incremental reports mark reused results
       (see "Trap – reused results")
-- [ ] **2. Report parsing:** parse mutation-testing-elements JSON with `serde` (handle schema
+- [x] **2. Report parsing:** parse mutation-testing-elements JSON with `serde` (handle schema
       versions and missing optional fields) – *needs 1*
 - [ ] **3. Locate mutants:** re-parse each file's `source` with tree-sitter (JS/TS), map the
       location to the mutated node and its enclosing function – *needs 2*

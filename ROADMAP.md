@@ -1,0 +1,305 @@
+# Mutation History in Rust – Roadmap
+
+A tool-agnostic **history and analytics layer for mutation testing**, built as a Rust learning project.
+Existing engines (StrykerJS, irradiate, …) generate and run the mutants. This project ingests their
+reports, gives every mutant a stable identity across runs, stores the history in SQLite, and turns it
+into insights that no existing tool provides: test regressions, flaky mutants, survivor age,
+kill matrices and risk hotspots.
+
+**Pitch:** *Mutation testing with memory.*
+
+**Guiding principle:** Four phases, strictly one after another. Each phase must be
+usable on its own before the next one starts.
+
+---
+
+## Why this project (the gap)
+
+- Existing tools already cover the engine side well: diff-based runs, incremental runs,
+  tree-sitter-based multi-language mutation, editor plugins.
+- What they don't do: treat mutants as things **with a history**. A run is a snapshot;
+  nothing tracks how individual mutants evolve across commits.
+- Because many tools write the same report format (mutation-testing-elements), a history layer
+  can work for **any language and any engine** that supports it.
+
+---
+
+## Architecture
+
+```
+Mutation engines (existing tools)
+  StrykerJS (JS/TS) · irradiate (Python) · Stryker.NET · PIT · …
+        │  write mutation-testing-elements JSON
+        ▼
+Ingest (Rust)  ◄── via `mutrends run -- <engine cmd>` or `mutrends ingest <report>`
+  capture run metadata → archive raw report → re-parse source with tree-sitter
+  → compute stable fingerprint
+        │
+        ▼
+Report archive (source of truth, append-only)
+  local dir · `mutation-history` git branch · CI artifact
+        │  `mutrends rebuild`
+        ▼
+SQLite (derived cache) ◄──── git (gix): commits, changed files, churn
+        │
+        ▼
+Analytics (Rust library)
+  lifecycle · regressions · flakiness · kill matrix · hotspots
+        │
+        ▼
+Surfaces: CLI (--json) · PR comments · editor (later)
+```
+
+- **Ingest** knows report formats, never runs tests.
+- **Fingerprinting** is done by this project, never taken from the engine.
+- **Analytics** is a library crate with no CLI or output-formatting logic.
+- **CLI** is a thin layer (arguments, output). Surfaces talk to the CLI only (`--json`).
+
+Suggested workspace layout:
+
+```
+crates/
+  ingest/        # report parsing (serde), run metadata, source re-parsing, fingerprinting
+  archive/       # append-only raw report storage (local dir, git branch)
+  store/         # SQLite cache schema + queries (rusqlite), rebuild from archive
+  analytics/     # statistics, trends, comparisons
+  cli/           # binary
+  revert-runner/ # (phase 4) small own engine for revert mutants
+```
+
+---
+
+## Key decisions (settle in phase 1 – expensive to change later)
+
+### 1. Own stable mutant IDs – never trust the engine's IDs
+Engine IDs are not stable: Stryker reassigns its IDs between runs, and Python tools use
+positional names (e.g. `module.x_func__irradiate_1`) that shift when a mutant is added above.
+
+The report contains each file's full source plus every mutant's location, mutator name and
+replacement. So the fingerprint is computed here:
+
+ID = hash of
+- file path
+- enclosing function/method (name, found via tree-sitter)
+- node type (tree-sitter)
+- mutation kind (mutator name + replacement)
+- original text of the node
+
+Plus a **fuzzy fallback match** (all fields except the enclosing function name) so that
+renaming a function doesn't break the history of every mutant inside it.
+
+### 2. Input format: mutation-testing-elements JSON
+The Stryker report schema. Supported natively by StrykerJS, Stryker.NET, Stryker4s,
+irradiate and others; adapters exist for further tools (e.g. cosmic-ray).
+Optional fields (`coveredBy`, `killedBy`) vary by tool – every statistic must degrade
+gracefully when they are missing.
+
+### 3. Partial runs: a "current state" model
+In diff mode a report only covers changed code. A mutant missing from a report means
+**"not tested this run"**, not "deleted". Rules:
+- A mutant is only retired when git shows its code is actually gone or changed.
+- Every mutant has a *last known status* plus *last tested at commit*.
+- Status counts and scores are always computed from the merged current state,
+  never from a single partial report.
+
+### 4. Raw reports are the source of truth – SQLite is only a cache
+Every ingested report is stored unchanged (gzipped) together with its run metadata, append-only.
+The SQLite database is derived from that archive and can be rebuilt at any time (`mutrends rebuild`).
+- Merging local and CI history = pull the archive, rebuild.
+- Schema changes need no migrations – just rebuild.
+- Bugs in the fingerprint logic can be fixed retroactively by recomputing IDs from the original data.
+
+---
+
+## Ingestion & storage
+
+### How data gets in
+Users only ever hand over the engine's report file; everything else is collected by this tool.
+
+**Wrapper mode** (best experience) – the tool runs the engine itself:
+```
+mutrends run -- npx stryker run --incremental
+```
+- Records git context before the run, finds the report afterwards via an **engine preset**
+  (e.g. `stryker → reports/mutation/mutation.json`), then ingests it.
+- Sees the engine arguments, so it knows the run's **scope** (which files/lines were mutated).
+
+**Explicit ingest** (most flexible) – engine runs as usual, then:
+```
+npx stryker run
+mutrends ingest reports/mutation/mutation.json --engine stryker --base main
+```
+- For CI pipelines and engines without a preset.
+- `--base <ref>` defines the diff the run covered (the report alone doesn't reliably say what was in scope).
+
+**CI step** – explicit ingest packaged as a GitHub Action / script:
+engine run → `mutrends ingest` → push to archive → optional PR comment.
+The most important channel: clean commits, regular runs, real history.
+
+### What is stored per run
+- The raw report (unchanged, gzipped)
+- Commit SHA, parent(s), branch, dirty-working-tree flag
+- Engine name + version, mode (full / diff / incremental)
+- Scope: files and line ranges actually mutated
+- Origin (CI vs. local), start time, duration
+
+**Trap – reused results:** in incremental mode an engine may copy earlier results into the new
+report. These must not count as fresh observations, or flakiness and regression detection get
+polluted. Check whether the engine marks reused results; if not, rely on the recorded scope to
+decide which results were actually re-tested in this run.
+
+### Where the history lives
+| Backend | Use case | Notes |
+|---------|----------|-------|
+| Local dir (`.mutrends/archive/`) | Single developer, phase 1 | Simplest; gitignored |
+| `mutation-history` git branch | Shared history across team + CI | Like `gh-pages`; one file per run, append-only |
+| git notes (`refs/notes/mutation`) | Optional alternative | Attached directly to commits; less familiar to users |
+| CI artifact / cache | CI-only setups | Needs a restore step before each run |
+
+**Local runs on a dirty working tree** are stored as **ephemeral**: visible in the local view
+("did my new test kill it?"), never pushed to the shared history, since they belong to no commit.
+
+### A typical week, end to end
+1. CI runs `mutrends run -- npx stryker run` on every push to `main` and appends the report
+   to the `mutation-history` branch.
+2. On each PR, CI runs in diff mode against `main`, ingests the result and comments:
+   "2 new survivors, 1 test regression in `pricing.ts`".
+3. A developer runs `mutrends sync` (pull the branch, rebuild SQLite), then
+   `mutrends show survivors --age` to see the oldest survivors in their module.
+
+---
+
+## Phase 1 – Ingest + fingerprint (StrykerJS)
+
+**Tasks**
+- [ ] `mutrends ingest <report> --engine <name> --base <ref>` (explicit ingest)
+- [ ] Capture run metadata (commit, branch, dirty flag, engine, mode, scope, origin, duration)
+- [ ] Local archive backend (`.mutrends/archive/`), append-only, gzipped raw reports
+- [ ] `mutrends rebuild`: recreate SQLite entirely from the archive
+- [ ] Mark dirty-tree runs as ephemeral
+- [ ] Check how StrykerJS incremental reports mark reused results (see "Trap – reused results")
+- [ ] Parse mutation-testing-elements JSON with `serde` (handle schema versions)
+- [ ] Re-parse each file's `source` with tree-sitter (JS/TS), locate the mutated node
+- [ ] Compute stable fingerprints (incl. fuzzy fallback)
+- [ ] SQLite schema: runs, commits, mutants (by fingerprint), results per run
+- [ ] Record git context per run (commit, branch, changed files) via `gix`
+- [ ] Implement the current-state merge for partial (diff/incremental) runs
+- [ ] **ID stability test:** run StrykerJS at 10–20 consecutive commits of a real repo
+      and measure how many mutants are matched across commits
+      (line insertions, renames, moved functions)
+
+**Crates:** `serde`, `serde_json`, `tree-sitter`, `tree-sitter-javascript`,
+`tree-sitter-typescript`, `rusqlite`, `gix`, `clap`, `anyhow`/`thiserror`, `sha2` or `blake3`
+
+**Done when:** the same mutant is reliably recognized across real commits, and the
+stability test reports a match rate you trust.
+
+---
+
+## Phase 2 – Second source: Python (irradiate)
+
+**Tasks**
+- [ ] Validate irradiate on a real Python project first (maturity, report completeness,
+      `--diff main` behavior)
+- [ ] Add `tree-sitter-python`, define a small per-language trait
+      (how to find the enclosing function, how to map a location to a node)
+- [ ] Ingest irradiate reports without changing the ingest core
+- [ ] Wrapper mode `mutrends run -- <engine cmd>` with engine presets
+      (StrykerJS, irradiate: report path, scope from arguments)
+- [ ] Fallback if irradiate doesn't work out: cosmic-ray via its Stryker-report adapter
+- [ ] Review the abstraction and refactor where needed
+
+**Done when:** a new engine/language only needs a new tree-sitter grammar and, at most,
+a small mapping layer – the ingest core is untouched.
+
+---
+
+## Phase 3 – Statistics (the core value)
+
+**Mutant lifecycle** (needs only status – works with every engine)
+- [ ] **Test regressions:** killed → survived while the mutated code is unchanged
+      = a test was deleted or weakened. Flag it.
+- [ ] **Survivor age:** how many runs/days a mutant has survived (test debt);
+      new survivors in a PR vs. old ones
+- [ ] **Flaky mutants:** same fingerprint, same code, different outcomes → flaky tests
+- [ ] Trends: mutation score (from merged current state), run time
+
+**Test-suite insights** (needs `killedBy` / `coveredBy`)
+- [ ] **Kill matrix:** which test kills which mutant
+- [ ] Tests that never kill anything (likely assertion-free)
+- [ ] Redundant tests (only kill mutants others already kill)
+- [ ] Cost per kill (slow tests that rarely kill)
+
+**Patterns & risk**
+- [ ] Which mutation kinds survive most often (per project, per directory)
+- [ ] Persistently poorly tested files and functions
+- [ ] **Hotspots:** git churn × survival rate per file/function
+- [ ] Optional/experimental: do files with survivors get more "fix" commits later?
+
+**Triage**
+- [ ] Persist decisions per fingerprint: *equivalent* / *won't fix* / *accepted*,
+      so they survive across runs and refactors
+- [ ] Optional: LLM-suggested equivalence verdicts (suggestion only, human decides)
+
+**Shared history**
+- [ ] `mutation-history` git branch backend (one file per run, append-only)
+- [ ] `mutrends sync`: pull the archive branch, rebuild SQLite
+
+**CLI**
+- [ ] Compare two runs or two commits
+- [ ] `--json` output for every command
+
+**Avoid:** per-author metrics. Per-module and per-PR are the useful levels.
+
+**Done when:** regressions, flaky mutants and survivor age are visible for a real
+project across many commits, and two runs can be compared.
+
+---
+
+## Phase 4 – Surfaces & revert mutants
+
+**Surfaces**
+- [ ] GitHub Action: engine run → `mutrends ingest` → push to `mutation-history` branch
+- [ ] PR comment: new survivors, test regressions, old debt
+- [ ] Editor integration: check the **Mutation Server Protocol (MSP)** used by
+      Stryker's VS Code plugin before building an own protocol
+- [ ] Show trends and survivor age inline
+
+**Revert mutants** (small own engine)
+- [ ] For each changed line in a diff, generate a mutant that restores the old version
+- [ ] Run the test command; if no test fails, the new behavior isn't tested at all
+- [ ] Store results in the same history (fingerprint + mutation kind `revert`)
+- [ ] Rust practice: temp-dir isolation (`tempfile`), timeouts, parallelism (`rayon`)
+
+**Done when:** results are usable without a terminal, and revert mutants run on a real diff.
+
+---
+
+## Later / optional
+- More sources: Stryker.NET, PIT, cargo-mutants (own `outcomes.json` format → adapter)
+- History backfill: run an engine on past commits to seed the history
+- Survivor-first ordering: feed history back to engines (via line ranges / filters)
+  to run likely survivors first
+- Adaptive operator selection: suggest skipping mutation kinds that are always killed
+- Hosted HTML report with history views (reuse mutation-testing-elements web components)
+
+---
+
+## Engines used
+
+| Language | Engine | Why | Notes |
+|----------|--------|-----|-------|
+| JS/TS | StrykerJS | Most mature, writes the schema natively, per-test coverage | `--incremental`, `--mutate file:5-7` for diff-style runs |
+| Python | irradiate | Rust-based, `--diff main`, Stryker schema v2 JSON | Validate maturity first |
+| Python (fallback) | cosmic-ray | Established | Via a third-party adapter to the Stryker format |
+| Python (not used) | mutmut | Most established | No JSON export found (HTML only) |
+
+## References
+- mutation-testing-elements / report schema: https://github.com/stryker-mutator/mutation-testing-elements
+- StrykerJS incremental mode: https://stryker-mutator.io/docs/stryker-js/incremental/
+- Stryker VS Code plugin & MSP: https://stryker-mutator.io/blog/vscode-plugin/
+- irradiate: https://github.com/nwyin/irradiate
+- cosmic-ray adapter: https://pypi.org/project/cosmic-ray-to-mutation-elements-adapter/
+- bough (comparison, tree-sitter based): https://github.com/CodeEnPlace/bough
+- mewt (comparison, Trail of Bits): https://blog.trailofbits.com/2026/04/01/mutation-testing-for-the-agentic-era/
+- Meta ACH (LLM equivalence detection): https://arxiv.org/abs/2501.12862

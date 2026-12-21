@@ -1,0 +1,8 @@
+[package]
+name = "mutrends-archive"
+description = "Append-only storage of raw mutation testing reports for mutrends"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]

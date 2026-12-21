@@ -1,0 +1,8 @@
+[package]
+name = "mutrends"
+description = "History and analytics for mutation testing, for any engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]

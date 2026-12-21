@@ -1,0 +1,5 @@
+# Rust build output (Cargo.lock is committed on purpose)
+/target
+
+# Local mutrends archive and SQLite cache
+.mutrends/

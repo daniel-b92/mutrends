@@ -1,0 +1,8 @@
+[package]
+name = "mutrends-ingest"
+description = "Report parsing, run metadata and mutant fingerprinting for mutrends"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]

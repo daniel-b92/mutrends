@@ -184,10 +184,11 @@ archive nor SQLite.
       (see "Trap – reused results")
 - [x] **2. Report parsing:** parse mutation-testing-elements JSON with `serde` (handle schema
       versions and missing optional fields) – *needs 1*
-- [ ] **3. Locate mutants:** re-parse each file's `source` with tree-sitter (JS/TS), map the
+- [x] **3. Locate mutants:** re-parse each file's `source` with tree-sitter (JS/TS), map the
       location to the mutated node and its enclosing function – *needs 2*
-  - Check the column units: tree-sitter counts bytes, StrykerJS probably UTF-16 code units.
-    Test with non-ASCII characters before the mutant on the same line.
+  - StrykerJS 10.2.0 counts columns in UTF-16 code units (a BOM is one) and ends lines at
+    every JavaScript line terminator, incl. `U+2028`/`U+2029` inside strings; tree-sitter counts
+    bytes. See `crates/ingest/src/locate.rs`.
 - [ ] **4. Fingerprints:** compute stable IDs, incl. fuzzy fallback – *needs 3*
   - Identical mutants in the same function must not share an ID
     (e.g. add an occurrence index within the function).

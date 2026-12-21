@@ -1,0 +1,369 @@
+//! Finds the syntax node a mutant changed, and the function around it.
+//!
+//! Report locations are counted the way Babel, StrykerJS's parser, counts them: a line ends at
+//! any JavaScript line terminator, also one inside a string, and columns are UTF-16 code units.
+//! Tree-sitter counts bytes and only knows `\n`, so locations are turned into byte offsets here.
+
+use std::ops::Range;
+
+use tree_sitter::{Language, Node, Parser, Tree};
+
+use crate::report::{Location, Position};
+
+/// Why a mutant could not be located.
+#[derive(Debug, thiserror::Error)]
+pub enum LocateError {
+    #[error("unsupported file type: {0:?} (supported: JavaScript and TypeScript)")]
+    UnsupportedFileType(String),
+    #[error("location {0:?} is not inside the source")]
+    OutOfBounds(Location),
+}
+
+/// A parsed source file of a report.
+#[derive(Debug)]
+pub struct SourceFile<'a> {
+    source: &'a str,
+    tree: Tree,
+    /// Byte offset of the start of each line.
+    line_starts: Vec<usize>,
+}
+
+/// The code a mutant replaced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MutatedNode<'a> {
+    /// Tree-sitter's type of the node, such as `binary_expression`. If several nodes span
+    /// exactly the mutated code, this is the innermost named one. If none does, it is the
+    /// smallest named node around it.
+    pub node_type: &'a str,
+    /// The original code at the mutant's location.
+    pub text: &'a str,
+    /// Byte range of `text` in the source.
+    pub range: Range<usize>,
+    /// Byte range of the node. Differs from `range` if no node spans exactly the mutated code.
+    pub node_range: Range<usize>,
+    /// Name of the enclosing function or method, qualified by the functions, classes and
+    /// objects around it, such as `Cart.add`. A function counts as enclosing itself, and
+    /// anonymous functions are left out. Outside any named function this is the name of the
+    /// surrounding class, such as `Cart` for a field initializer, and `None` outside classes.
+    pub function: Option<String>,
+}
+
+impl<'a> SourceFile<'a> {
+    /// Parses `source`. The extension of `path` selects the grammar.
+    ///
+    /// Tree-sitter recovers from syntax errors, so invalid code is not rejected.
+    pub fn parse(path: &str, source: &'a str) -> Result<Self, LocateError> {
+        let language =
+            language(path).ok_or_else(|| LocateError::UnsupportedFileType(path.to_owned()))?;
+        let mut parser = Parser::new();
+        parser
+            .set_language(&language)
+            .expect("the grammars are built for this version of tree-sitter");
+        let tree = parser
+            .parse(source, None)
+            .expect("parsing is never cancelled");
+
+        Ok(Self {
+            source,
+            tree,
+            line_starts: line_starts(source),
+        })
+    }
+
+    /// Finds the node at a mutant's location.
+    pub fn locate(&self, location: Location) -> Result<MutatedNode<'_>, LocateError> {
+        let out_of_bounds = || LocateError::OutOfBounds(location);
+        let start = self.offset(location.start).ok_or_else(out_of_bounds)?;
+        let end = self.offset(location.end).ok_or_else(out_of_bounds)?;
+        let text = self.source.get(start..end).ok_or_else(out_of_bounds)?;
+
+        let root = self.tree.root_node();
+        let node = root
+            .named_descendant_for_byte_range(start, end)
+            .unwrap_or(root);
+
+        Ok(MutatedNode {
+            node_type: node.kind(),
+            text,
+            range: start..end,
+            node_range: node.byte_range(),
+            function: self.qualified_name(node),
+        })
+    }
+
+    /// The byte offset of a position, if the source has it.
+    fn offset(&self, position: Position) -> Option<usize> {
+        let line = usize::try_from(position.line.get() - 1).ok()?;
+        let start = *self.line_starts.get(line)?;
+        let mut units = position.column.get() - 1;
+        for (i, c) in self.source[start..].char_indices() {
+            if units == 0 {
+                return Some(start + i);
+            }
+            if is_line_terminator(c) {
+                return None;
+            }
+            // Fails for a column in the middle of a surrogate pair.
+            units = units.checked_sub(c.len_utf16() as u32)?;
+        }
+        (units == 0).then_some(self.source.len())
+    }
+
+    /// The names of `node` and its ancestors, outermost first, joined with dots.
+    fn qualified_name(&self, node: Node) -> Option<String> {
+        let mut names = Vec::new();
+        for node in std::iter::successors(Some(node), Node::parent) {
+            // An object only qualifies what is inside it: a value in `const o = { a: 1 }`
+            // belongs to the function around `o`.
+            if node.kind() == "object" && names.is_empty() {
+                continue;
+            }
+            if let Some(name) = name_of(node) {
+                names.push(&self.source[name.byte_range()]);
+            }
+        }
+        names.reverse();
+        (!names.is_empty()).then(|| names.join("."))
+    }
+}
+
+fn language(path: &str) -> Option<Language> {
+    let (_, extension) = path.rsplit_once('.')?;
+    let language = match extension.to_ascii_lowercase().as_str() {
+        "js" | "jsx" | "mjs" | "cjs" => tree_sitter_javascript::LANGUAGE,
+        "ts" | "mts" | "cts" => tree_sitter_typescript::LANGUAGE_TYPESCRIPT,
+        "tsx" => tree_sitter_typescript::LANGUAGE_TSX,
+        _ => return None,
+    };
+    Some(language.into())
+}
+
+fn is_line_terminator(c: char) -> bool {
+    matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
+}
+
+fn line_starts(source: &str) -> Vec<usize> {
+    let ends = source.char_indices().filter_map(|(i, c)| {
+        let end = i + c.len_utf8();
+        // `\r\n` is one terminator, which ends after the `\n`.
+        let inside_crlf = c == '\r' && source[end..].starts_with('\n');
+        (is_line_terminator(c) && !inside_crlf).then_some(end)
+    });
+    std::iter::once(0).chain(ends).collect()
+}
+
+/// The node holding the name of `node`, if it is a named function, class or object.
+fn name_of(node: Node) -> Option<Node> {
+    match node.kind() {
+        "function_declaration"
+        | "generator_function_declaration"
+        | "method_definition"
+        | "class_declaration"
+        | "abstract_class_declaration" => node.child_by_field_name("name"),
+        // These are usually anonymous and named after what they are assigned to.
+        "function_expression" | "generator_function" | "arrow_function" | "class" | "object" => {
+            node.child_by_field_name("name")
+                .or_else(|| assigned_name(node))
+        }
+        _ => None,
+    }
+}
+
+/// The name of the variable, property or field that `value` is assigned to.
+fn assigned_name(value: Node) -> Option<Node> {
+    let parent = value.parent()?;
+    let (name_field, value_field) = match parent.kind() {
+        "variable_declarator" | "public_field_definition" => ("name", "value"),
+        "field_definition" => ("property", "value"),
+        "pair" => ("key", "value"),
+        "assignment_expression" => ("left", "right"),
+        _ => return None,
+    };
+    if parent.child_by_field_name(value_field) != Some(value) {
+        return None;
+    }
+    parent.child_by_field_name(name_field)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU32;
+
+    use super::*;
+
+    fn location(start: (u32, u32), end: (u32, u32)) -> Location {
+        let position = |(line, column)| Position {
+            line: NonZeroU32::new(line).unwrap(),
+            column: NonZeroU32::new(column).unwrap(),
+        };
+        Location {
+            start: position(start),
+            end: position(end),
+        }
+    }
+
+    fn parse<'a>(path: &str, source: &'a str) -> SourceFile<'a> {
+        SourceFile::parse(path, source).unwrap()
+    }
+
+    /// Locates the first occurrence of `text` in an ASCII source on one line.
+    fn find<'a>(file: &'a SourceFile, text: &str) -> MutatedNode<'a> {
+        let column = u32::try_from(file.source.find(text).unwrap()).unwrap() + 1;
+        let end = column + u32::try_from(text.len()).unwrap();
+        file.locate(location((1, column), (1, end))).unwrap()
+    }
+
+    /// The expected positions in this test are those StrykerJS 10.2.0 reports.
+    #[test]
+    fn counts_lines_and_columns_like_stryker() {
+        for (source, start, end) in [
+            // UTF-16: `é` is one code unit and two bytes, `👕` two code units and four bytes.
+            ("const é = \"👕\" + (a > 1);", (1, 19), (1, 24)),
+            // A byte order mark takes up a column.
+            ("\u{feff}const k = a > 1;", (1, 12), (1, 17)),
+            ("x();\r\ny();\r\nconst t = a > 1;", (3, 11), (3, 16)),
+            ("x();\ry();\nconst t = a > 1;", (3, 11), (3, 16)),
+            // These two end a line even inside a string or a comment.
+            ("const s = \"x\u{2028}y\"; t(a > 1);", (2, 7), (2, 12)),
+            ("// c\u{2029}const z = a > 1;", (2, 11), (2, 16)),
+        ] {
+            let file = SourceFile::parse("a.js", source).unwrap();
+
+            let node = file.locate(location(start, end)).unwrap();
+
+            assert_eq!(node.text, "a > 1", "{source:?}");
+            assert_eq!(node.node_type, "binary_expression", "{source:?}");
+            assert_eq!(node.node_range, node.range, "{source:?}");
+        }
+    }
+
+    #[test]
+    fn a_location_may_end_at_the_end_of_a_line_or_of_the_source() {
+        let file = SourceFile::parse("a.js", "a()\r\nb()").unwrap();
+
+        for line in [1, 2] {
+            let node = file.locate(location((line, 1), (line, 4))).unwrap();
+
+            assert_eq!(node.node_type, "call_expression");
+        }
+    }
+
+    #[test]
+    fn rejects_locations_outside_the_source() {
+        let file = SourceFile::parse("a.js", "a(\"👕\");\nb();").unwrap();
+
+        for (start, end) in [
+            // No such line.
+            ((3, 1), (3, 2)),
+            // Past the end of the first line, and of the source.
+            ((1, 1), (1, 10)),
+            ((2, 1), (2, 6)),
+            // Between the two halves of the emoji.
+            ((1, 5), (1, 7)),
+            // Ends before it starts.
+            ((2, 1), (1, 1)),
+        ] {
+            let error = file.locate(location(start, end)).unwrap_err();
+
+            assert!(matches!(error, LocateError::OutOfBounds(_)), "{error}");
+        }
+    }
+
+    #[test]
+    fn takes_the_innermost_of_the_nodes_with_the_same_range() {
+        // Without a semicolon the statement and the expression span the same bytes.
+        for source in ["a && b", "a && b;"] {
+            let file = parse("a.js", source);
+
+            let node = find(&file, "a && b");
+
+            assert_eq!(node.node_type, "binary_expression", "{source}");
+        }
+        // StrykerJS removes whole statements, semicolon included.
+        let file = parse("a.js", "f(a);");
+        let node = find(&file, "f(a);");
+        assert_eq!(node.node_type, "expression_statement");
+    }
+
+    #[test]
+    fn falls_back_to_the_node_around_the_location() {
+        let file = parse("a.js", "f(first + second + third);");
+
+        let node = find(&file, "second + third");
+
+        assert_eq!(node.node_type, "binary_expression");
+        assert_eq!(node.text, "second + third");
+        assert_eq!(node.node_range, 2..24);
+    }
+
+    #[test]
+    fn names_the_enclosing_function() {
+        for (source, expected) in [
+            ("x > 0;", None),
+            ("function f() { x > 0; }", Some("f")),
+            ("function* f() { x > 0; }", Some("f")),
+            ("const f = () => x > 0;", Some("f")),
+            ("const f = function () { x > 0; };", Some("f")),
+            ("const f = function g() { x > 0; };", Some("g")),
+            ("f = () => x > 0;", Some("f")),
+            ("module.exports.f = () => x > 0;", Some("module.exports.f")),
+            ("class A { m() { x > 0; } }", Some("A.m")),
+            ("class A { get m() { return x > 0; } }", Some("A.m")),
+            ("class A { m = () => x > 0; }", Some("A.m")),
+            ("class A { m = x > 0; }", Some("A")),
+            ("const A = class { m() { x > 0; } };", Some("A.m")),
+            ("const o = { m() { x > 0; } };", Some("o.m")),
+            ("const o = { p: { m: () => x > 0 } };", Some("o.p.m")),
+            ("const o = { a: x > 0 };", None),
+            ("function f() { const o = { p: { a: x > 0 } }; }", Some("f")),
+            ("function f() { function g() { x > 0; } }", Some("f.g")),
+            // Anonymous functions do not add a part.
+            ("function f() { a.map((x) => x > 0); }", Some("f")),
+            ("export default function () { x > 0; }", None),
+            ("a.map((x) => x > 0);", None),
+        ] {
+            for path in ["a.js", "a.ts", "a.tsx"] {
+                let file = parse(path, source);
+
+                let node = find(&file, "x > 0");
+
+                assert_eq!(node.function.as_deref(), expected, "{path}: {source}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_mutated_function_is_named_itself() {
+        let file = parse("a.js", "const f = () => 1;");
+
+        let node = find(&file, "() => 1");
+
+        assert_eq!(node.node_type, "arrow_function");
+        assert_eq!(node.function.as_deref(), Some("f"));
+    }
+
+    #[test]
+    fn the_extension_selects_the_grammar() {
+        for (path, source, text) in [
+            ("a.ts", "const y = <number>x > 0;", "<number>x > 0"),
+            ("a.tsx", "const y = <a>{x > 0}</a>;", "x > 0"),
+            ("a.jsx", "const y = <a>{x > 0}</a>;", "x > 0"),
+            ("src.v2/A.MTS", "let y: number = x > 0;", "x > 0"),
+        ] {
+            let file = parse(path, source);
+
+            let node = find(&file, text);
+
+            assert_eq!(node.node_type, "binary_expression", "{path}");
+        }
+
+        for path in ["a.vue", "a.py", "Makefile"] {
+            let error = SourceFile::parse(path, "").unwrap_err();
+
+            assert!(
+                matches!(&error, LocateError::UnsupportedFileType(p) if p == path),
+                "{error}"
+            );
+        }
+    }
+}

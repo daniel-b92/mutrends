@@ -6,6 +6,7 @@
 //! An optional field that is absent (or `null`) is `None`. That is not the same as an empty
 //! list: `killed_by: None` means the engine said nothing about which tests killed the mutant.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 
@@ -39,6 +40,8 @@ pub struct Report {
 
 impl Report {
     /// Parses a JSON report.
+    ///
+    /// Lone surrogates, which a Rust string cannot hold, become U+FFFD.
     pub fn from_json(json: &[u8]) -> Result<Self, ReportError> {
         // Check the version on its own first: a report in a newer format should be rejected
         // for its version, not for whichever field happens to have changed.
@@ -48,13 +51,53 @@ impl Report {
             schema_version: String,
         }
 
-        let Header { schema_version } = serde_json::from_slice(json)?;
+        let json = replace_lone_surrogates(json);
+        let Header { schema_version } = serde_json::from_slice(&json)?;
         let major = schema_version.split('.').next().unwrap_or_default();
         if !SUPPORTED_MAJOR_VERSIONS.contains(&major) {
             return Err(ReportError::UnsupportedSchemaVersion(schema_version));
         }
-        Ok(serde_json::from_slice(json)?)
+        Ok(serde_json::from_slice(&json)?)
     }
+}
+
+/// Replaces every `\uXXXX` escape that is half of a surrogate pair with `\ufffd`.
+///
+/// JavaScript strings may contain such halves, for example when a message was cut in the middle
+/// of an emoji. `JSON.stringify` writes them as escapes, which serde_json rejects.
+fn replace_lone_surrogates(json: &[u8]) -> Cow<'_, [u8]> {
+    let mut json = Cow::Borrowed(json);
+    let mut i = 0;
+    while i < json.len() {
+        if json[i] != b'\\' {
+            i += 1;
+            continue;
+        }
+        i += match unicode_escape(&json[i..]) {
+            Some(0xD800..=0xDBFF)
+                if matches!(unicode_escape(&json[i + 6..]), Some(0xDC00..=0xDFFF)) =>
+            {
+                12
+            }
+            Some(0xD800..=0xDFFF) => {
+                json.to_mut()[i..i + 6].copy_from_slice(br"\ufffd");
+                6
+            }
+            Some(_) => 6,
+            // Skip the escaped character too: in `\\ud800`, the second backslash starts no escape.
+            None => 2,
+        };
+    }
+    json
+}
+
+/// The code unit of the `\uXXXX` escape at the start of `json`, if there is one.
+fn unicode_escape(json: &[u8]) -> Option<u16> {
+    let digits = json.strip_prefix(br"\u")?.get(..4)?;
+    digits.iter().try_fold(0, |unit, &digit| {
+        let digit = char::from(digit).to_digit(16)?;
+        Some(unit << 4 | digit as u16)
+    })
 }
 
 /// A mutated file.
@@ -222,6 +265,77 @@ mod tests {
         let report = parse(&json).unwrap();
 
         assert_eq!(only_mutant(&report).killed_by, Some(Vec::new()));
+    }
+
+    #[test]
+    fn reads_optional_text_and_open_ended_test_locations() {
+        let mut json = minimal();
+        json["files"]["src/a.js"]["mutants"][0]["description"] = "Replaced + with -".into();
+        json["testFiles"] = json!({
+            "test/a.test.js": {
+                "tests": [
+                    { "id": "1", "name": "open", "location": {
+                        "start": { "line": 2, "column": 3 }
+                    } },
+                    { "id": "2", "name": "closed", "location": {
+                        "start": { "line": 5, "column": 3 },
+                        "end": { "line": 7, "column": 4 }
+                    } }
+                ]
+            }
+        });
+
+        let report = parse(&json).unwrap();
+
+        let description = only_mutant(&report).description.as_deref();
+        assert_eq!(description, Some("Replaced + with -"));
+
+        let tests = &report.test_files.as_ref().unwrap()["test/a.test.js"].tests;
+        let open = tests[0].location.unwrap();
+        assert_eq!((open.start.line.get(), open.start.column.get()), (2, 3));
+        assert!(open.end.is_none());
+        let end = tests[1].location.unwrap().end.unwrap();
+        assert_eq!((end.line.get(), end.column.get()), (7, 4));
+    }
+
+    #[test]
+    fn lone_surrogates_are_replaced() {
+        for (escaped, expected) in [
+            (r"cut \ud83d", "cut \u{fffd}"),
+            (r"\uDE00 cut", "\u{fffd} cut"),
+            // Only the first of the three is alone.
+            (r"\ud83d\ud83d\ude00", "\u{fffd}😀"),
+            (r"\ud83d\n", "\u{fffd}\n"),
+            // Not surrogates, or not even escapes.
+            (r"\u00e9 \ud7ff \ue000", "é \u{d7ff} \u{e000}"),
+            (r"'\\ud800'", r"'\ud800'"),
+            (r"\\\ud800", "\\\u{fffd}"),
+        ] {
+            let mut json = minimal();
+            json["config"] = json!({ "title": "PLACEHOLDER" });
+            json["files"]["src/a.js"]["mutants"][0]["statusReason"] = "PLACEHOLDER".into();
+            let json = json.to_string().replace("PLACEHOLDER", escaped);
+
+            let report = Report::from_json(json.as_bytes()).unwrap();
+
+            let reason = only_mutant(&report).status_reason.as_deref();
+            assert_eq!(reason, Some(expected), "{escaped}");
+            assert_eq!(report.config.unwrap()["title"], expected, "{escaped}");
+        }
+    }
+
+    #[test]
+    fn truncated_escapes_are_rejected() {
+        for json in [
+            r#"{"a":"\"#,
+            r#"{"a":"\u"#,
+            r#"{"a":"\ud8"#,
+            r#"{"a":"\ud800"#,
+        ] {
+            let error = Report::from_json(json.as_bytes()).unwrap_err();
+
+            assert!(matches!(error, ReportError::Json(_)), "{json}: {error}");
+        }
     }
 
     #[test]

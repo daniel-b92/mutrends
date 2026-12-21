@@ -41,12 +41,28 @@ fn keeps_the_details_of_a_full_run() {
 
     assert_eq!(report.files["src/cart.ts"].language, "typescript");
     assert!(report.files["src/pricing.js"].source.contains("sizeLabel"));
+    assert!(report.project_root.is_some());
 
     let killed = mutants(&report)
         .find(|m| m.status == MutantStatus::Killed)
         .unwrap();
     assert!(killed.replacement.is_some());
     assert!(killed.duration.is_some());
+    assert!(killed.status_reason.is_some());
+    assert!(killed.killed_by.as_ref().is_some_and(|ids| !ids.is_empty()));
+    assert!(
+        killed
+            .covered_by
+            .as_ref()
+            .is_some_and(|ids| !ids.is_empty())
+    );
+
+    let mut tests = report
+        .test_files
+        .iter()
+        .flatten()
+        .flat_map(|(_, f)| &f.tests);
+    assert!(tests.all(|test| test.location.is_some()));
 
     // Every test reference can be resolved.
     let test_ids: Vec<&str> = report

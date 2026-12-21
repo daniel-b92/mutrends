@@ -1,0 +1,42 @@
+diff -ru a/src/pricing.js b/src/pricing.js
+--- a/src/pricing.js	2026-12-21 12:06:03.348730941 +0100
++++ b/src/pricing.js	2026-12-21 12:06:03.379659919 +0100
+@@ -1,3 +1,4 @@
++// Prices are plain numbers in the smallest currency unit.
+ export function subtotal(items) {
+   let sum = 0;
+   for (const item of items) {
+@@ -10,7 +11,7 @@
+   if (percent < 0 || percent > 100) {
+     throw new RangeError("percent out of range");
+   }
+-  return total - (total * percent) / 100;
++  return total * (1 - percent / 100);
+ };
+ 
+ // The two `value > 0` checks give identical mutants within one function.
+diff -ru a/test/cart.test.ts b/test/cart.test.ts
+--- a/test/cart.test.ts	2026-12-21 12:06:03.349171191 +0100
++++ b/test/cart.test.ts	2026-12-21 12:06:03.379896049 +0100
+@@ -14,3 +14,7 @@
+ test("large orders ship for free", () => {
+   expect(shippingCost(80)).toBe(0);
+ });
++
++test("small orders pay shipping", () => {
++  expect(shippingCost(10)).toBe(5);
++});
+diff -ru a/test/pricing.test.js b/test/pricing.test.js
+--- a/test/pricing.test.js	2026-12-21 12:06:03.349023353 +0100
++++ b/test/pricing.test.js	2026-12-21 12:06:03.379785761 +0100
+@@ -3,7 +3,9 @@
+ 
+ // Shared assertion. changes.patch weakens it without touching any test body.
+ function expectCount(first, second, expected) {
+-  expect(countPositive(first, second)).toBe(expected);
++  if (expected > 0) {
++    expect(countPositive(first, second)).toBe(expected);
++  }
+ }
+ 
+ test("subtotal sums price times quantity", () => {

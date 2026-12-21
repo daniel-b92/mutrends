@@ -1,0 +1,16 @@
+{
+  "name": "mutrends-stryker-sample",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Sample project that produces the StrykerJS report fixtures for mutrends",
+  "type": "module",
+  "scripts": {
+    "test": "vitest run",
+    "mutate": "stryker run"
+  },
+  "devDependencies": {
+    "@stryker-mutator/core": "10.2.0",
+    "@stryker-mutator/vitest-runner": "10.2.0",
+    "vitest": "5.1.2"
+  }
+}

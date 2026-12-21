@@ -148,6 +148,9 @@ report. These must not count as fresh observations, or flakiness and regression 
 polluted. Check whether the engine marks reused results; if not, rely on the recorded scope to
 decide which results were actually re-tested in this run.
 
+**StrykerJS 10.2.0:** there is no official marker, only side effects, and reused results can be
+stale. See [the fixture notes](fixtures/stryker-sample/README.md).
+
 ### Where the history lives
 | Backend | Use case | Notes |
 |---------|----------|-------|
@@ -176,7 +179,7 @@ storage work, because stable IDs are the riskiest assumption and testing them ne
 archive nor SQLite.
 
 **A: Prove the IDs are stable**
-- [ ] **1. Fixtures and incremental check:** small JS/TS sample project with real full and
+- [x] **1. Fixtures and incremental check:** small JS/TS sample project with real full and
       incremental StrykerJS reports; document how incremental reports mark reused results
       (see "Trap – reused results")
 - [ ] **2. Report parsing:** parse mutation-testing-elements JSON with `serde` (handle schema

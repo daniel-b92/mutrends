@@ -51,13 +51,18 @@ either.
 ### 2. Carried over from outside the scope: `relativeFileName` is present
 
 With `--mutate` limited to some files or lines, the report still contains the earlier results for
-everything else. StrykerJS copies the old object as a whole, so these entries **keep the old
-`duration`** and look freshly tested. They differ in two ways:
+everything else. These entries **keep the old `duration`** and look freshly tested. They differ
+from fresh results in three ways:
 
 - they have an extra `relativeFileName` field, which is not part of the schema
 - their `id` is not a number but a key such as `src/pricing.js@4:4-4:37\nAssignmentOperator: …`
+- `coveredBy` and `killedBy` may be incomplete: references to tests that StrykerJS considers
+  changed are dropped, and those tests can be missing from `testFiles`
 
-In `incremental-scoped.json` this applies to all 47 mutants outside the range, and to none inside.
+In `incremental-scoped.json` the first two apply to all 47 mutants outside the range, and to none
+inside. The third affects the five `shippingCost` mutants (`cart.ts:26-27`): both lists are empty,
+although three of the mutants are `Killed`. The test they refer to, "large orders ship for free", is
+missing from `testFiles`, although `changes.patch` only adds another test after it.
 
 So check for `relativeFileName` first, then for `duration`.
 
@@ -80,6 +85,8 @@ The last one is outside the scoped run's range, so the new test was not consider
 
 - A reused result is not an observation. It must not count towards flakiness or regressions, and
   must not move "last tested at commit" forward.
+- Test references on carried-over results are unreliable. An empty `killedBy` or `coveredBy` there
+  does not mean that no test kills or covers the mutant.
 - Regressions caused by changed helpers only show up once the mutant is really tested again, so a
   regular full run (or `--force`) is needed.
 - Both markers are undocumented side effects and may change with any StrykerJS release. Recheck

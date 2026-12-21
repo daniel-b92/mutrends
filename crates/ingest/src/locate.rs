@@ -34,7 +34,7 @@ pub struct MutatedNode<'a> {
     /// Tree-sitter's type of the node, such as `binary_expression`. If several nodes span
     /// exactly the mutated code, this is the innermost named one. If none does, it is the
     /// smallest named node around it.
-    pub node_type: &'a str,
+    pub node_type: String,
     /// The original code at the mutant's location.
     pub text: &'a str,
     /// Byte range of `text` in the source.
@@ -71,7 +71,7 @@ impl<'a> SourceFile<'a> {
     }
 
     /// Finds the node at a mutant's location.
-    pub fn locate(&self, location: Location) -> Result<MutatedNode<'_>, LocateError> {
+    pub fn locate(&self, location: Location) -> Result<MutatedNode<'a>, LocateError> {
         let out_of_bounds = || LocateError::OutOfBounds(location);
         let start = self.offset(location.start).ok_or_else(out_of_bounds)?;
         let end = self.offset(location.end).ok_or_else(out_of_bounds)?;
@@ -83,7 +83,7 @@ impl<'a> SourceFile<'a> {
             .unwrap_or(root);
 
         Ok(MutatedNode {
-            node_type: node.kind(),
+            node_type: node.kind().to_owned(),
             text,
             range: start..end,
             node_range: node.byte_range(),
@@ -119,7 +119,7 @@ impl<'a> SourceFile<'a> {
                 continue;
             }
             if let Some(name) = name_of(node) {
-                names.push(&self.source[name.byte_range()]);
+                names.push(unquoted(&self.source[name.byte_range()]));
             }
         }
         names.reverse();
@@ -169,20 +169,50 @@ fn name_of(node: Node) -> Option<Node> {
     }
 }
 
+/// `name` without the quotes of a key such as `'add'`.
+fn unquoted(name: &str) -> &str {
+    let quotes = ['"', '\''];
+    name.strip_prefix(quotes)
+        .and_then(|name| name.strip_suffix(quotes))
+        .unwrap_or(name)
+}
+
 /// The name of the variable, property or field that `value` is assigned to.
 fn assigned_name(value: Node) -> Option<Node> {
+    let value = with_wrappers(value);
     let parent = value.parent()?;
     let (name_field, value_field) = match parent.kind() {
         "variable_declarator" | "public_field_definition" => ("name", "value"),
         "field_definition" => ("property", "value"),
         "pair" => ("key", "value"),
-        "assignment_expression" => ("left", "right"),
+        // The augmented one is for `f ??= () => {}`.
+        "assignment_expression" | "augmented_assignment_expression" => ("left", "right"),
         _ => return None,
     };
     if parent.child_by_field_name(value_field) != Some(value) {
         return None;
     }
-    parent.child_by_field_name(name_field)
+    // Destructuring takes the value apart, so the pattern does not name it.
+    parent
+        .child_by_field_name(name_field)
+        .filter(|name| !matches!(name.kind(), "object_pattern" | "array_pattern"))
+}
+
+/// The outermost node around `value` that still evaluates to it, such as `(value) as T`.
+fn with_wrappers(mut value: Node) -> Node {
+    while let Some(parent) = value.parent()
+        && matches!(
+            parent.kind(),
+            "parenthesized_expression"
+                | "as_expression"
+                | "satisfies_expression"
+                | "type_assertion"
+                | "non_null_expression"
+        )
+    {
+        value = parent;
+    }
+    value
 }
 
 #[cfg(test)]
@@ -207,7 +237,7 @@ mod tests {
     }
 
     /// Locates the first occurrence of `text` in an ASCII source on one line.
-    fn find<'a>(file: &'a SourceFile, text: &str) -> MutatedNode<'a> {
+    fn find<'a>(file: &SourceFile<'a>, text: &str) -> MutatedNode<'a> {
         let column = u32::try_from(file.source.find(text).unwrap()).unwrap() + 1;
         let end = column + u32::try_from(text.len()).unwrap();
         file.locate(location((1, column), (1, end))).unwrap()
@@ -317,6 +347,19 @@ mod tests {
             ("const o = { a: x > 0 };", None),
             ("function f() { const o = { p: { a: x > 0 } }; }", Some("f")),
             ("function f() { function g() { x > 0; } }", Some("f.g")),
+            ("f ??= () => x > 0;", Some("f")),
+            // Parentheses do not hide the name, but calling the function does.
+            ("const f = ((() => x > 0));", Some("f")),
+            ("const f = (() => x > 0)();", None),
+            // Quotes are not part of the name.
+            ("const o = { 'm': () => x > 0 };", Some("o.m")),
+            ("const o = { \"m\"() { x > 0; } };", Some("o.m")),
+            ("const o = { '': () => x > 0 };", Some("o.")),
+            ("class A { 'm' = () => x > 0; }", Some("A.m")),
+            // A destructuring pattern is not a name.
+            ("const { m } = { m() { x > 0; } };", Some("m")),
+            ("const [f] = (() => x > 0);", None),
+            ("({ m } = { m() { x > 0; } });", Some("m")),
             // Anonymous functions do not add a part.
             ("function f() { a.map((x) => x > 0); }", Some("f")),
             ("export default function () { x > 0; }", None),
@@ -330,6 +373,36 @@ mod tests {
                 assert_eq!(node.function.as_deref(), expected, "{path}: {source}");
             }
         }
+    }
+
+    #[test]
+    fn type_annotations_do_not_hide_the_name() {
+        for (source, expected) in [
+            ("const o = { m() { x > 0; } } as const;", "o.m"),
+            ("const o = { m() { x > 0; } } satisfies T;", "o.m"),
+            ("const o = { p: { m() { x > 0; } } as T };", "o.p.m"),
+            ("const f = (() => x > 0) as F;", "f"),
+            ("const f = (() => x > 0)!;", "f"),
+            ("const f = <F>(() => x > 0);", "f"),
+            ("const f = <F>(<unknown>(() => x > 0));", "f"),
+            ("const f = (() => x > 0) as unknown as F;", "f"),
+            ("class A { m = (() => x > 0) as F; }", "A.m"),
+        ] {
+            let file = parse("a.ts", source);
+
+            let node = find(&file, "x > 0");
+
+            assert_eq!(node.function.as_deref(), Some(expected), "{source}");
+        }
+    }
+
+    #[test]
+    fn a_node_outlives_the_parsed_file() {
+        let source = "x > 0;";
+
+        let node = find(&parse("a.js", source), "x > 0");
+
+        assert_eq!(node.text, "x > 0");
     }
 
     #[test]

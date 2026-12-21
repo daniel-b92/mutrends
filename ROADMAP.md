@@ -192,6 +192,17 @@ archive nor SQLite.
 - [ ] **4. Fingerprints:** compute stable IDs, incl. fuzzy fallback – *needs 3*
   - Identical mutants in the same function must not share an ID
     (e.g. add an occurrence index within the function).
+  - Decide first: naming functions passed to a call. `const B = memo(() => …)` has no function
+    name today, and `m = debounce(() => …)` in class `A` is just `A`, so in React code whole
+    components would rely on the occurrence index alone.
+    - Recommended: name an anonymous function after the variable or field its call is assigned
+      to (`B`, `A.m`), if it is a direct argument of that call, also through nested calls such as
+      `memo(forwardRef(() => …))`. A function's own name still wins.
+    - Do this only outside named functions. Inside one, the enclosing function already tells
+      mutants apart, and for `const xs = items.filter((x) => …)` the ID would otherwise depend on
+      the name of a local variable.
+    - Implement it in `assigned_name` in `crates/ingest/src/locate.rs`, before any IDs are
+      stored: changing it later changes the IDs.
 - [ ] **5. ID stability test:** run StrykerJS at 10–20 consecutive commits of a real repo
       and measure how many mutants are matched across commits
       (line insertions, renames, moved functions) – *needs 4*

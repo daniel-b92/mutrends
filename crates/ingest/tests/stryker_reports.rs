@@ -139,7 +139,11 @@ fn finds_the_enclosing_functions() {
 }
 
 /// All mutants of one function in `src/pricing.js`.
-fn in_function<'a>(source: &'a SourceFile, mutants: &[Mutant], name: &str) -> Vec<MutatedNode<'a>> {
+fn in_function<'a>(
+    source: &SourceFile<'a>,
+    mutants: &[Mutant],
+    name: &str,
+) -> Vec<MutatedNode<'a>> {
     mutants
         .iter()
         .map(|mutant| source.locate(mutant.location).unwrap())

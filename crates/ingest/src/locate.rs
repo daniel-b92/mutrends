@@ -43,8 +43,11 @@ pub struct MutatedNode<'a> {
     pub node_range: Range<usize>,
     /// Name of the enclosing function or method, qualified by the functions, classes and
     /// objects around it, such as `Cart.add`. A function counts as enclosing itself, and
-    /// anonymous functions are left out. Outside any named function this is the name of the
-    /// surrounding class, such as `Cart` for a field initializer, and `None` outside classes.
+    /// anonymous functions are left out, with one exception: outside named functions, an
+    /// anonymous function that is an argument of a call takes the name of what the call is
+    /// assigned to, such as `B` in `const B = memo(() => …)`. Outside any named function this
+    /// is the name of the surrounding class, such as `Cart` for a field initializer, and `None`
+    /// outside classes.
     pub function: Option<String>,
 }
 
@@ -111,14 +114,35 @@ impl<'a> SourceFile<'a> {
 
     /// The names of `node` and its ancestors, outermost first, joined with dots.
     fn qualified_name(&self, node: Node) -> Option<String> {
+        let ancestors: Vec<Node> = std::iter::successors(Some(node), Node::parent).collect();
+
+        // Outermost first, because a function named after a call only counts outside of
+        // named functions. Inside one, the function around it already tells mutants apart,
+        // and the name would depend on the name of a local variable.
+        let mut in_named_function = false;
+        let mut name_nodes: Vec<Option<Node>> = ancestors
+            .iter()
+            .rev()
+            .map(|&node| {
+                let name = name_of(node).or_else(|| {
+                    (!in_named_function && is_function(node))
+                        .then(|| call_assigned_name(node))
+                        .flatten()
+                });
+                in_named_function |= name.is_some() && is_function(node);
+                name
+            })
+            .collect();
+        name_nodes.reverse();
+
         let mut names = Vec::new();
-        for node in std::iter::successors(Some(node), Node::parent) {
+        for (node, name) in ancestors.into_iter().zip(name_nodes) {
             // An object only qualifies what is inside it: a value in `const o = { a: 1 }`
             // belongs to the function around `o`.
             if node.kind() == "object" && names.is_empty() {
                 continue;
             }
-            if let Some(name) = name_of(node) {
+            if let Some(name) = name {
                 names.push(unquoted(&self.source[name.byte_range()]));
             }
         }
@@ -169,6 +193,18 @@ fn name_of(node: Node) -> Option<Node> {
     }
 }
 
+fn is_function(node: Node) -> bool {
+    matches!(
+        node.kind(),
+        "function_declaration"
+            | "generator_function_declaration"
+            | "method_definition"
+            | "function_expression"
+            | "generator_function"
+            | "arrow_function"
+    )
+}
+
 /// `name` without the quotes of a key such as `'add'`.
 fn unquoted(name: &str) -> &str {
     let quotes = ['"', '\''];
@@ -196,6 +232,25 @@ fn assigned_name(value: Node) -> Option<Node> {
     parent
         .child_by_field_name(name_field)
         .filter(|name| !matches!(name.kind(), "object_pattern" | "array_pattern"))
+}
+
+/// The name of the variable, property or field that a call is assigned to, if `function` is an
+/// argument of that call, as in `const B = memo(() => …)`. The call may be an argument of
+/// another call, as in `memo(forwardRef(() => …))`.
+fn call_assigned_name(function: Node) -> Option<Node> {
+    let mut value = function;
+    loop {
+        let arguments = with_wrappers(value).parent()?;
+        let call = arguments.parent()?;
+        if arguments.kind() != "arguments"
+            || call.kind() != "call_expression"
+            || call.child_by_field_name("arguments") != Some(arguments)
+        {
+            // `value` is no argument. That is the end, unless it is a call itself.
+            return (value != function).then(|| assigned_name(value)).flatten();
+        }
+        value = call;
+    }
 }
 
 /// The outermost node around `value` that still evaluates to it, such as `(value) as T`.
@@ -372,6 +427,86 @@ mod tests {
 
                 assert_eq!(node.function.as_deref(), expected, "{path}: {source}");
             }
+        }
+    }
+
+    #[test]
+    fn names_a_function_after_the_call_it_is_passed_to() {
+        for (source, expected) in [
+            ("const B = memo(() => x > 0);", Some("B")),
+            ("const B = memo(function () { x > 0; });", Some("B")),
+            ("const B = memo(forwardRef(() => x > 0));", Some("B")),
+            ("const B = a(b(c(() => x > 0)));", Some("B")),
+            ("const B = a(1, () => x > 0, 2);", Some("B")),
+            ("B = memo(() => x > 0);", Some("B")),
+            (
+                "module.exports.B = memo(() => x > 0);",
+                Some("module.exports.B"),
+            ),
+            ("class A { m = debounce(() => x > 0); }", Some("A.m")),
+            ("const o = { p: memo(() => x > 0) };", Some("o.p")),
+            (
+                "const A = class { m = debounce(() => x > 0); };",
+                Some("A.m"),
+            ),
+            // Parentheses do not hide the name.
+            ("const B = (memo((() => x > 0)));", Some("B")),
+            // A function's own name still wins.
+            ("const B = memo(function g() { x > 0; });", Some("g")),
+            // Local variables are not names: the function around them is enough.
+            (
+                "function f() { const xs = items.filter((x) => x > 0); }",
+                Some("f"),
+            ),
+            (
+                "class A { m() { const f = memo(() => x > 0); } }",
+                Some("A.m"),
+            ),
+            (
+                "const B = memo(() => { const C = memo(() => x > 0); });",
+                Some("B"),
+            ),
+            (
+                "const f = () => { const C = memo(() => x > 0); };",
+                Some("f"),
+            ),
+            // Outside named functions, a call is not different from anywhere else.
+            ("const xs = items.filter((x) => x > 0);", Some("xs")),
+            // Only a direct argument of the assigned call is named after it.
+            ("const B = memo(() => 1)(() => x > 0);", Some("B")),
+            ("const B = a.memo(() => x > 0).bind(1);", None),
+            ("const B = memo(x, [() => x > 0]);", None),
+            ("const B = memo({ f: () => x > 0 });", Some("f")),
+            ("const B = (() => x > 0)();", None),
+            ("const B = memo(() => x > 0)();", None),
+            ("const { B } = memo(() => x > 0);", None),
+            ("export default memo(() => x > 0);", None),
+            ("memo(() => x > 0);", None),
+            ("f(() => x > 0);", None),
+        ] {
+            for path in ["a.js", "a.ts", "a.tsx"] {
+                let file = parse(path, source);
+
+                let node = find(&file, "x > 0");
+
+                assert_eq!(node.function.as_deref(), expected, "{path}: {source}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_call_does_not_hide_type_annotations() {
+        for source in [
+            "const B = memo<Props>(() => x > 0);",
+            "const B = (memo(() => x > 0) as F);",
+            "const B = memo((() => x > 0) as F);",
+            "const B = memo(forwardRef<T, P>(() => x > 0))!;",
+        ] {
+            let file = parse("a.ts", source);
+
+            let node = find(&file, "x > 0");
+
+            assert_eq!(node.function.as_deref(), Some("B"), "{source}");
         }
     }
 

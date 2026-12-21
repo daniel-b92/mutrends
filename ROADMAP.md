@@ -189,7 +189,7 @@ archive nor SQLite.
   - StrykerJS 10.2.0 counts columns in UTF-16 code units (a BOM is one) and ends lines at
     every JavaScript line terminator, incl. `U+2028`/`U+2029` inside strings; tree-sitter counts
     bytes. See `crates/ingest/src/locate.rs`.
-- [ ] **4. Fingerprints:** compute stable IDs, incl. fuzzy fallback – *needs 3*
+- [x] **4. Fingerprints:** compute stable IDs, incl. fuzzy fallback – *needs 3*
   - Identical mutants in the same function must not share an ID
     (e.g. add an occurrence index within the function).
   - Decide first: naming functions passed to a call. `const B = memo(() => …)` has no function
@@ -203,6 +203,11 @@ archive nor SQLite.
       the name of a local variable.
     - Implement it in `assigned_name` in `crates/ingest/src/locate.rs`, before any IDs are
       stored: changing it later changes the IDs.
+  - Done in `crates/ingest/src/fingerprint.rs`: SHA-256 over length-prefixed fields, with a
+    version in every hash (`VERSION`). `Fingerprint` has a strict `id` and a `fuzzy_id`; match by
+    `id` first, then the rest by `fuzzy_id`. The occurrence index counts in source order, within
+    the function for `id` and within the file for `fuzzy_id`. The call naming is in
+    `call_assigned_name` in `locate.rs`.
 - [ ] **5. ID stability test:** run StrykerJS at 10–20 consecutive commits of a real repo
       and measure how many mutants are matched across commits
       (line insertions, renames, moved functions) – *needs 4*

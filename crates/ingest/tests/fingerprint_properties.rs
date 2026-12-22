@@ -1,0 +1,561 @@
+//! Property tests for the guarantees in the docs of `mutrends_ingest::fingerprint`.
+//!
+//! They run on generated files, full of code that is the same or nearly the same in several
+//! places, and on the files of the real StrykerJS reports in `fixtures/stryker-sample`.
+//! Each guarantee is one `check_*` function, and both kinds of input run through all of them.
+
+use std::num::NonZeroU32;
+use std::ops::Range;
+use std::path::Path;
+use std::sync::OnceLock;
+
+use proptest::prelude::*;
+use proptest::sample::{Index, select};
+use serde_json::json;
+
+use mutrends_ingest::fingerprint::{Fingerprint, MutantId, fingerprint_file, match_mutants};
+use mutrends_ingest::locate::{MutatedNode, SourceFile};
+use mutrends_ingest::report::{FileResult, Mutant, Report};
+
+// --- Generated files ---------------------------------------------------------------------
+
+/// Statements for function bodies. Several of them contain the same code, or code in which
+/// another one's code is only part of a node or of a token.
+const STATEMENTS: &[&str] = &[
+    "if (v > 0) a();",
+    "if (max > 0) b();",
+    "g(c + a + b);",
+    "h(a + b);",
+    "x = a + b;",
+    "if (v > 0) {\n  a();\n}",
+    "if (v > 0) {\n  a();\n}",
+    "return v > 0 ? a : b;",
+    "// v > 0 and a + b",
+    "s = 'a + b';",
+    "t = `v > 0 ${a + b}`;",
+    "items.filter((x) => x > 0);",
+];
+
+/// Statements outside of functions.
+const TOP_LEVEL: &[&str] = &["if (v > 0) a();", "x = a + b;", "h(a + b);"];
+
+/// Function names. Two functions of a file can have the same one.
+const NAMES: &[&str] = &["f", "g", "h"];
+
+/// Code to mutate, wherever it occurs in a generated file.
+const TEXTS: &[&str] = &[
+    "v > 0",
+    "x > 0",
+    "a + b",
+    "c + a + b",
+    "a()",
+    "{\n    a();\n  }",
+    "'a + b'",
+    "v",
+    "0",
+];
+
+/// Mutator name, replacement and description.
+const KINDS: &[(&str, Option<&str>, Option<&str>)] = &[
+    ("ConditionalExpression", Some("true"), None),
+    ("ConditionalExpression", Some("false"), None),
+    ("ArithmeticOperator", Some("a - b"), None),
+    ("BlockStatement", Some("{}"), None),
+    ("StringLiteral", None, Some("Replaced with an empty string")),
+    ("Unknown", None, None),
+];
+
+fn indented(statements: &[&str], depth: usize) -> String {
+    let pad = "  ".repeat(depth);
+    statements
+        .iter()
+        .flat_map(|s| s.lines())
+        .map(|line| format!("{pad}{line}\n"))
+        .collect()
+}
+
+fn source() -> impl Strategy<Value = String> {
+    let body = || prop::collection::vec(select(STATEMENTS), 0..5);
+    let item = prop_oneof![
+        (select(NAMES), body())
+            .prop_map(|(name, b)| format!("function {name}(v) {{\n{}}}\n", indented(&b, 1))),
+        (select(NAMES), select(NAMES), body()).prop_map(|(class, method, b)| format!(
+            "class {} {{\n  {method}(v) {{\n{}  }}\n}}\n",
+            class.to_uppercase(),
+            indented(&b, 2)
+        )),
+        (select(NAMES), body()).prop_map(|(name, b)| format!(
+            "const {} = memo((v) => {{\n{}}});\n",
+            name.to_uppercase(),
+            indented(&b, 1)
+        )),
+        (select(NAMES), body()).prop_map(|(name, b)| format!(
+            "module.exports\n  .{} = function (v) {{\n{}}};\n",
+            name.to_uppercase(),
+            indented(&b, 1)
+        )),
+        select(TOP_LEVEL).prop_map(|s| format!("{s}\n")),
+    ];
+    prop::collection::vec(item, 1..6).prop_map(|items| items.concat())
+}
+
+/// The ranges of every place in `source` where one of [`TEXTS`] occurs.
+fn places(path: &str, source: &str) -> Vec<Range<usize>> {
+    let file = SourceFile::parse(path, source).unwrap();
+    let mut places: Vec<_> = TEXTS
+        .iter()
+        .flat_map(|text| file.occurrences(text))
+        .map(|place| place.range)
+        .collect();
+    places.sort_by_key(|range| (range.start, range.end));
+    places.dedup();
+    places
+}
+
+/// Line and column of a byte offset, both starting at 1. The generated code is ASCII, so bytes
+/// are UTF-16 code units.
+fn position(source: &str, offset: usize) -> serde_json::Value {
+    let line = source[..offset].matches('\n').count() + 1;
+    let column = offset - source[..offset].rfind('\n').map_or(0, |n| n + 1) + 1;
+    json!({ "line": line, "column": column })
+}
+
+fn file_result(path: &str, source: &str, mutants: &[(Range<usize>, usize)]) -> FileResult {
+    let mutants: Vec<_> = mutants
+        .iter()
+        .enumerate()
+        .map(|(i, (range, kind))| {
+            let (mutator, replacement, description) = KINDS[*kind];
+            json!({
+                "id": format!("engine-{i}"),
+                "mutatorName": mutator,
+                "replacement": replacement,
+                "description": description,
+                "location": { "start": position(source, range.start), "end": position(source, range.end) },
+                "status": "Survived",
+            })
+        })
+        .collect();
+    let language = if path.ends_with(".ts") {
+        "typescript"
+    } else {
+        "javascript"
+    };
+    let report = json!({
+        "schemaVersion": "2",
+        "files": { path: { "language": language, "source": source, "mutants": mutants } },
+    });
+    let mut report = Report::from_json(report.to_string().as_bytes()).unwrap();
+    report.files.remove(path).unwrap()
+}
+
+/// A file with mutants at the places of [`TEXTS`]: some with the same code, some at the same
+/// place, some without text.
+fn generated() -> impl Strategy<Value = (String, FileResult)> {
+    (select(&["a.js", "a.ts"][..]), source())
+        .prop_flat_map(|(path, source)| {
+            let picks = prop::collection::vec((any::<Index>(), any::<Index>(), 0..8u8), 0..20);
+            (Just(path), Just(source), picks)
+        })
+        .prop_map(|(path, source, picks)| {
+            let places = places(path, &source);
+            let mutants: Vec<_> = if places.is_empty() {
+                Vec::new()
+            } else {
+                picks
+                    .iter()
+                    .map(|(place, kind, empty)| {
+                        let mut range = places[place.index(places.len())].clone();
+                        if *empty == 0 {
+                            range.end = range.start;
+                        }
+                        (range, kind.index(KINDS.len()))
+                    })
+                    .collect()
+            };
+            (path.to_string(), file_result(path, &source, &mutants))
+        })
+}
+
+// --- Real files ------------------------------------------------------------------------
+
+/// Every file of every real report.
+fn fixture_files() -> &'static [(String, FileResult)] {
+    static FILES: OnceLock<Vec<(String, FileResult)>> = OnceLock::new();
+    FILES.get_or_init(|| {
+        let dir =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/stryker-sample/reports");
+        let mut files = Vec::new();
+        for name in [
+            "full.json",
+            "full-after.json",
+            "incremental.json",
+            "incremental-scoped.json",
+        ] {
+            let report = Report::from_json(&std::fs::read(dir.join(name)).unwrap()).unwrap();
+            files.extend(report.files);
+        }
+        files
+    })
+}
+
+fn fixture() -> impl Strategy<Value = (String, FileResult)> {
+    any::<Index>().prop_map(|i| {
+        let files = fixture_files();
+        files[i.index(files.len())].clone()
+    })
+}
+
+// --- The guarantees ----------------------------------------------------------------------
+
+/// What tells mutants apart, apart from the engine's ID. Mutants with the same key can only
+/// be told apart by their order in the report.
+type Key = (u32, u32, u32, u32, String, Option<String>, Option<String>);
+
+fn key(mutant: &Mutant) -> Key {
+    let l = mutant.location;
+    (
+        l.start.line.get(),
+        l.start.column.get(),
+        l.end.line.get(),
+        l.end.column.get(),
+        mutant.mutator_name.clone(),
+        mutant.replacement.clone(),
+        mutant.description.clone(),
+    )
+}
+
+fn has_text(mutant: &Mutant) -> bool {
+    mutant.location.start != mutant.location.end
+}
+
+fn fingerprints(path: &str, file: &FileResult) -> Vec<Fingerprint> {
+    fingerprint_file(path, file).unwrap()
+}
+
+/// Each mutant's key with its `id`, sorted.
+fn ids_by_key(file: &FileResult, fingerprints: &[Fingerprint]) -> Vec<(Key, MutantId)> {
+    let mut pairs: Vec<_> = file
+        .mutants
+        .iter()
+        .map(key)
+        .zip(fingerprints.iter().map(|f| f.id))
+        .collect();
+    pairs.sort();
+    pairs
+}
+
+/// The order of `0..n` that a seed gives.
+fn permutation(n: usize, mut seed: u64) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..n).collect();
+    for i in (1..n).rev() {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        order.swap(i, (seed % (i as u64 + 1)) as usize);
+    }
+    order
+}
+
+fn reordered(file: &FileResult, order: &[usize]) -> FileResult {
+    let mut file = file.clone();
+    file.mutants = order.iter().map(|&i| file.mutants[i].clone()).collect();
+    file
+}
+
+/// Must hold: no two mutants of a file share an `id`.
+fn check_unique(path: &str, file: &FileResult) -> Result<(), TestCaseError> {
+    let mut ids: Vec<_> = fingerprints(path, file).iter().map(|f| f.id).collect();
+    let n = ids.len();
+    ids.sort();
+    ids.dedup();
+    prop_assert_eq!(ids.len(), n, "duplicate ids");
+    Ok(())
+}
+
+/// Must hold: the order of the report does not change any mutant's `id`. Mutants with the same
+/// key can trade theirs.
+fn check_order(path: &str, file: &FileResult, seed: u64) -> Result<(), TestCaseError> {
+    let shuffled = reordered(file, &permutation(file.mutants.len(), seed));
+    prop_assert_eq!(
+        ids_by_key(file, &fingerprints(path, file)),
+        ids_by_key(&shuffled, &fingerprints(path, &shuffled))
+    );
+    Ok(())
+}
+
+/// Must hold: CRLF line endings, in some lines or all of them, give the same IDs as LF, and
+/// the mutants match.
+fn check_line_endings(path: &str, file: &FileResult, lines: &[bool]) -> Result<(), TestCaseError> {
+    let mut crlf = file.clone();
+    crlf.source = file
+        .source
+        .split_inclusive('\n')
+        .enumerate()
+        .map(|(i, line)| match line.strip_suffix('\n') {
+            Some(line) if lines[i % lines.len()] && !line.ends_with('\r') => format!("{line}\r\n"),
+            _ => line.to_string(),
+        })
+        .collect();
+    let lf = fingerprints(path, file);
+    let crlf = fingerprints(path, &crlf);
+    // Byte offsets move with the `\r`, the IDs must not.
+    let keys = |f: &[Fingerprint]| f.iter().map(|f| (f.id, f.fuzzy_key)).collect::<Vec<_>>();
+    prop_assert_eq!(keys(&lf), keys(&crlf));
+    let identity: Vec<_> = (0..lf.len()).map(Some).collect();
+    prop_assert_eq!(match_mutants(&lf, &crlf), identity);
+    Ok(())
+}
+
+/// Must hold: the same file matches itself, also in another order.
+fn check_matches_itself(path: &str, file: &FileResult, seed: u64) -> Result<(), TestCaseError> {
+    let before = fingerprints(path, file);
+    let identity: Vec<_> = (0..before.len()).map(Some).collect();
+    prop_assert_eq!(match_mutants(&before, &before), identity);
+
+    let order = permutation(file.mutants.len(), seed);
+    let shuffled = reordered(file, &order);
+    let after = fingerprints(path, &shuffled);
+    let matches = match_mutants(&before, &after);
+    let mut taken = vec![false; before.len()];
+    for (a, b) in matches.iter().enumerate() {
+        let Some(b) = *b else {
+            return Err(TestCaseError::fail(format!(
+                "mutant {a} of the shuffled report has no match"
+            )));
+        };
+        prop_assert!(!taken[b], "two mutants match {}", b);
+        taken[b] = true;
+        prop_assert_eq!(key(&file.mutants[b]), key(&shuffled.mutants[a]));
+    }
+    Ok(())
+}
+
+/// Best effort: a report with some of the mutants gives them the same IDs as the full one.
+/// Mutants without text are numbered among the report's mutants without text, so they are
+/// left out.
+fn check_subset(path: &str, file: &FileResult, keep: &[bool]) -> Result<(), TestCaseError> {
+    let order: Vec<usize> = (0..file.mutants.len())
+        .filter(|&i| keep[i % keep.len()])
+        .collect();
+    let subset = reordered(file, &order);
+    let mut rest = ids_by_key(file, &fingerprints(path, file));
+    let ids = fingerprints(path, &subset);
+    for (mutant, fingerprint) in subset.mutants.iter().zip(&ids) {
+        if !has_text(mutant) {
+            continue;
+        }
+        let pair = (key(mutant), fingerprint.id);
+        let Some(k) = rest.iter().position(|p| *p == pair) else {
+            return Err(TestCaseError::fail(format!(
+                "{pair:?} is not in the full report"
+            )));
+        };
+        rest.remove(k);
+    }
+    Ok(())
+}
+
+/// Must hold: a new function between two others, or at the start or the end of the file,
+/// changes no other mutant's `id`, and the mutants match.
+fn check_new_function(path: &str, file: &FileResult, at: Index) -> Result<(), TestCaseError> {
+    const NEW: &str = "function inserted(v) {\n  if (v > 0) a();\n  h(a + b);\n  if (v > 0) {\n    a();\n  }\n}\n";
+    let mut source = file.source.clone();
+    if !source.ends_with('\n') {
+        source.push('\n');
+    }
+    // The lines that start a statement outside of everything else, and the end of the file.
+    let lines: Vec<&str> = source.split_inclusive('\n').collect();
+    let mut starts: Vec<usize> = (0..lines.len())
+        .filter(|&i| {
+            let first = lines[i].chars().next().unwrap_or(' ');
+            !first.is_whitespace() && !"}])".contains(first)
+        })
+        .collect();
+    starts.push(lines.len());
+    let line = starts[at.index(starts.len())];
+
+    let mut after = file.clone();
+    after.source = format!("{}{NEW}{}", lines[..line].concat(), lines[line..].concat());
+    let shift = NEW.matches('\n').count() as u32;
+    for mutant in &mut after.mutants {
+        for position in [&mut mutant.location.start, &mut mutant.location.end] {
+            if position.line.get() as usize > line {
+                position.line = NonZeroU32::new(position.line.get() + shift).unwrap();
+            }
+        }
+    }
+    let before = fingerprints(path, file);
+    let after = fingerprints(path, &after);
+    let ids = |f: &[Fingerprint]| f.iter().map(|f| f.id).collect::<Vec<_>>();
+    prop_assert_eq!(
+        ids(&before),
+        ids(&after),
+        "function inserted before line {}",
+        line + 1
+    );
+    let identity: Vec<_> = (0..before.len()).map(Some).collect();
+    prop_assert_eq!(match_mutants(&before, &after), identity);
+    Ok(())
+}
+
+/// Inserting `statement` after line `line` (from 0) of `file`, indented one more than that line.
+/// The mutants keep their places. Mutants that span the new statement, whose code changed, are
+/// left out of the result, which has the positions of the others.
+fn with_inserted(file: &FileResult, line: usize, statement: &str) -> (FileResult, Vec<usize>) {
+    let lines: Vec<&str> = file.source.split_inclusive('\n').collect();
+    let pad: String = lines[line].chars().take_while(|c| *c == ' ').collect();
+    let inserted: String = statement.lines().map(|l| format!("{pad}  {l}\n")).collect();
+    let start: usize = lines[..=line].iter().map(|l| l.len()).sum();
+    let shift = inserted.matches('\n').count() as u32;
+    let below = |line_number: NonZeroU32| line_number.get() as usize > line + 1;
+
+    let mut after = file.clone();
+    after.source = format!(
+        "{}{inserted}{}",
+        &file.source[..start],
+        &file.source[start..]
+    );
+    let mut kept = Vec::new();
+    for (i, mutant) in after.mutants.iter_mut().enumerate() {
+        let location = &mut mutant.location;
+        if below(location.start.line) == below(location.end.line) {
+            kept.push(i);
+        }
+        for position in [&mut location.start, &mut location.end] {
+            if below(position.line) {
+                position.line = NonZeroU32::new(position.line.get() + shift).unwrap();
+            }
+        }
+    }
+    (after, kept)
+}
+
+/// The places before `node` that count for it: the same text, node type and function, sitting
+/// in their node the same way.
+fn places_before(source: &SourceFile, node: &MutatedNode) -> usize {
+    source
+        .occurrences(node.text)
+        .iter()
+        .filter(|p| {
+            p.range.start < node.range.start
+                && p.node_type == node.node_type
+                && p.function == node.function
+                && (p.node_range == p.range) == (node.node_range == node.range)
+                && p.splits_token == node.splits_token
+        })
+        .count()
+}
+
+/// For the `id`, best effort with a precise rule: a statement inserted into a function body
+/// changes the `id` of a mutant only if it changes the number of places before the mutant
+/// that count for it, by adding one or by changing one. Code that only contains the mutant's
+/// text, such as `max > 0` for `x > 0`, changes nothing.
+///
+/// For matching, must hold: every mutant whose code did not change matches itself, also if
+/// its `id` shifted, unless an identical mutant had the same tokens around it. Then the two
+/// cannot be told apart, and if the other one's code changed, the history can go either way.
+fn check_inserted_statement(
+    path: &str,
+    file: &FileResult,
+    at: Index,
+    statement: &str,
+) -> Result<(), TestCaseError> {
+    // Lines that open a body, but not that of a class.
+    let opening: Vec<usize> = file
+        .source
+        .split_inclusive('\n')
+        .enumerate()
+        .filter(|(_, l)| l.trim_end().ends_with('{') && !l.trim_start().starts_with("class "))
+        .map(|(i, _)| i)
+        .collect();
+    if opening.is_empty() {
+        return Ok(());
+    }
+    let line = opening[at.index(opening.len())];
+    let (after, kept) = with_inserted(file, line, statement);
+    let (old_source, new_source) = (
+        SourceFile::parse(path, &file.source).unwrap(),
+        SourceFile::parse(path, &after.source).unwrap(),
+    );
+    let old = fingerprints(path, file);
+    let new = fingerprints(path, &after);
+    let matches = match_mutants(&old, &new);
+    let around = |i: usize| {
+        let range = old_source.locate(file.mutants[i].location).unwrap().range;
+        old_source.tokens_around(range, 4)
+    };
+    let ambiguous = |i: usize| {
+        (0..old.len())
+            .any(|j| j != i && old[j].fuzzy_key == old[i].fuzzy_key && around(j) == around(i))
+    };
+
+    for i in kept {
+        let old_node = old_source.locate(file.mutants[i].location).unwrap();
+        let new_node = new_source.locate(after.mutants[i].location).unwrap();
+        let shifted = has_text(&file.mutants[i])
+            && places_before(&old_source, &old_node) != places_before(&new_source, &new_node);
+        if !shifted {
+            prop_assert_eq!(
+                old[i].id,
+                new[i].id,
+                "id of mutant {} at {:?}",
+                i,
+                new_node.range
+            );
+        }
+        if !ambiguous(i) {
+            prop_assert_eq!(
+                matches[i],
+                Some(i),
+                "match of mutant {} at {:?}",
+                i,
+                new_node.range
+            );
+        }
+    }
+    Ok(())
+}
+
+fn check_all(
+    (path, file): (String, FileResult),
+    seed: u64,
+    lines: Vec<bool>,
+    keep: Vec<bool>,
+    at: Index,
+) -> Result<(), TestCaseError> {
+    check_unique(&path, &file)?;
+    check_order(&path, &file, seed)?;
+    check_line_endings(&path, &file, &lines)?;
+    check_matches_itself(&path, &file, seed)?;
+    check_new_function(&path, &file, at)?;
+    check_subset(&path, &file, &keep)?;
+    Ok(())
+}
+
+fn flags() -> impl Strategy<Value = Vec<bool>> {
+    prop::collection::vec(any::<bool>(), 1..8)
+}
+
+proptest! {
+    #[test]
+    fn generated_files_keep_the_guarantees(
+        file in generated(), seed in any::<u64>(), lines in flags(), keep in flags(), at in any::<Index>(),
+    ) {
+        check_all(file, seed | 1, lines, keep, at)?;
+    }
+
+    #[test]
+    fn inserted_statements_keep_the_guarantees(
+        (path, file) in generated(), at in any::<Index>(), statement in select(STATEMENTS),
+    ) {
+        check_inserted_statement(&path, &file, at, statement)?;
+    }
+
+    #[test]
+    fn real_files_keep_the_guarantees(
+        file in fixture(), seed in any::<u64>(), lines in flags(), keep in flags(), at in any::<Index>(),
+    ) {
+        check_all(file, seed | 1, lines, keep, at)?;
+    }
+}

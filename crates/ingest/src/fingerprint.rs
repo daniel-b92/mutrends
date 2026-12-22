@@ -4,7 +4,6 @@
 //!
 //! - [`Fingerprint::id`] hashes the file path, the enclosing function, the node type, the
 //!   mutation kind (mutator name and replacement), the original text and an occurrence index.
-//!   It is unique within a file.
 //! - [`Fingerprint::fuzzy_key`] hashes the same, except the enclosing function and the index. It
 //!   still finds a mutant after its function was renamed, but identical mutants share it.
 //!
@@ -13,6 +12,39 @@
 //! `id` shifted, and a mutant does not take on the history of another one with the same
 //! `fuzzy_key` in an unrelated function.
 //!
+//! # Guarantees
+//!
+//! These hold for every file. `tests/fingerprint_properties.rs` checks each of them on
+//! generated files and on the real reports in `fixtures/`, and a change that breaks one is a
+//! bug:
+//!
+//! - No two mutants of a file share an `id`.
+//! - The order of the report changes no `id`. Only mutants at the same place that match in
+//!   every field can trade theirs.
+//! - LF and CRLF line endings, in all lines or in some, give the same IDs.
+//! - The same file gives the same IDs, and [`match_mutants`] pairs each mutant with itself, in
+//!   whatever order the reports list them.
+//! - A new function between two others, or at the start or the end of the file, changes no
+//!   other mutant's `id`.
+//! - After a statement was inserted into a function, [`match_mutants`] pairs every mutant
+//!   whose code did not change with itself, unless an identical mutant had the same tokens
+//!   around it (see the known limitations).
+//!
+//! # Best effort
+//!
+//! These hold in the cases the property tests try. How well they hold in real code is for the
+//! stability test (task 5 of the roadmap) to measure:
+//!
+//! - A report with only some of a file's mutants gives them the same IDs as a full report.
+//!   Mutants without text are the exception, see below.
+//! - Code inserted into a function changes the `id` of a mutant only if it adds or changes a
+//!   place before the mutant that counts for its occurrence index, see below. [`match_mutants`]
+//!   pairs the mutant anyway.
+//! - [`match_mutants`] finds mutants again after their function was renamed or their code
+//!   moved to another function. Its docs list the cases it gets wrong.
+//!
+//! # The occurrence index
+//!
 //! The occurrence index of `id` tells identical mutants apart. It counts the places in the
 //! source before the mutant that have the same text and node type, are in the same function,
 //! sit in their node the same way and start and end inside a token the same way, so `x > 0` in
@@ -20,28 +52,32 @@
 //! `a + b`. How a place sits is hashed too, if it is unusual, so places that do not count for
 //! each other cannot share an ID. It counts places in the source, not mutants in the report, so
 //! a report that leaves out some mutants, such as one for a few lines of a file, gives the
-//! others the same IDs as a full report. The index is the weak spot: inserting an identical
-//! place above another one in the same function shifts it, and the inserted one gets the old
-//! one's `id`. [`match_mutants`] sees through that. Mutants without text are the
-//! exception: empty text has no places, so they are numbered by their offset among the report's
-//! mutants without text that match them in every other field.
+//! others the same IDs as a full report.
 //!
-//! Text and function names are hashed with `\r\n` turned into `\n`, so a checkout with CRLF
-//! line endings gives the same IDs as one with LF. Places are compared that way too, so in a
-//! file with mixed line endings a block with `\r\n` counts for the same block with `\n`. A
-//! mutant without a `replacement` is told apart by its `description` instead.
+//! Text and function names are hashed with `\r\n` turned into `\n`, and places are compared
+//! that way too, so in a file with mixed line endings a block with `\r\n` counts for the same
+//! block with `\n`. A mutant without a `replacement` is told apart by its `description`
+//! instead.
 //!
-//! The path is part of the IDs, so it must be relative to the repository root: see
-//! [`fingerprint_file`].
+//! # Known limitations
 //!
-//! The IDs depend on nothing but the report's source and the mutants' locations, so the same
-//! mutant gets the same ID whatever else changed in the file: lines inserted above it, other
-//! functions moved around, the engine's own IDs, the order of the report and which of the
-//! file's other mutants it contains. There are two exceptions. Mutants at the same place that
-//! match in every field, which only happens if the engine gives neither a `replacement` nor a
-//! `description`, are told apart by their order in the report. And mutants without text depend
-//! on the other mutants without text in the report, as above. Changing anything here changes
-//! every ID, so it needs a new [`VERSION`].
+//! - Inserting a place that counts for a mutant above it shifts its index, and the inserted
+//!   one gets the old one's `id`. So history has to follow [`match_mutants`], not the `id`.
+//! - Identical mutants in a function with the same four tokens on each side, such as those of
+//!   repeated `if (v > 0) { a(); }` blocks, cannot be told apart. If the code of one of them
+//!   changes, [`match_mutants`] can give its history to the other one.
+//! - Mutants without text have no places to count. They are numbered by their offset among the
+//!   report's mutants without text that match them in every other field, so a partial report
+//!   can change their IDs.
+//! - Mutants at the same place that match in every field, which only happens if the engine
+//!   gives neither a `replacement` nor a `description`, are told apart by their order in the
+//!   report.
+//! - The path is part of the IDs, so it must be relative to the repository root (see
+//!   [`fingerprint_file`]), and renaming a file loses its mutants' history.
+//! - The grammars decide the node types and function names, so they are pinned in
+//!   `Cargo.toml`.
+//!
+//! Changing how the IDs are computed changes stored IDs, so it needs a new [`VERSION`].
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -62,7 +98,8 @@ const CONTEXT_TOKENS: usize = 4;
 /// The identity of a mutant in the history.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Fingerprint {
-    /// Identifies the mutant within its function.
+    /// Unique within the file. It identifies the mutant within its function, but code inserted
+    /// above the mutant can shift it: see the module docs.
     pub id: MutantId,
     /// Identifies the mutant independently of the name of its function. Not unique: identical
     /// mutants in different functions share it.
@@ -185,7 +222,7 @@ pub fn fingerprint_file(path: &str, file: &FileResult) -> Result<Vec<Fingerprint
         *count += 1;
     }
 
-    let fingerprints = located
+    let fingerprints: Vec<Fingerprint> = located
         .iter()
         .zip(&keys)
         .zip(indices.into_iter().zip(twins))
@@ -213,7 +250,20 @@ pub fn fingerprint_file(path: &str, file: &FileResult) -> Result<Vec<Fingerprint
             }
         })
         .collect();
+    debug_assert!(
+        all_different(&fingerprints),
+        "two mutants of {path} share an id"
+    );
     Ok(fingerprints)
+}
+
+/// Whether no two of `fingerprints` share an `id`. That holds by construction: two mutants with
+/// the same key, placement and index get different twin numbers, and the key's fields are
+/// length-prefixed, so different fields never hash the same bytes.
+fn all_different(fingerprints: &[Fingerprint]) -> bool {
+    let mut ids: Vec<MutantId> = fingerprints.iter().map(|f| f.id).collect();
+    ids.sort_unstable();
+    ids.windows(2).all(|pair| pair[0] != pair[1])
 }
 
 /// Stands for a missing token in [`Fingerprint::context`].

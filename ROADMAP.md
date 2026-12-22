@@ -208,16 +208,14 @@ archive nor SQLite.
     function or index). `match_mutants` pairs mutants with the same `fuzzy_key` by the four
     tokens on each side of them, within the function body: first within a function, then across
     functions only if the tokens are the same, another mutant tied the two functions together,
-    or a function that is gone became a new one. History must follow these matches, not the
-    `id`: an identical place inserted above shifts the occurrence index, so a new mutant can get
-    an old one's `id`. The grammars are pinned with `=`, because they decide the IDs. The
-    occurrence index of `id` counts places in the source (not mutants in the report) within the
-    function, so partial reports give the same IDs. Only
-    places that sit in their node and split tokens like the mutant count, and unusual placements
-    are hashed, so they cannot share an ID with usual ones; mutants without text are numbered by
-    offset among the report's mutants without text. Line endings are normalized, function names
-    are built from their tokens without whitespace or comments, and a missing `replacement` is
-    replaced by the `description`. The call naming is in `call_assigned_name` in `locate.rs`.
+    or a function that is gone became a new one. The grammars are pinned with `=`, because they
+    decide the IDs. The call naming is in `call_assigned_name` in `locate.rs`.
+  - The module docs of `fingerprint.rs` list what is guaranteed, what is best effort and what
+    is a known limitation. `crates/ingest/tests/fingerprint_properties.rs` checks the
+    guarantees with property tests. Run more cases with `PROPTEST_CASES=20000 cargo test
+    --release -p mutrends-ingest --test fingerprint_properties`.
+  - History must follow `match_mutants`, not the `id`: an identical place inserted above shifts
+    the occurrence index, so a new mutant can get an old one's `id`.
 - [ ] **5. ID stability test:** run StrykerJS at 10–20 consecutive commits of a real repo
       and measure how many mutants are matched across commits
       (line insertions, renames, moved functions) – *needs 4*

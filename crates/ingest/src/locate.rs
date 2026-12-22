@@ -84,14 +84,19 @@ impl<'a> SourceFile<'a> {
     /// Finds the node at every place in the source where `text` occurs, in source order. The
     /// places may overlap. Nothing is found for empty text.
     ///
-    /// Each place is located the way a mutant with that text would be, so a mutant is always
-    /// among the places of its own text.
+    /// Places that start or end inside a token, such as `x > 0` in `max > 0` or in a comment,
+    /// are skipped: an engine mutates whole nodes, so no mutant can be there. Each other place
+    /// is located the way a mutant with that text would be, so a mutant is always among the
+    /// places of its own text.
     pub fn occurrences(&self, text: &str) -> Vec<MutatedNode<'a>> {
         let mut found = Vec::new();
         let mut from = 0;
         while let Some(offset) = self.source[from..].find(text).filter(|_| !text.is_empty()) {
             let start = from + offset;
-            found.extend(self.locate_bytes(start, start + text.len()));
+            let end = start + text.len();
+            if !self.inside_token(start) && !self.inside_token(end) {
+                found.extend(self.locate_bytes(start, end));
+            }
             // The next place may start inside this one, but not inside a character.
             from = start
                 + self.source[start..]
@@ -100,6 +105,17 @@ impl<'a> SourceFile<'a> {
                     .map_or(1, char::len_utf8);
         }
         found
+    }
+
+    /// Whether a token, such as an identifier, a string fragment or a comment, starts before
+    /// `offset` and ends after it.
+    fn inside_token(&self, offset: usize) -> bool {
+        self.tree
+            .root_node()
+            .descendant_for_byte_range(offset, offset)
+            .is_some_and(|node| {
+                node.child_count() == 0 && node.start_byte() < offset && offset < node.end_byte()
+            })
     }
 
     fn locate_bytes(&self, start: usize, end: usize) -> Option<MutatedNode<'a>> {
@@ -558,10 +574,10 @@ mod tests {
 
     #[test]
     fn finds_all_occurrences_of_a_text_in_source_order() {
-        // The places are in two functions and a comment.
+        // The places are in two functions, and one is not a node of its own.
         let file = parse(
             "a.js",
-            "function f() { x > 0; }\nconst g = () => x > 0;\n// x > 0",
+            "function f() { x > 0; }\nconst g = () => x > 0;\ny + x > 0;",
         );
 
         let found = file.occurrences("x > 0");
@@ -575,7 +591,7 @@ mod tests {
             [
                 ("binary_expression", Some("f")),
                 ("binary_expression", Some("g")),
-                ("comment", None)
+                ("binary_expression", None)
             ]
         );
         assert!(
@@ -584,9 +600,33 @@ mod tests {
                 .all(|w| w[0].range.start < w[1].range.start)
         );
 
-        let overlapping = parse("a.js", "x = 'ééé';").occurrences("éé");
+        let overlapping = parse("a.js", "é + é + é;").occurrences("é + é");
         assert_eq!(overlapping.len(), 2);
         assert!(file.occurrences("").is_empty());
+    }
+
+    #[test]
+    fn skips_occurrences_that_start_or_end_inside_a_token() {
+        for source in [
+            "max > 0;",
+            "x > 01;",
+            "f('(x > 0)');",
+            "f(`x > 0 `);",
+            "f(/x > 0+/);",
+            "// x > 0",
+            "/* x > 0 */",
+        ] {
+            let file = parse("a.js", source);
+
+            assert!(file.occurrences("x > 0").is_empty(), "{source}");
+        }
+        // Tokens may touch each other, or the ends of the source. A string that is just the
+        // text is a token of its own, but a node of another type.
+        for source in ["x > 0", "(x > 0)", "!x > 0;", "f(x > 0)", "f('x > 0');"] {
+            let file = parse("a.js", source);
+
+            assert_eq!(file.occurrences("x > 0").len(), 1, "{source}");
+        }
     }
 
     #[test]

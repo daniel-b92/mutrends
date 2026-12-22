@@ -13,11 +13,14 @@
 //! left-overs are numbered, so a mutant that matched by `id` cannot shift the others.
 //!
 //! The occurrence index of `id` tells identical mutants apart. It counts the places in the
-//! source before the mutant that have the same text and node type and are in the same function.
-//! It counts places in the source, not mutants in the report, so a report that leaves out some
-//! mutants, such as one for a few lines of a file, gives the others the same IDs as a full
-//! report. The index is the weak spot: inserting an identical place above another one in the
-//! same function shifts it.
+//! source before the mutant that have the same text and node type, are in the same function
+//! and sit in their node the same way, so `x > 0` in `max > 0` and `a + b` in `c + a + b` do
+//! not count for a mutant of the expression `x > 0` or `a + b`. It counts places in the source,
+//! not mutants in the report, so a report that leaves out some mutants, such as one for a few
+//! lines of a file, gives the others the same IDs as a full report. The index is the weak spot:
+//! inserting an identical place above another one in the same function shifts it. Mutants
+//! without text are the exception: empty text has no places, so they are numbered by their
+//! offset among the report's mutants without text that match them in every other field.
 //!
 //! Text is hashed with `\r\n` turned into `\n`, so a checkout with CRLF line endings gives the
 //! same IDs as one with LF. A mutant without a `replacement` is told apart by its `description`
@@ -29,9 +32,10 @@
 //! The IDs depend on nothing but the report's source and the mutants' locations, so the same
 //! mutant gets the same ID whatever else changed in the file: lines inserted above it, other
 //! functions moved around, the engine's own IDs, the order of the report and which of the
-//! file's other mutants it contains. The one exception is mutants at the same place that match
-//! in every field, which only happens if the engine gives neither a `replacement` nor a
-//! `description`: they are told apart by their order in the report. Changing anything here
+//! file's other mutants it contains. There are two exceptions. Mutants at the same place that
+//! match in every field, which only happens if the engine gives neither a `replacement` nor a
+//! `description`, are told apart by their order in the report. Mutants without text depend on
+//! the other mutants without text in the report, as above. Changing anything here
 //! changes every ID, so it needs a new [`VERSION`].
 
 use std::borrow::Cow;
@@ -99,6 +103,33 @@ pub fn fingerprint_file(path: &str, file: &FileResult) -> Result<Vec<Fingerprint
         .map(|mutant| source.locate(mutant.location))
         .collect::<Result<Vec<_>, _>>()?;
 
+    let keys: Vec<_> = file
+        .mutants
+        .iter()
+        .zip(&located)
+        .map(|(mutant, node)| {
+            let fuzzy_key = fuzzy_key(path, mutant, node);
+            let strict_key = strict_key(node, &fuzzy_key);
+            (fuzzy_key, strict_key)
+        })
+        .collect();
+
+    // Empty text has no places to count, so mutants without text are numbered by their
+    // offset among the report's other mutants without text that share their key.
+    let mut empty_offsets: HashMap<&[u8], Vec<usize>> = HashMap::new();
+    for (node, (_, strict_key)) in located.iter().zip(&keys) {
+        if node.text.is_empty() {
+            empty_offsets
+                .entry(strict_key)
+                .or_default()
+                .push(node.range.start);
+        }
+    }
+    for offsets in empty_offsets.values_mut() {
+        offsets.sort_unstable();
+        offsets.dedup();
+    }
+
     // The index counts places in the source, not mutants in the report, because a report may
     // leave out some mutants. Places are found once per text.
     let mut places: HashMap<&str, Vec<MutatedNode>> = HashMap::new();
@@ -106,18 +137,25 @@ pub fn fingerprint_file(path: &str, file: &FileResult) -> Result<Vec<Fingerprint
     let mut twins = HashMap::new();
 
     let mut fingerprints = Vec::with_capacity(located.len());
-    for (mutant, node) in file.mutants.iter().zip(&located) {
-        let same_text = places
-            .entry(node.text)
-            .or_insert_with(|| source.occurrences(node.text));
-        let index = same_text
-            .iter()
-            .take_while(|p| p.range.start < node.range.start)
-            .filter(|p| p.node_type == node.node_type && p.function == node.function)
-            .count();
+    for (node, (fuzzy_key, strict_key)) in located.iter().zip(&keys) {
+        let index = if node.text.is_empty() {
+            empty_offsets[strict_key.as_slice()]
+                .partition_point(|&offset| offset < node.range.start)
+        } else {
+            let same_text = places
+                .entry(node.text)
+                .or_insert_with(|| source.occurrences(node.text));
+            same_text
+                .iter()
+                .take_while(|p| p.range.start < node.range.start)
+                .filter(|p| {
+                    p.node_type == node.node_type
+                        && p.function == node.function
+                        && spans_its_node(p) == spans_its_node(node)
+                })
+                .count()
+        };
 
-        let fuzzy_key = fuzzy_key(path, mutant, node);
-        let strict_key = strict_key(node, &fuzzy_key);
         let mut twin_key = strict_key.clone();
         twin_key.extend_from_slice(&(node.range.start as u64).to_le_bytes());
         let twin = next_twin(&mut twins, twin_key);
@@ -126,8 +164,8 @@ pub fn fingerprint_file(path: &str, file: &FileResult) -> Result<Vec<Fingerprint
         let mut counts = vec![index as u32];
         counts.extend((twin != 0).then_some(twin as u32));
         fingerprints.push(Fingerprint {
-            id: hash("strict", &strict_key, &counts),
-            fuzzy_key: hash("fuzzy", &fuzzy_key, &[]),
+            id: hash("strict", strict_key, &counts),
+            fuzzy_key: hash("fuzzy", fuzzy_key, &[]),
             offset: node.range.start,
         });
     }
@@ -173,6 +211,13 @@ pub fn match_mutants(before: &[Fingerprint], after: &[Fingerprint]) -> Vec<Optio
         *number += 1;
     }
     matches
+}
+
+/// Whether a node spans exactly the mutated code. A place only counts for a mutant if it sits
+/// in its node the same way: `a + b` in `c + a + b` is no node, so it does not count for a
+/// mutant of the expression `a + b`.
+fn spans_its_node(node: &MutatedNode) -> bool {
+    node.node_range == node.range
 }
 
 /// The positions of `fingerprints`, in source order.
@@ -253,6 +298,7 @@ fn hash(kind: &str, key: &[u8], counts: &[u32]) -> MutantId {
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
+    use std::num::NonZeroU32;
 
     use serde_json::json;
 
@@ -374,6 +420,64 @@ mod tests {
 
         assert_eq!(alone[0], full[1]);
         assert_ne!(alone[0].id, full[0].id);
+    }
+
+    /// The fingerprint of a mutant at the last place of its text in a source on one line.
+    fn at_last(source: &str, (text, replacement): (&str, &str)) -> Fingerprint {
+        let mut file = file(source, &[(text, replacement)]);
+        let column = |offset: usize| NonZeroU32::new(u32::try_from(offset + 1).unwrap()).unwrap();
+        let start = source.rfind(text).unwrap();
+        let location = &mut file.mutants[0].location;
+        location.start.column = column(start);
+        location.end.column = column(start + text.len());
+        fingerprint_file("a.js", &file).unwrap()[0]
+    }
+
+    #[test]
+    fn text_inside_a_larger_node_does_not_shift_the_id() {
+        let mutant = ("x > 0", "true");
+        let alone = at_last("function f() { if (x > 0) b(); }", mutant);
+
+        for above in [
+            // Part of an identifier.
+            "if (max > 0) a();",
+            // Spans whole tokens, but is no node: this is `(c + x) > 0`.
+            "if (c + x > 0) a();",
+            // A string and a comment.
+            "a('x > 0', '(x > 0)'); /* x > 0 */",
+        ] {
+            let source = format!("function f() {{ {above} if (x > 0) b(); }}");
+
+            assert_eq!(at_last(&source, mutant).id, alone.id, "{above}");
+        }
+
+        // `c + a + b` is `(c + a) + b`.
+        let mutant = ("a + b", "a - b");
+        let alone = at_last("function f() { g(a + b); }", mutant);
+        let after = at_last("function f() { h(c + a + b); g(a + b); }", mutant);
+        assert_eq!(after.id, alone.id);
+        // An identical node above still counts.
+        let shifted = at_last("function f() { h(a + b); g(a + b); }", mutant);
+        assert_ne!(shifted.id, alone.id);
+    }
+
+    #[test]
+    fn mutants_without_text_get_different_ids() {
+        let mut empty = file(
+            "function f() { a(); b(); }",
+            &[("a()", "x()"), ("b()", "x()")],
+        );
+        for mutant in &mut empty.mutants {
+            mutant.location.end = mutant.location.start;
+        }
+
+        let ids = fingerprint_file("a.js", &empty).unwrap();
+        empty.mutants.reverse();
+        let mut reversed = fingerprint_file("a.js", &empty).unwrap();
+        reversed.reverse();
+
+        assert_ne!(ids[0].id, ids[1].id);
+        assert_eq!(ids, reversed);
     }
 
     #[test]

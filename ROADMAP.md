@@ -207,7 +207,9 @@ archive nor SQLite.
     version in every hash (`VERSION`). `Fingerprint` has a strict `id` and a `fuzzy_key` (without
     function or index); `match_mutants` matches by `id` first, then pairs the left-overs with the
     same `fuzzy_key` in source order. The occurrence index of `id` counts places in the source
-    (not mutants in the report) within the function, so partial reports give the same IDs. Line
+    (not mutants in the report) within the function, so partial reports give the same IDs. Only
+    places that start and end at token boundaries and sit in their node like the mutant count;
+    mutants without text are numbered by offset among the report's mutants without text. Line
     endings are normalized, and a missing `replacement` is replaced by the `description`. The
     call naming is in `call_assigned_name` in `locate.rs`.
 - [ ] **5. ID stability test:** run StrykerJS at 10–20 consecutive commits of a real repo

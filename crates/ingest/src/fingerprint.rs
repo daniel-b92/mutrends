@@ -74,6 +74,13 @@
 //!   does that: the old one's tokens changed on one side, the new one's on the other, and the
 //!   earlier one wins the tie. Outside functions, the tokens around a mutant can be those of
 //!   the function next to it, so a new function can do the same.
+//! - The same goes for deleted code. If a function has two identical mutants, the code of one
+//!   of them is deleted and the code next to the other one changes, the tokens around the
+//!   deleted one can be as much like the new ones as those around the one that stays, and the
+//!   earlier one wins the tie. If that is the deleted one, the mutant that stays takes over its
+//!   history, and its own old version is taken for removed. In the stability test, deleting
+//!   the first of two `xs?.map((x) => x.p) ?? []` in a function and editing the arguments next
+//!   to the second one did that.
 //! - Mutants without text have no places to count. They are numbered by their offset among the
 //!   report's mutants without text that match them in every other field, so a partial report
 //!   can change their IDs.
@@ -333,7 +340,9 @@ fn similarity(before: &Fingerprint, after: &Fingerprint) -> u32 {
 ///
 /// Steps 1 and 3 do not know which code is new. If code inserted next to a mutant has an
 /// identical mutant whose tokens around it are as close to the old ones, the new mutant can win
-/// and the old one is taken for added: see the known limitations in the module docs.
+/// and the old one is taken for added. Neither do they know which code is deleted: of two
+/// identical mutants, the deleted one can pass its history to the one that stays, whose old
+/// version is then taken for removed. See the known limitations in the module docs.
 ///
 /// The history has to follow these pairs, not the `id`: after an identical place was inserted
 /// above a mutant, the new mutant has the `id` that the old one had.
@@ -1353,6 +1362,25 @@ mod tests {
         assert_eq!(match_mutants(&before, &after), [Some(0), Some(1)]);
         // Without `v > 0`, nothing ties the two functions together.
         assert_eq!(match_mutants(&before[1..], &after[1..]), [None]);
+    }
+
+    #[test]
+    fn a_deleted_identical_mutant_can_pass_its_history_on() {
+        // Known limitation: the first call is deleted and the argument next to the second one
+        // changed. Both old mutants are as close to the new one, and the earlier one wins.
+        let two = [("v > 0", "true"), ("v > 0", "true")];
+        let before = fingerprints(
+            "a.js",
+            "function f(v) { x(); a(v > 0, b); a(v > 0, c); }",
+            &two,
+        );
+        let after = fingerprints("a.js", "function f(v) { x(); a(v > 0, d); }", &two[..1]);
+
+        assert_eq!(match_mutants(&before, &after), [Some(0)]);
+        // If the code next to the one that stays does not change, it keeps its history.
+        let after = fingerprints("a.js", "function f(v) { x(); a(v > 0, c); }", &two[..1]);
+
+        assert_eq!(match_mutants(&before, &after), [Some(1)]);
     }
 
     #[test]

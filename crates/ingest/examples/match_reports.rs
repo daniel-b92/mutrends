@@ -5,8 +5,11 @@
 //! cargo run --release --example match_reports -- BEFORE.json AFTER.json [DIFF]
 //! ```
 //!
-//! The reports' keys must be relative to the repository root. `DIFF` is optional: the output of
-//! `git diff -U0 --no-renames BEFORE AFTER`. With it, the mutants that stay unmatched are split
+//! The reports' keys must be relative to the repository root. Mutants in a file that only one
+//! report has (added, deleted, renamed or moved) cannot match, so they are counted apart.
+//!
+//! `DIFF` is optional: the output of `git diff -U0 --no-renames BEFORE AFTER`. With it, the
+//! mutants that stay unmatched are split
 //! into those inside a changed hunk, which are expected, and those outside every hunk, which
 //! are listed one by one: each of them is worth a look.
 
@@ -43,7 +46,8 @@ fn main() -> ExitCode {
         totals.before += old_fp.len();
         totals.after += new_fp.len();
         if old.is_none() || new.is_none() {
-            totals.in_one_report_only += old_fp.len() + new_fp.len();
+            totals.only_before += old_fp.len();
+            totals.only_after += new_fp.len();
             continue;
         }
         let (old, new) = (old.unwrap(), new.unwrap());
@@ -122,7 +126,10 @@ struct Totals {
     other_id: usize,
     removed: usize,
     added: usize,
-    in_one_report_only: usize,
+    /// Mutants in a file that only the old report has: deleted, renamed or moved.
+    only_before: usize,
+    /// Mutants in a file that only the new report has: added, renamed or moved.
+    only_after: usize,
     id_disagrees: usize,
     removed_inside: usize,
     added_inside: usize,
@@ -149,7 +156,15 @@ impl Totals {
         println!("  with another id:           {}", self.other_id);
         println!("removed (in both files):     {}", self.removed);
         println!("added (in both files):       {}", self.added);
-        println!("in a file of one report:     {}", self.in_one_report_only);
+        // The path is part of the fingerprint, so only files at the same path can match: this
+        // rate is the one that tells whether the fingerprints are good.
+        println!(
+            "matched at the same path:    {:.2}% of before, {:.2}% of after",
+            percent(matched, self.before - self.only_before),
+            percent(matched, self.after - self.only_after)
+        );
+        println!("in a file only before:       {}", self.only_before);
+        println!("in a file only after:        {}", self.only_after);
         println!("id alone would pair wrongly: {}", self.id_disagrees);
         if with_hunks {
             println!("removed inside a hunk:       {}", self.removed_inside);

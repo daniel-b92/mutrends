@@ -1,0 +1,16 @@
+# The measured commits, oldest first: the first-parent history of `main` from #551 to #567.
+# collect.sh checks that each commit is the first parent of the next one.
+188dc11843ce3eb2433a44983e38dc6ecf7d4f51 #551 release 2.5.0 (starting point)
+1f7db609a25679b9efa607522882c544f99e7795 #552 split CollectionExplorer (moved functions, client)
+9fb66352869605a62dd9d2c3414d07b50e3ee469 #555 highlight failures in CLI output (small addition)
+4e250f4577a107cf673b87aee4591de5b32ee4f7 #556 split CollectionItemProvider (moved functions, shared/fileSystemCache)
+112b6d28e6b19b54288fbc2c18ccddc13cf6598e #542 empty vars:secret blocks (line shifts, shared/fileParsing)
+f174774260664de244db29d9ba39b0585199b3cb #557 no tree/test items in client cache (refactoring, client)
+bcbffea46c56a7666424dda2e541acb82341b76c #558 server owns the collection model (moved code)
+d4e8162dfb19dac29d7772c856eabed367d2414d #560 dependabot (control: 100%)
+dbef8cdac87efc4dd36d4319634f52bb92f244bf #561 dependabot (control: 100%)
+78fbf75c6440b4b4a36021fbee0e5ebc1fc066f5 #562 dependabot (control: 100%)
+97794bc2347d2b653126dd8ef5619f46d609d27c #563 fix explorer refresh (small fix)
+9ac0c14adade002d07aa63848bddba59dd91a9c2 #564 one implementation per file type (20 file renames, server)
+c1c58058307fb971e746ee2eb092345ff0664312 #565 testable request routing (functions extracted from server.ts)
+cb503f07b60bffb446e97499749c6dc76338d28d #567 TS plugin uses shared parsers (additions, shared/fileParsing)

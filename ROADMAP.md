@@ -216,7 +216,7 @@ archive nor SQLite.
     --release -p mutrends-ingest --test fingerprint_properties`.
   - History must follow `match_mutants`, not the `id`: an identical place inserted above shifts
     the occurrence index, so a new mutant can get an old one's `id`.
-  - Limits, accepted for now. Task 5 shows how often they happen:
+  - Limits, accepted for now. Task 5 measured how often they happen:
     - After an identical place is inserted above a mutant, the new mutant gets the old one's
       `id`. `match_mutants` pairs them correctly, so the history must follow the matches
       (task 9).
@@ -230,6 +230,9 @@ archive nor SQLite.
     - New code next to a mutant can take its history if it has an identical mutant whose
       tokens around it are as close to the old ones: `if (v > 0) a(b);` inserted above
       `if (v > 0) a();`. Then the old mutant counts as added. Found in the final review.
+    - The same goes for deleted code: if one of two identical mutants in a function is deleted
+      and the code next to the other one changes, the one that stays can take over the deleted
+      one's history. Found in task 5.
     - Moved code loses its history if the code around it changed and the old function still
       exists.
     - In partial reports, the last matching step takes a function that the report leaves out
@@ -237,9 +240,23 @@ archive nor SQLite.
     - Mutants without text are numbered among the report's mutants without text, so partial
       reports can change their IDs.
     - Renaming a file loses its mutants' history (see the known limitation below).
-- [ ] **5. ID stability test:** run StrykerJS at 10–20 consecutive commits of a real repo
+- [x] **5. ID stability test:** run StrykerJS at 10–20 consecutive commits of a real repo
       and measure how many mutants are matched across commits
       (line insertions, renames, moved functions) – *needs 4*
+  - Measured on 14 consecutive commits of `bruno-vs-code-extension` (TypeScript, about 23,000
+    mutants per commit) with the setup in `tools/stability-test/`. Stryker ran a no-op test
+    command, since the fingerprints don't depend on a mutant's status.
+  - The checkpoint is met. The three Dependabot commits match 100%. In files that keep their
+    path, 97–100% of the mutants match from one commit to the next, and 92% from the first
+    commit to the last. None of the 8 misses outside the diff hunks is a fingerprint bug: 6 are
+    code rewritten in place, 2 come from a tie between identical mutants (see the limits of
+    task 4).
+  - Most of the lost history is code that moved into new files (#552, #556, #558), then file
+    renames (#564). Over the whole range, 88.9% of all mutants keep their history. Task 13
+    follows mutants across files.
+  - The numbers come from one repo, whose refactorings we know. Still open and optional: a
+    second data set (a popular OSS TypeScript library) and a real run with `killedBy` and
+    `coveredBy`.
 
 **Checkpoint:** if the match rate is poor, fix the fingerprints before building on them.
 
@@ -257,6 +274,10 @@ archive nor SQLite.
   - Key a mutant's history by its own identity, carried from commit to commit by
     `match_mutants`, not by its `id`: the same `id` can belong to another mutant at the next
     commit.
+  - Keep matching the reports of two commits in one step that also gets the git diff between
+    them, so that task 13 can change it without touching the rest. The matching is not part of
+    the IDs, so changing it needs no new fingerprint `VERSION`: a rebuild applies it to the
+    whole archive.
 
 **C: Handle partial runs**
 - [ ] **10. Run scope:** `--base <ref>` → changed files and line ranges; tell fresh results from
@@ -265,10 +286,25 @@ archive nor SQLite.
       tested commit per mutant – *needs 9, 10*
 - [ ] **12. Retire mutants** whose code is gone or changed according to git – *needs 11*
 
+**D: Follow mutants across files**
+- [ ] **13. Match across files:** pair the mutants left unmatched in files that were renamed,
+      shrunk or deleted with those in files that are new or grew at the same commit –
+      *needs 6, 9*
+  - Renamed files: use git rename detection. In task 5, #564 renamed 20 files: 640 mutants
+    only before, 782 only after.
+  - Code moved into new files with other content, which git doesn't take for a rename: in
+    task 5, up to about 60% of the lost mutants of #552 and #556 had the same mutant in a new
+    file of the same commit (an upper bound), 9% of those of #558.
+  - Identical mutants are common across files (e.g. `?? []`), so the fuzzy key without the
+    path is not enough. Also compare the function name or the tokens around the mutant: a lost
+    history is better than one passed to the wrong mutant.
+  - In partial reports, a missing file is not a deleted one: match only across files that git
+    shows as changed (see task 10).
+
 Tasks 6 and 7 don't depend on group A and can be done in parallel.
 
 **Known limitation:** the file path is part of both the ID and the fuzzy match, so renaming a file
-loses its mutants' history. Follow-up: use git rename detection.
+or moving code into another file loses its mutants' history. Follow-up: task 13.
 
 **Crates:** `serde`, `serde_json`, `tree-sitter`, `tree-sitter-javascript`,
 `tree-sitter-typescript`, `rusqlite`, `gix`, `clap`, `anyhow`/`thiserror`, `sha2` or `blake3`

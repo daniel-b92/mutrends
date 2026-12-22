@@ -33,6 +33,35 @@ mutrends show survivors --age
 
 These commands are planned, not implemented yet.
 
+## How well mutants are recognized
+
+Engines don't keep their mutant IDs stable from run to run, so mutrends computes its own. They
+are based on the file path, the enclosing function, the mutated code and the kind of mutation.
+Between two commits, a mutant usually keeps its history when:
+
+- lines are added or removed above it, or its file changes somewhere else,
+- its function is renamed,
+- the commit doesn't change any source code, like a dependency update.
+
+It loses its history and shows up as a new mutant when:
+
+- its file is renamed,
+- its code moves into another file,
+- its code moves into another function and the code around it changes.
+
+Rarely, a mutant's history goes to the wrong mutant: when a function has identical mutants,
+such as two copies of `items?.map(...) ?? []`, and the code next to them changes.
+
+**Measured** on 14 consecutive commits of one TypeScript project, with about 23,000 mutants
+each and several large refactorings: in files that kept their path, 97–100% of the mutants
+kept their history from one commit to the next, and 92% from the first commit to the last.
+Most of the lost history was code that moved into new files. The test used a single project,
+so the numbers are a first estimate, not a promise. Following mutants across renamed files and
+moved code is planned.
+
+The docs of [`crates/ingest/src/fingerprint.rs`](crates/ingest/src/fingerprint.rs) list what
+is guaranteed, what is best effort and what is a known limitation.
+
 ## Supported engines
 
 mutrends reads the

@@ -1,0 +1,10 @@
+{
+  "name": "mutrends-stability-test-tools",
+  "version": "0.0.0",
+  "private": true,
+  "description": "StrykerJS for the ID stability test (phase 1, task 5): installed apart from the measured repository",
+  "devDependencies": {
+    "@stryker-mutator/core": "10.2.0",
+    "typescript": "6.0.3"
+  }
+}

@@ -4,6 +4,7 @@
 //! any JavaScript line terminator, also one inside a string, and columns are UTF-16 code units.
 //! Tree-sitter counts bytes and only knows `\n`, so locations are turned into byte offsets here.
 
+use std::cell::OnceCell;
 use std::ops::Range;
 
 use tree_sitter::{Language, Node, Parser, Tree};
@@ -26,6 +27,8 @@ pub struct SourceFile<'a> {
     tree: Tree,
     /// Byte offset of the start of each line.
     line_starts: Vec<usize>,
+    /// Byte ranges of the tokens without comments, in source order. Found when first needed.
+    tokens: OnceCell<Vec<Range<usize>>>,
 }
 
 /// The code a mutant replaced.
@@ -43,9 +46,16 @@ pub struct MutatedNode<'a> {
     pub node_range: Range<usize>,
     /// Name of the enclosing function or method, qualified by the functions, classes and
     /// objects around it, such as `Cart.add`. A function counts as enclosing itself, and
-    /// anonymous functions are left out. Outside any named function this is the name of the
-    /// surrounding class, such as `Cart` for a field initializer, and `None` outside classes.
+    /// anonymous functions are left out, with one exception: outside named functions, an
+    /// anonymous function that is an argument of a call takes the name of what the call is
+    /// assigned to, such as `B` in `const B = memo(() => …)`. Outside any named function this
+    /// is the name of the surrounding class, such as `Cart` for a field initializer, and `None`
+    /// outside classes. A name of several tokens, such as `module.exports.f`, is written without
+    /// the whitespace and comments between them, so line breaks and formatting do not change it.
     pub function: Option<String>,
+    /// Whether the code starts or ends inside a token, such as `x > 0` in `max > 0` or in a
+    /// comment. An engine mutates whole nodes, so no mutant is expected there.
+    pub splits_token: bool,
 }
 
 impl<'a> SourceFile<'a> {
@@ -67,6 +77,7 @@ impl<'a> SourceFile<'a> {
             source,
             tree,
             line_starts: line_starts(source),
+            tokens: OnceCell::new(),
         })
     }
 
@@ -75,19 +86,124 @@ impl<'a> SourceFile<'a> {
         let out_of_bounds = || LocateError::OutOfBounds(location);
         let start = self.offset(location.start).ok_or_else(out_of_bounds)?;
         let end = self.offset(location.end).ok_or_else(out_of_bounds)?;
-        let text = self.source.get(start..end).ok_or_else(out_of_bounds)?;
+        self.locate_bytes(start, end).ok_or_else(out_of_bounds)
+    }
+
+    /// Finds the node at every place in the source where `text` occurs, in source order. The
+    /// places may overlap. Nothing is found for empty text.
+    ///
+    /// Line endings do not matter: a place matches if it equals `text` once `\r\n` is turned
+    /// into `\n` in both, so in a file with mixed line endings a block with `\r\n` is a place of
+    /// the same block with `\n`.
+    ///
+    /// Places that start or end inside a token, such as `x > 0` in `max > 0` or in a comment,
+    /// are found too, marked by [`MutatedNode::splits_token`]. Each place is located the way a
+    /// mutant with that text would be, so a mutant is always among the places of its own text.
+    pub fn occurrences(&self, text: &str) -> Vec<MutatedNode<'a>> {
+        let text = text.replace("\r\n", "\n");
+        if text.is_empty() {
+            return Vec::new();
+        }
+        // A place starts with the part of `text` before its first line feed, byte for byte.
+        let prefix = text.split('\n').next().unwrap_or_default();
+        let starts: Vec<usize> = if prefix.is_empty() {
+            // `text` starts with a line feed, which a `\r\n` matches too.
+            self.source
+                .match_indices('\n')
+                .flat_map(|(p, _)| {
+                    let crlf = self.source[..p].ends_with('\r');
+                    crlf.then(|| p - 1).into_iter().chain([p])
+                })
+                .collect()
+        } else {
+            let mut starts = Vec::new();
+            let mut from = 0;
+            while let Some(offset) = self.source[from..].find(prefix) {
+                let start = from + offset;
+                starts.push(start);
+                // The next place may start inside this one, but not inside a character.
+                from = start
+                    + self.source[start..]
+                        .chars()
+                        .next()
+                        .map_or(1, char::len_utf8);
+            }
+            starts
+        };
+        starts
+            .into_iter()
+            .filter_map(|start| {
+                let end = start + matched_len(&self.source[start..], &text)?;
+                self.locate_bytes(start, end)
+            })
+            .collect()
+    }
+
+    /// Up to `count` tokens right before and up to `count` right after `range`, nearest last
+    /// and nearest first. Comments are left out, and so is a token that `range` splits.
+    ///
+    /// Only tokens in the body of the innermost function or class around `range` count, so its
+    /// name and parameters are never among them: renaming a function does not change the tokens
+    /// around the code in it.
+    pub fn tokens_around(&self, range: Range<usize>, count: usize) -> [Vec<&'a str>; 2] {
+        let root = self.tree.root_node();
+        let node = root
+            .named_descendant_for_byte_range(range.start, range.end)
+            .unwrap_or(root);
+        let bounds = std::iter::successors(Some(node), Node::parent)
+            .filter(|&node| is_function(node) || name_of(node).is_some())
+            .filter_map(|node| node.child_by_field_name("body"))
+            .map(|body| body.byte_range())
+            .find(|body| body.start <= range.start && range.end <= body.end)
+            .unwrap_or(0..self.source.len());
+
+        let tokens = self.tokens.get_or_init(|| token_ranges(root));
+        let text = |token: &Range<usize>| &self.source[token.clone()];
+        let before_end = tokens.partition_point(|token| token.end <= range.start);
+        let after_start = tokens.partition_point(|token| token.start < range.end);
+        let mut before: Vec<&str> = tokens[..before_end]
+            .iter()
+            .rev()
+            .take_while(|token| token.start >= bounds.start)
+            .take(count)
+            .map(text)
+            .collect();
+        before.reverse();
+        let after = tokens[after_start..]
+            .iter()
+            .take_while(|token| token.end <= bounds.end)
+            .take(count)
+            .map(text)
+            .collect();
+        [before, after]
+    }
+
+    /// Whether a token, such as an identifier, a string fragment or a comment, starts before
+    /// `offset` and ends after it.
+    fn inside_token(&self, offset: usize) -> bool {
+        self.tree
+            .root_node()
+            .descendant_for_byte_range(offset, offset)
+            .is_some_and(|node| {
+                node.child_count() == 0 && node.start_byte() < offset && offset < node.end_byte()
+            })
+    }
+
+    fn locate_bytes(&self, start: usize, end: usize) -> Option<MutatedNode<'a>> {
+        let text = self.source.get(start..end)?;
 
         let root = self.tree.root_node();
         let node = root
             .named_descendant_for_byte_range(start, end)
             .unwrap_or(root);
 
-        Ok(MutatedNode {
+        Some(MutatedNode {
             node_type: node.kind().to_owned(),
             text,
             range: start..end,
             node_range: node.byte_range(),
             function: self.qualified_name(node),
+            splits_token: self.inside_token(start) || self.inside_token(end),
         })
     }
 
@@ -111,19 +227,96 @@ impl<'a> SourceFile<'a> {
 
     /// The names of `node` and its ancestors, outermost first, joined with dots.
     fn qualified_name(&self, node: Node) -> Option<String> {
+        let ancestors: Vec<Node> = std::iter::successors(Some(node), Node::parent).collect();
+
+        // Outermost first, because a function named after a call only counts outside of
+        // named functions. Inside one, the function around it already tells mutants apart,
+        // and the name would depend on the name of a local variable.
+        let mut in_named_function = false;
+        let mut name_nodes: Vec<Option<Node>> = ancestors
+            .iter()
+            .rev()
+            .map(|&node| {
+                let name = name_of(node).or_else(|| {
+                    (!in_named_function && is_function(node))
+                        .then(|| call_assigned_name(node))
+                        .flatten()
+                });
+                in_named_function |= name.is_some() && is_function(node);
+                name
+            })
+            .collect();
+        name_nodes.reverse();
+
         let mut names = Vec::new();
-        for node in std::iter::successors(Some(node), Node::parent) {
+        for (node, name) in ancestors.into_iter().zip(name_nodes) {
             // An object only qualifies what is inside it: a value in `const o = { a: 1 }`
             // belongs to the function around `o`.
             if node.kind() == "object" && names.is_empty() {
                 continue;
             }
-            if let Some(name) = name_of(node) {
-                names.push(unquoted(&self.source[name.byte_range()]));
+            if let Some(name) = name {
+                names.push(unquoted(&self.tokens(name)).to_owned());
             }
         }
         names.reverse();
         (!names.is_empty()).then(|| names.join("."))
+    }
+
+    /// The code of `node` without the whitespace and comments between its tokens, so that
+    /// `module.exports\n  .f` is `module.exports.f`. Whitespace inside a token, as in a string,
+    /// is kept.
+    fn tokens(&self, node: Node) -> String {
+        let mut text = String::new();
+        let mut at = node.start_byte();
+        // Code between the tokens that no child spans, such as the content of a string in some
+        // grammars, is kept if it is more than whitespace.
+        let push_gap = |text: &mut String, gap: &str| {
+            if !gap.trim().is_empty() {
+                text.push_str(gap);
+            }
+        };
+        for leaf in leaves(node) {
+            push_gap(&mut text, &self.source[at..leaf.start_byte()]);
+            if !leaf.is_extra() {
+                text.push_str(&self.source[leaf.byte_range()]);
+            }
+            at = leaf.end_byte();
+        }
+        push_gap(&mut text, &self.source[at..node.end_byte()]);
+        text
+    }
+}
+
+/// The tokens of `node` in source order, comments included.
+fn leaves(node: Node) -> Vec<Node> {
+    if node.child_count() == 0 || node.is_extra() {
+        return vec![node];
+    }
+    let mut cursor = node.walk();
+    node.children(&mut cursor).flat_map(leaves).collect()
+}
+
+/// The byte ranges of the tokens of the tree, comments and empty tokens left out, in source
+/// order. Walks the tree without recursion, so deeply nested code cannot overflow the stack.
+fn token_ranges(root: Node) -> Vec<Range<usize>> {
+    let mut tokens = Vec::new();
+    let mut cursor = root.walk();
+    loop {
+        let node = cursor.node();
+        if node.child_count() == 0 || node.is_extra() {
+            // Tree-sitter inserts empty tokens where it recovers from a syntax error.
+            if !node.is_extra() && !node.byte_range().is_empty() {
+                tokens.push(node.byte_range());
+            }
+        } else if cursor.goto_first_child() {
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return tokens;
+            }
+        }
     }
 }
 
@@ -140,6 +333,29 @@ fn language(path: &str) -> Option<Language> {
 
 fn is_line_terminator(c: char) -> bool {
     matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
+}
+
+/// The length of the start of `source` that equals `text` once its `\r\n` are turned into `\n`,
+/// if it does. A `\n` of `text` matches a `\r\n` or a `\n`. A `\r` of `source` before a `\n` is
+/// part of that line ending, so it only matches a `\r` of `text` at the very end of the match:
+/// `a\r` in `a\r\n` is no line ending yet. At each step at most one rule applies, so the first
+/// match is the only one.
+fn matched_len(source: &str, text: &str) -> Option<usize> {
+    let (source, text) = (source.as_bytes(), text.as_bytes());
+    let mut i = 0;
+    for (j, &byte) in text.iter().enumerate() {
+        let crlf = source[i..].starts_with(b"\r\n");
+        if byte == b'\n' && crlf {
+            i += 2;
+        } else if crlf && j + 1 < text.len() {
+            return None;
+        } else if source.get(i) == Some(&byte) {
+            i += 1;
+        } else {
+            return None;
+        }
+    }
+    Some(i)
 }
 
 fn line_starts(source: &str) -> Vec<usize> {
@@ -169,6 +385,18 @@ fn name_of(node: Node) -> Option<Node> {
     }
 }
 
+fn is_function(node: Node) -> bool {
+    matches!(
+        node.kind(),
+        "function_declaration"
+            | "generator_function_declaration"
+            | "method_definition"
+            | "function_expression"
+            | "generator_function"
+            | "arrow_function"
+    )
+}
+
 /// `name` without the quotes of a key such as `'add'`.
 fn unquoted(name: &str) -> &str {
     let quotes = ['"', '\''];
@@ -196,6 +424,25 @@ fn assigned_name(value: Node) -> Option<Node> {
     parent
         .child_by_field_name(name_field)
         .filter(|name| !matches!(name.kind(), "object_pattern" | "array_pattern"))
+}
+
+/// The name of the variable, property or field that a call is assigned to, if `function` is an
+/// argument of that call, as in `const B = memo(() => …)`. The call may be an argument of
+/// another call, as in `memo(forwardRef(() => …))`.
+fn call_assigned_name(function: Node) -> Option<Node> {
+    let mut value = function;
+    loop {
+        let arguments = with_wrappers(value).parent()?;
+        let call = arguments.parent()?;
+        if arguments.kind() != "arguments"
+            || call.kind() != "call_expression"
+            || call.child_by_field_name("arguments") != Some(arguments)
+        {
+            // `value` is no argument. That is the end, unless it is a call itself.
+            return (value != function).then(|| assigned_name(value)).flatten();
+        }
+        value = call;
+    }
 }
 
 /// The outermost node around `value` that still evaluates to it, such as `(value) as T`.
@@ -376,6 +623,128 @@ mod tests {
     }
 
     #[test]
+    fn names_a_function_after_the_call_it_is_passed_to() {
+        for (source, expected) in [
+            ("const B = memo(() => x > 0);", Some("B")),
+            ("const B = memo(function () { x > 0; });", Some("B")),
+            ("const B = memo(forwardRef(() => x > 0));", Some("B")),
+            ("const B = a(b(c(() => x > 0)));", Some("B")),
+            ("const B = a(1, () => x > 0, 2);", Some("B")),
+            ("B = memo(() => x > 0);", Some("B")),
+            (
+                "module.exports.B = memo(() => x > 0);",
+                Some("module.exports.B"),
+            ),
+            ("class A { m = debounce(() => x > 0); }", Some("A.m")),
+            ("const o = { p: memo(() => x > 0) };", Some("o.p")),
+            (
+                "const A = class { m = debounce(() => x > 0); };",
+                Some("A.m"),
+            ),
+            // Parentheses do not hide the name.
+            ("const B = (memo((() => x > 0)));", Some("B")),
+            // A function's own name still wins.
+            ("const B = memo(function g() { x > 0; });", Some("g")),
+            // Local variables are not names: the function around them is enough.
+            (
+                "function f() { const xs = items.filter((x) => x > 0); }",
+                Some("f"),
+            ),
+            (
+                "class A { m() { const f = memo(() => x > 0); } }",
+                Some("A.m"),
+            ),
+            (
+                "const B = memo(() => { const C = memo(() => x > 0); });",
+                Some("B"),
+            ),
+            (
+                "const f = () => { const C = memo(() => x > 0); };",
+                Some("f"),
+            ),
+            // Outside named functions, a call is not different from anywhere else.
+            ("const xs = items.filter((x) => x > 0);", Some("xs")),
+            // Only a direct argument of the assigned call is named after it.
+            ("const B = memo(() => 1)(() => x > 0);", Some("B")),
+            ("const B = a.memo(() => x > 0).bind(1);", None),
+            ("const B = memo(x, [() => x > 0]);", None),
+            ("const B = memo({ f: () => x > 0 });", Some("f")),
+            ("const B = (() => x > 0)();", None),
+            ("const B = memo(() => x > 0)();", None),
+            ("const { B } = memo(() => x > 0);", None),
+            ("export default memo(() => x > 0);", None),
+            ("memo(() => x > 0);", None),
+            ("f(() => x > 0);", None),
+        ] {
+            for path in ["a.js", "a.ts", "a.tsx"] {
+                let file = parse(path, source);
+
+                let node = find(&file, "x > 0");
+
+                assert_eq!(node.function.as_deref(), expected, "{path}: {source}");
+            }
+        }
+    }
+
+    #[test]
+    fn whitespace_and_comments_are_not_part_of_a_name() {
+        for (source, expected) in [
+            (
+                "module.exports\n  .B = memo(() => x > 0);",
+                "module.exports.B",
+            ),
+            (
+                "module.exports\r\n  .B = memo(() => x > 0);",
+                "module.exports.B",
+            ),
+            (
+                "module /* c */ . exports.f = () => x > 0;",
+                "module.exports.f",
+            ),
+            (
+                "module.exports // c\n  .f = () => x > 0;",
+                "module.exports.f",
+            ),
+            ("a [ 'b' ] = () => x > 0;", "a['b']"),
+            (
+                "class A { [Symbol\n.iterator]() { x > 0; } }",
+                "A.[Symbol.iterator]",
+            ),
+            // Whitespace inside a token stays.
+            ("const o = { 'a  b': () => x > 0 };", "o.a  b"),
+            ("a[`b  c`] = () => x > 0;", "a[`b  c`]"),
+        ] {
+            for path in ["a.js", "a.ts"] {
+                let file = parse(path, source);
+
+                let found = file.occurrences("x > 0");
+
+                assert_eq!(
+                    found[0].function.as_deref(),
+                    Some(expected),
+                    "{path}: {source:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_call_does_not_hide_type_annotations() {
+        for source in [
+            "const B = memo<Props>(() => x > 0);",
+            "const B = (memo(() => x > 0) as F);",
+            "const B = memo((() => x > 0) as F);",
+            "const B = memo(forwardRef<T, P>(() => x > 0))!;",
+        ] {
+            let file = parse("a.ts", source);
+
+            let node = find(&file, "x > 0");
+
+            assert_eq!(node.function.as_deref(), Some("B"), "{source}");
+        }
+    }
+
+    #[test]
     fn type_annotations_do_not_hide_the_name() {
         for (source, expected) in [
             ("const o = { m() { x > 0; } } as const;", "o.m"),
@@ -393,6 +762,94 @@ mod tests {
             let node = find(&file, "x > 0");
 
             assert_eq!(node.function.as_deref(), Some(expected), "{source}");
+        }
+    }
+
+    #[test]
+    fn finds_all_occurrences_of_a_text_in_source_order() {
+        // The places are in two functions, and one is not a node of its own.
+        let file = parse(
+            "a.js",
+            "function f() { x > 0; }\nconst g = () => x > 0;\ny + x > 0;",
+        );
+
+        let found = file.occurrences("x > 0");
+
+        let places: Vec<_> = found
+            .iter()
+            .map(|n| (n.node_type.as_str(), n.function.as_deref()))
+            .collect();
+        assert_eq!(
+            places,
+            [
+                ("binary_expression", Some("f")),
+                ("binary_expression", Some("g")),
+                ("binary_expression", None)
+            ]
+        );
+        assert!(
+            found
+                .windows(2)
+                .all(|w| w[0].range.start < w[1].range.start)
+        );
+
+        let overlapping = parse("a.js", "é + é + é;").occurrences("é + é");
+        assert_eq!(overlapping.len(), 2);
+        assert!(file.occurrences("").is_empty());
+    }
+
+    #[test]
+    fn occurrences_ignore_line_endings() {
+        let source = "f(a,\nb); f(a,\r\nb); f(a,\rb);";
+        let file = parse("a.js", source);
+
+        for text in ["a,\nb", "a,\r\nb"] {
+            let texts: Vec<_> = file.occurrences(text).iter().map(|n| n.text).collect();
+            assert_eq!(texts, ["a,\nb", "a,\r\nb"], "{text:?}");
+        }
+        // A text that starts with a line ending finds both kinds.
+        let texts: Vec<_> = file.occurrences("\nb").iter().map(|n| n.text).collect();
+        assert_eq!(texts, ["\nb", "\r\nb", "\nb"]);
+    }
+
+    #[test]
+    fn a_carriage_return_before_a_line_feed_only_matches_at_the_end() {
+        assert_eq!(matched_len("a\r\nb", "a\nb"), Some(4));
+        assert_eq!(matched_len("a\r\nb", "a\r"), Some(2));
+        // `\r\r\n` is `\r\n` with LF line endings, but `\r\n` is `\n`.
+        assert_eq!(matched_len("\r\r\n", "\r\n"), Some(3));
+        assert_eq!(matched_len("\r\n", "\r\n"), None);
+        assert_eq!(matched_len("a\nb", "a\r\nb"), None);
+        assert_eq!(matched_len("a", "ab"), None);
+    }
+
+    #[test]
+    fn marks_occurrences_that_start_or_end_inside_a_token() {
+        for source in [
+            "max > 0;",
+            "x > 01;",
+            "f('(x > 0)');",
+            "f(`x > 0 `);",
+            "f(/x > 0+/);",
+            "// x > 0",
+            "/* x > 0 */",
+        ] {
+            let file = parse("a.js", source);
+
+            let found = file.occurrences("x > 0");
+
+            assert_eq!(found.len(), 1, "{source}");
+            assert!(found[0].splits_token, "{source}");
+        }
+        // Tokens may touch each other, or the ends of the source. A string that is just the
+        // text is a token of its own, but a node of another type.
+        for source in ["x > 0", "(x > 0)", "!x > 0;", "f(x > 0)", "f('x > 0');"] {
+            let file = parse("a.js", source);
+
+            let found = file.occurrences("x > 0");
+
+            assert_eq!(found.len(), 1, "{source}");
+            assert!(!found[0].splits_token, "{source}");
         }
     }
 
@@ -438,5 +895,78 @@ mod tests {
                 "{error}"
             );
         }
+    }
+
+    /// The tokens around the first occurrence of `text`.
+    fn around<'a>(file: &SourceFile<'a>, text: &str, count: usize) -> [Vec<&'a str>; 2] {
+        let start = file.source.find(text).unwrap();
+        file.tokens_around(start..start + text.len(), count)
+    }
+
+    #[test]
+    fn finds_the_tokens_around_code_without_comments() {
+        let file = parse("a.js", "a(); /* x */ if (v > 0) { b(); } c();");
+
+        assert_eq!(
+            around(&file, "v > 0", 3),
+            [vec![";", "if", "("], vec![")", "{", "b"]]
+        );
+        // At the start and end of the file there are fewer.
+        assert_eq!(around(&file, "a()", 2), [vec![], vec![";", "if"]]);
+        assert_eq!(around(&file, "c()", 9)[1], [";"]);
+    }
+
+    #[test]
+    fn a_split_token_is_not_around_the_code() {
+        let file = parse("a.js", "if (max > 0) a();");
+
+        assert_eq!(around(&file, "x > 0", 2), [vec!["if", "("], vec![")", "a"]]);
+    }
+
+    #[test]
+    fn the_tokens_around_code_stay_in_its_function_or_class() {
+        for (source, text, expected) in [
+            // The name and the parameters are left out.
+            (
+                "function f(v) { v > 0; }",
+                "v > 0",
+                [vec!["{"], vec![";", "}"]],
+            ),
+            ("const f = (v) => v > 0;", "v > 0", [vec![], vec![]]),
+            (
+                "class A { m(v) { return v; } }",
+                "return v;",
+                [vec!["{"], vec!["}"]],
+            ),
+            (
+                "class A { x = 1; }",
+                "1",
+                [vec!["{", "x", "="], vec![";", "}"]],
+            ),
+            // The whole body of a function.
+            (
+                "a(); function f() { b(); } c();",
+                "{ b(); }",
+                [vec![], vec![]],
+            ),
+            // A whole function is bounded by the code around it.
+            (
+                "a(); function f() {} c();",
+                "function f() {}",
+                [vec!["a", "(", ")", ";"], vec!["c", "(", ")", ";"]],
+            ),
+        ] {
+            let file = parse("a.js", source);
+
+            assert_eq!(around(&file, text, 4), expected, "{source}");
+        }
+    }
+
+    #[test]
+    fn finds_the_tokens_of_deeply_nested_code() {
+        let source = format!("{}x{};", "(".repeat(2000), ")".repeat(2000));
+        let file = parse("a.js", &source);
+
+        assert_eq!(around(&file, "x", 1), [vec!["("], vec![")"]]);
     }
 }

@@ -1,8 +1,9 @@
 //! Parses the real StrykerJS reports in `fixtures/stryker-sample`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use mutrends_ingest::fingerprint::{MutantId, fingerprint_file, match_mutants};
 use mutrends_ingest::locate::{MutatedNode, SourceFile};
 use mutrends_ingest::report::{Mutant, MutantStatus, Report};
 
@@ -182,4 +183,97 @@ fn identical_mutants_differ_only_in_range() {
         .collect();
 
     assert_eq!(conditions.len(), 2);
+}
+
+/// The mutants of a report by ID, with the function and the original text of each.
+///
+/// The reports differ in the order of their mutants, so this is a map.
+fn by_id(report: &Report) -> BTreeMap<MutantId, (String, String)> {
+    let mut all = BTreeMap::new();
+    for (path, file) in &report.files {
+        let source = SourceFile::parse(path, &file.source).unwrap();
+        let fingerprints = fingerprint_file(path, file).unwrap();
+        for (mutant, fingerprint) in file.mutants.iter().zip(fingerprints) {
+            let node = source.locate(mutant.location).unwrap();
+            let function = node.function.unwrap_or_default();
+            let description = format!("{path} {function}: {} {:?}", mutant.mutator_name, node.text);
+            all.insert(fingerprint.id, (function, description));
+        }
+    }
+    all
+}
+
+#[test]
+fn fingerprints_are_unique_within_a_file() {
+    for name in FIXTURES {
+        for (path, file) in &fixture(name).files {
+            let fingerprints = fingerprint_file(path, file).unwrap();
+
+            let ids: BTreeSet<_> = fingerprints.iter().map(|f| f.id).collect();
+
+            assert_eq!(ids.len(), file.mutants.len(), "{name} {path}");
+            // Matching a file with itself pairs every mutant with itself.
+            let identity: Vec<_> = (0..file.mutants.len()).map(Some).collect();
+            assert_eq!(match_mutants(&fingerprints, &fingerprints), identity);
+        }
+    }
+}
+
+/// The engine's IDs differ between runs, and reused results look different. None of it may
+/// matter: all reports of state B contain the same mutants.
+#[test]
+fn fingerprints_do_not_depend_on_the_run() {
+    let expected = by_id(&fixture("full-after.json"));
+
+    assert_eq!(expected.len(), 62);
+    for name in ["incremental.json", "incremental-scoped.json"] {
+        assert_eq!(by_id(&fixture(name)), expected, "{name}");
+    }
+}
+
+/// `changes.patch` inserts a line at the top of `pricing.js`, which moves every mutant in it,
+/// and rewrites the return expression of `applyDiscount`.
+#[test]
+fn only_the_mutants_of_changed_code_get_new_fingerprints() {
+    let before = by_id(&fixture("full.json"));
+    let after = by_id(&fixture("full-after.json"));
+
+    let gone: Vec<_> = before.keys().filter(|id| !after.contains_key(id)).collect();
+    let new: Vec<_> = after.keys().filter(|id| !before.contains_key(id)).collect();
+
+    // The block of the function holds the changed line, so it changed as well.
+    assert_eq!((gone.len(), new.len()), (4, 4));
+    for id in gone {
+        assert_eq!(before[id].0, "applyDiscount", "{}", before[id].1);
+    }
+    for id in new {
+        assert_eq!(after[id].0, "applyDiscount", "{}", after[id].1);
+    }
+}
+
+/// Renaming `sizeLabel` gives its mutants new IDs, but they still match their old selves. The new name is as
+/// long as the old one, so the locations still fit.
+#[test]
+fn renaming_a_function_keeps_the_matches() {
+    let report = fixture("full.json");
+    let file = &report.files["src/pricing.js"];
+    let mut renamed = file.clone();
+    renamed.source = file.source.replace("sizeLabel", "labelSize");
+
+    let before = fingerprint_file("src/pricing.js", file).unwrap();
+    let after = fingerprint_file("src/pricing.js", &renamed).unwrap();
+
+    let identity: Vec<_> = (0..file.mutants.len()).map(Some).collect();
+    assert_eq!(match_mutants(&before, &after), identity);
+
+    let source = SourceFile::parse("src/pricing.js", &file.source).unwrap();
+    let mut in_size_label = 0;
+    for ((mutant, before), after) in file.mutants.iter().zip(&before).zip(&after) {
+        let function = source.locate(mutant.location).unwrap().function;
+        assert_eq!(before.fuzzy_key, after.fuzzy_key);
+        let renamed = function.as_deref() == Some("sizeLabel");
+        assert_eq!(before.id != after.id, renamed, "{function:?}");
+        in_size_label += usize::from(renamed);
+    }
+    assert!(in_size_label > 0);
 }

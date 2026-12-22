@@ -1,0 +1,244 @@
+//! Matches the mutants of two reports of the same project, as the stability test (task 5 of the
+//! roadmap) needs.
+//!
+//! ```text
+//! cargo run --release --example match_reports -- BEFORE.json AFTER.json [DIFF]
+//! ```
+//!
+//! The reports' keys must be relative to the repository root. `DIFF` is optional: the output of
+//! `git diff -U0 --no-renames BEFORE AFTER`. With it, the mutants that stay unmatched are split
+//! into those inside a changed hunk, which are expected, and those outside every hunk, which
+//! are listed one by one: each of them is worth a look.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::process::ExitCode;
+
+use mutrends_ingest::fingerprint::{Fingerprint, fingerprint_file, match_mutants};
+use mutrends_ingest::report::{FileResult, Mutant, Report};
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let (before, after, diff) = match args.as_slice() {
+        [before, after] => (before, after, None),
+        [before, after, diff] => (before, after, Some(diff)),
+        _ => {
+            eprintln!("usage: match_reports BEFORE.json AFTER.json [GIT-DIFF-U0]");
+            return ExitCode::from(2);
+        }
+    };
+    let before = read_report(before);
+    let after = read_report(after);
+    let diff =
+        diff.map(|path| std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{path}: {e}")));
+    let hunks = diff.as_deref().map(parse_diff);
+
+    let mut totals = Totals::default();
+    let mut misses_outside = Vec::new();
+    let paths: BTreeSet<&String> = before.files.keys().chain(after.files.keys()).collect();
+    for path in paths {
+        let old = before.files.get(path);
+        let new = after.files.get(path);
+        let old_fp = old.map(|file| fingerprints(path, file)).unwrap_or_default();
+        let new_fp = new.map(|file| fingerprints(path, file)).unwrap_or_default();
+        totals.before += old_fp.len();
+        totals.after += new_fp.len();
+        if old.is_none() || new.is_none() {
+            totals.in_one_report_only += old_fp.len() + new_fp.len();
+            continue;
+        }
+        let (old, new) = (old.unwrap(), new.unwrap());
+
+        let matches = match_mutants(&old_fp, &new_fp);
+        let mut taken = vec![false; old_fp.len()];
+        for (j, matched) in matches.iter().enumerate() {
+            match *matched {
+                Some(i) => {
+                    taken[i] = true;
+                    if old_fp[i].id == new_fp[j].id {
+                        totals.same_id += 1;
+                    } else {
+                        totals.other_id += 1;
+                    }
+                }
+                None => totals.added += 1,
+            }
+        }
+        totals.removed += taken.iter().filter(|&&t| !t).count();
+
+        // How often would following the `id` alone disagree with `match_mutants`?
+        let old_by_id: HashMap<_, _> = old_fp.iter().enumerate().map(|(i, f)| (f.id, i)).collect();
+        for (j, f) in new_fp.iter().enumerate() {
+            if old_by_id.get(&f.id).copied() != matches[j] && old_by_id.contains_key(&f.id) {
+                totals.id_disagrees += 1;
+            }
+        }
+
+        let Some(hunks) = &hunks else { continue };
+        let file_hunks = hunks.get(path.as_str());
+        let mut check = |side: Side, file: &FileResult, index: usize| {
+            let mutant = &file.mutants[index];
+            let ranges = file_hunks.map(|h| match side {
+                Side::Removed => &h.old,
+                Side::Added => &h.new,
+            });
+            if ranges.is_some_and(|ranges| touches(ranges, mutant)) {
+                match side {
+                    Side::Removed => totals.removed_inside += 1,
+                    Side::Added => totals.added_inside += 1,
+                }
+            } else {
+                misses_outside.push(describe(side, path, file, mutant));
+            }
+        };
+        for (i, _) in taken.iter().enumerate().filter(|(_, t)| !**t) {
+            check(Side::Removed, old, i);
+        }
+        for (j, _) in matches.iter().enumerate().filter(|(_, m)| m.is_none()) {
+            check(Side::Added, new, j);
+        }
+    }
+
+    totals.print(hunks.is_some(), misses_outside.len());
+    for miss in &misses_outside {
+        println!("{miss}");
+    }
+    ExitCode::SUCCESS
+}
+
+fn read_report(path: &str) -> Report {
+    let json = std::fs::read(path).unwrap_or_else(|e| panic!("{path}: {e}"));
+    Report::from_json(&json).unwrap_or_else(|e| panic!("{path}: {e}"))
+}
+
+fn fingerprints(path: &str, file: &FileResult) -> Vec<Fingerprint> {
+    fingerprint_file(path, file).unwrap_or_else(|e| panic!("{path}: {e}"))
+}
+
+#[derive(Default)]
+struct Totals {
+    before: usize,
+    after: usize,
+    same_id: usize,
+    other_id: usize,
+    removed: usize,
+    added: usize,
+    in_one_report_only: usize,
+    id_disagrees: usize,
+    removed_inside: usize,
+    added_inside: usize,
+}
+
+impl Totals {
+    fn print(&self, with_hunks: bool, outside: usize) {
+        let matched = self.same_id + self.other_id;
+        let percent = |n: usize, of: usize| {
+            if of == 0 {
+                100.0
+            } else {
+                100.0 * n as f64 / of as f64
+            }
+        };
+        println!("mutants before:              {}", self.before);
+        println!("mutants after:               {}", self.after);
+        println!(
+            "matched:                     {matched} ({:.2}% of before, {:.2}% of after)",
+            percent(matched, self.before),
+            percent(matched, self.after)
+        );
+        println!("  with the same id:          {}", self.same_id);
+        println!("  with another id:           {}", self.other_id);
+        println!("removed (in both files):     {}", self.removed);
+        println!("added (in both files):       {}", self.added);
+        println!("in a file of one report:     {}", self.in_one_report_only);
+        println!("id alone would pair wrongly: {}", self.id_disagrees);
+        if with_hunks {
+            println!("removed inside a hunk:       {}", self.removed_inside);
+            println!("added inside a hunk:         {}", self.added_inside);
+            println!("unmatched outside the hunks: {outside}");
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Side {
+    Removed,
+    Added,
+}
+
+fn describe(side: Side, path: &str, file: &FileResult, mutant: &Mutant) -> String {
+    let start = mutant.location.start;
+    let line = file
+        .source
+        .lines()
+        .nth(start.line.get() as usize - 1)
+        .unwrap_or_default()
+        .trim();
+    let line: String = line.chars().take(100).collect();
+    let side = match side {
+        Side::Removed => "removed",
+        Side::Added => "added",
+    };
+    format!(
+        "{side} {path}:{}:{} {} -> {:?}\n    {line}",
+        start.line,
+        start.column,
+        mutant.mutator_name,
+        mutant.replacement.as_deref().unwrap_or("")
+    )
+}
+
+/// The changed line ranges of one file, as `(start, count)` on each side.
+#[derive(Default)]
+struct FileHunks {
+    old: Vec<(u32, u32)>,
+    new: Vec<(u32, u32)>,
+}
+
+/// Parses the hunk headers of `git diff -U0 --no-renames`, keyed by path.
+fn parse_diff(diff: &str) -> BTreeMap<&str, FileHunks> {
+    let mut files: BTreeMap<&str, FileHunks> = BTreeMap::new();
+    let mut old_path = None;
+    let mut current = None;
+    for line in diff.lines() {
+        if let Some(path) = line.strip_prefix("--- ") {
+            old_path = path.strip_prefix("a/");
+        } else if let Some(path) = line.strip_prefix("+++ ") {
+            // A deleted file only has an old path, an added one only a new one.
+            current = path.strip_prefix("b/").or(old_path);
+        } else if let Some(header) = line.strip_prefix("@@ ") {
+            let (Some(path), Some((old, new))) = (current, parse_hunk_header(header)) else {
+                continue;
+            };
+            let hunks = files.entry(path).or_default();
+            hunks.old.push(old);
+            hunks.new.push(new);
+        }
+    }
+    files
+}
+
+/// Parses `-a,b +c,d @@ ...`, where a missing count means 1.
+fn parse_hunk_header(header: &str) -> Option<((u32, u32), (u32, u32))> {
+    let mut parts = header.split_whitespace();
+    let range = |part: &str| -> Option<(u32, u32)> {
+        let (start, count) = part.split_once(',').unwrap_or((part, "1"));
+        Some((start.parse().ok()?, count.parse().ok()?))
+    };
+    let old = range(parts.next()?.strip_prefix('-')?)?;
+    let new = range(parts.next()?.strip_prefix('+')?)?;
+    Some((old, new))
+}
+
+/// Whether a hunk changes a line of the mutant, or inserts or deletes lines inside it.
+fn touches(ranges: &[(u32, u32)], mutant: &Mutant) -> bool {
+    let first = mutant.location.start.line.get();
+    let last = mutant.location.end.line.get();
+    ranges.iter().any(|&(start, count)| {
+        if count == 0 {
+            // Lines were inserted or deleted right after line `start`.
+            first <= start && start < last
+        } else {
+            start <= last && first < start + count
+        }
+    })
+}

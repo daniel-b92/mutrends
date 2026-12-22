@@ -189,7 +189,7 @@ archive nor SQLite.
   - StrykerJS 10.2.0 counts columns in UTF-16 code units (a BOM is one) and ends lines at
     every JavaScript line terminator, incl. `U+2028`/`U+2029` inside strings; tree-sitter counts
     bytes. See `crates/ingest/src/locate.rs`.
-- [ ] **4. Fingerprints:** compute stable IDs, incl. fuzzy fallback – *needs 3*
+- [x] **4. Fingerprints:** compute stable IDs, incl. fuzzy fallback – *needs 3*
   - Identical mutants in the same function must not share an ID
     (e.g. add an occurrence index within the function).
   - Decide first: naming functions passed to a call. `const B = memo(() => …)` has no function
@@ -203,6 +203,40 @@ archive nor SQLite.
       the name of a local variable.
     - Implement it in `assigned_name` in `crates/ingest/src/locate.rs`, before any IDs are
       stored: changing it later changes the IDs.
+  - Done in `crates/ingest/src/fingerprint.rs`: SHA-256 over length-prefixed fields, with a
+    version in every hash (`VERSION`). `Fingerprint` has a strict `id` and a `fuzzy_key` (without
+    function or index). `match_mutants` pairs mutants with the same `fuzzy_key` by the four
+    tokens on each side of them, within the function body: first within a function, then across
+    functions only if the tokens are the same, another mutant tied the two functions together,
+    or a function that is gone became a new one. The grammars are pinned with `=`, because they
+    decide the IDs. The call naming is in `call_assigned_name` in `locate.rs`.
+  - The module docs of `fingerprint.rs` list what is guaranteed, what is best effort and what
+    is a known limitation. `crates/ingest/tests/fingerprint_properties.rs` checks the
+    guarantees with property tests. Run more cases with `PROPTEST_CASES=20000 cargo test
+    --release -p mutrends-ingest --test fingerprint_properties`.
+  - History must follow `match_mutants`, not the `id`: an identical place inserted above shifts
+    the occurrence index, so a new mutant can get an old one's `id`.
+  - Limits, accepted for now. Task 5 shows how often they happen:
+    - After an identical place is inserted above a mutant, the new mutant gets the old one's
+      `id`. `match_mutants` pairs them correctly, so the history must follow the matches
+      (task 9).
+    - A mutant in a deleted function can pass its history to a new function's mutant if a
+      function was deleted and one was added at the same commit.
+    - Functions that differ only in name pair in source order.
+    - Identical mutants in one function with the same four tokens on each side cannot be told
+      apart: if one of them changes, the other can get its history. Found by the property
+      tests. Mutants that span a whole function body, or an arrow function's expression body,
+      have no tokens around them at all.
+    - New code next to a mutant can take its history if it has an identical mutant whose
+      tokens around it are as close to the old ones: `if (v > 0) a(b);` inserted above
+      `if (v > 0) a();`. Then the old mutant counts as added. Found in the final review.
+    - Moved code loses its history if the code around it changed and the old function still
+      exists.
+    - In partial reports, the last matching step takes a function that the report leaves out
+      for one that is gone.
+    - Mutants without text are numbered among the report's mutants without text, so partial
+      reports can change their IDs.
+    - Renaming a file loses its mutants' history (see the known limitation below).
 - [ ] **5. ID stability test:** run StrykerJS at 10–20 consecutive commits of a real repo
       and measure how many mutants are matched across commits
       (line insertions, renames, moved functions) – *needs 4*
@@ -215,8 +249,14 @@ archive nor SQLite.
       reports, append-only
 - [ ] **8. `mutrends ingest <report> --engine <name>`:** explicit ingest incl. engine, mode, origin
       and duration; mark dirty-tree runs as ephemeral; print a short summary – *needs 2, 6, 7*
+  - Fingerprints need paths relative to the repo root, but a report's keys are relative to the
+    directory the engine ran in. Convert them here, and store that run directory in the
+    archive: if it is not recorded at ingest, it may not be recoverable later.
 - [ ] **9. SQLite schema and `mutrends rebuild`:** runs, commits, mutants (by fingerprint) and
       results per run, recreated entirely from the archive; print a short summary – *needs 4, 8*
+  - Key a mutant's history by its own identity, carried from commit to commit by
+    `match_mutants`, not by its `id`: the same `id` can belong to another mutant at the next
+    commit.
 
 **C: Handle partial runs**
 - [ ] **10. Run scope:** `--base <ref>` → changed files and line ranges; tell fresh results from

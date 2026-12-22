@@ -25,8 +25,9 @@
 //! mutants without text that match them in every other field.
 //!
 //! Text and function names are hashed with `\r\n` turned into `\n`, so a checkout with CRLF
-//! line endings gives the same IDs as one with LF. A mutant without a `replacement` is told
-//! apart by its `description` instead.
+//! line endings gives the same IDs as one with LF. Places are compared that way too, so in a
+//! file with mixed line endings a block with `\r\n` counts for the same block with `\n`. A
+//! mutant without a `replacement` is told apart by its `description` instead.
 //!
 //! The path is part of the IDs, so it must be relative to the repository root: see
 //! [`fingerprint_file`].
@@ -133,8 +134,9 @@ pub fn fingerprint_file(path: &str, file: &FileResult) -> Result<Vec<Fingerprint
     }
 
     // The index counts places in the source, not mutants in the report, because a report may
-    // leave out some mutants. Places are found once per text.
-    let mut places: HashMap<&str, Vec<MutatedNode>> = HashMap::new();
+    // leave out some mutants. Places are found once per text, with the line endings of the key,
+    // so that texts that only differ in them count for each other.
+    let mut places: HashMap<Cow<str>, Vec<MutatedNode>> = HashMap::new();
     let mut indices = Vec::with_capacity(located.len());
     for (node, (_, strict_key)) in located.iter().zip(&keys) {
         let index = if node.text.is_empty() {
@@ -142,7 +144,7 @@ pub fn fingerprint_file(path: &str, file: &FileResult) -> Result<Vec<Fingerprint
                 .partition_point(|&offset| offset < node.range.start)
         } else {
             let same_text = places
-                .entry(node.text)
+                .entry(unix_newlines(node.text))
                 .or_insert_with(|| source.occurrences(node.text));
             same_text
                 .iter()
@@ -633,6 +635,38 @@ mod tests {
         };
         description.mutants[0].description = Some("a\r\nb".to_owned());
         assert_eq!(plain, fingerprint_file("a.js", &description).unwrap());
+    }
+
+    #[test]
+    fn places_with_other_line_endings_count_in_a_file_with_mixed_ones() {
+        let source = "function f() { if (a) {\n b();\n } if (a) {\r\n b();\r\n } }";
+        let mutants = [("{\n b();\n }", "{}"), ("{\r\n b();\r\n }", "{}")];
+        let full = fingerprints("a.js", source, &mutants);
+        assert_ne!(full[0].id, full[1].id);
+
+        // Only the second block, and both in reverse order.
+        let mut second = file(source, &mutants);
+        second.mutants.remove(0);
+        assert_eq!(fingerprint_file("a.js", &second).unwrap(), full[1..]);
+        let mut reversed = file(source, &mutants);
+        reversed.mutants.reverse();
+        let mut backward = fingerprint_file("a.js", &reversed).unwrap();
+        backward.reverse();
+        assert_eq!(backward, full);
+
+        // The same blocks, all with LF or all with CRLF.
+        for same in [
+            source.replace("\r\n", "\n"),
+            source.replace('\n', "\r\n").replace("\r\r", "\r"),
+        ] {
+            let newline = if same.contains('\r') { "\r\n" } else { "\n" };
+            let text = format!("{{{newline} b();{newline} }}");
+            let ids = fingerprints("a.js", &same, &[(&text, "{}"), (&text, "{}")]);
+            assert_eq!(
+                ids.iter().map(|f| f.id).collect::<Vec<_>>(),
+                [full[0].id, full[1].id]
+            );
+        }
     }
 
     #[test]

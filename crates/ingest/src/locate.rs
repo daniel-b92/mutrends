@@ -88,23 +88,51 @@ impl<'a> SourceFile<'a> {
     /// Finds the node at every place in the source where `text` occurs, in source order. The
     /// places may overlap. Nothing is found for empty text.
     ///
+    /// Line endings do not matter: a place matches if it equals `text` once `\r\n` is turned
+    /// into `\n` in both, so in a file with mixed line endings a block with `\r\n` is a place of
+    /// the same block with `\n`.
+    ///
     /// Places that start or end inside a token, such as `x > 0` in `max > 0` or in a comment,
     /// are found too, marked by [`MutatedNode::splits_token`]. Each place is located the way a
     /// mutant with that text would be, so a mutant is always among the places of its own text.
     pub fn occurrences(&self, text: &str) -> Vec<MutatedNode<'a>> {
-        let mut found = Vec::new();
-        let mut from = 0;
-        while let Some(offset) = self.source[from..].find(text).filter(|_| !text.is_empty()) {
-            let start = from + offset;
-            found.extend(self.locate_bytes(start, start + text.len()));
-            // The next place may start inside this one, but not inside a character.
-            from = start
-                + self.source[start..]
-                    .chars()
-                    .next()
-                    .map_or(1, char::len_utf8);
+        let text = text.replace("\r\n", "\n");
+        if text.is_empty() {
+            return Vec::new();
         }
-        found
+        // A place starts with the part of `text` before its first line feed, byte for byte.
+        let prefix = text.split('\n').next().unwrap_or_default();
+        let starts: Vec<usize> = if prefix.is_empty() {
+            // `text` starts with a line feed, which a `\r\n` matches too.
+            self.source
+                .match_indices('\n')
+                .flat_map(|(p, _)| {
+                    let crlf = self.source[..p].ends_with('\r');
+                    crlf.then(|| p - 1).into_iter().chain([p])
+                })
+                .collect()
+        } else {
+            let mut starts = Vec::new();
+            let mut from = 0;
+            while let Some(offset) = self.source[from..].find(prefix) {
+                let start = from + offset;
+                starts.push(start);
+                // The next place may start inside this one, but not inside a character.
+                from = start
+                    + self.source[start..]
+                        .chars()
+                        .next()
+                        .map_or(1, char::len_utf8);
+            }
+            starts
+        };
+        starts
+            .into_iter()
+            .filter_map(|start| {
+                let end = start + matched_len(&self.source[start..], &text)?;
+                self.locate_bytes(start, end)
+            })
+            .collect()
     }
 
     /// Whether a token, such as an identifier, a string fragment or a comment, starts before
@@ -239,6 +267,29 @@ fn language(path: &str) -> Option<Language> {
 
 fn is_line_terminator(c: char) -> bool {
     matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
+}
+
+/// The length of the start of `source` that equals `text` once its `\r\n` are turned into `\n`,
+/// if it does. A `\n` of `text` matches a `\r\n` or a `\n`. A `\r` of `source` before a `\n` is
+/// part of that line ending, so it only matches a `\r` of `text` at the very end of the match:
+/// `a\r` in `a\r\n` is no line ending yet. At each step at most one rule applies, so the first
+/// match is the only one.
+fn matched_len(source: &str, text: &str) -> Option<usize> {
+    let (source, text) = (source.as_bytes(), text.as_bytes());
+    let mut i = 0;
+    for (j, &byte) in text.iter().enumerate() {
+        let crlf = source[i..].starts_with(b"\r\n");
+        if byte == b'\n' && crlf {
+            i += 2;
+        } else if crlf && j + 1 < text.len() {
+            return None;
+        } else if source.get(i) == Some(&byte) {
+            i += 1;
+        } else {
+            return None;
+        }
+    }
+    Some(i)
 }
 
 fn line_starts(source: &str) -> Vec<usize> {
@@ -679,6 +730,31 @@ mod tests {
         let overlapping = parse("a.js", "é + é + é;").occurrences("é + é");
         assert_eq!(overlapping.len(), 2);
         assert!(file.occurrences("").is_empty());
+    }
+
+    #[test]
+    fn occurrences_ignore_line_endings() {
+        let source = "f(a,\nb); f(a,\r\nb); f(a,\rb);";
+        let file = parse("a.js", source);
+
+        for text in ["a,\nb", "a,\r\nb"] {
+            let texts: Vec<_> = file.occurrences(text).iter().map(|n| n.text).collect();
+            assert_eq!(texts, ["a,\nb", "a,\r\nb"], "{text:?}");
+        }
+        // A text that starts with a line ending finds both kinds.
+        let texts: Vec<_> = file.occurrences("\nb").iter().map(|n| n.text).collect();
+        assert_eq!(texts, ["\nb", "\r\nb", "\nb"]);
+    }
+
+    #[test]
+    fn a_carriage_return_before_a_line_feed_only_matches_at_the_end() {
+        assert_eq!(matched_len("a\r\nb", "a\nb"), Some(4));
+        assert_eq!(matched_len("a\r\nb", "a\r"), Some(2));
+        // `\r\r\n` is `\r\n` with LF line endings, but `\r\n` is `\n`.
+        assert_eq!(matched_len("\r\r\n", "\r\n"), Some(3));
+        assert_eq!(matched_len("\r\n", "\r\n"), None);
+        assert_eq!(matched_len("a\nb", "a\r\nb"), None);
+        assert_eq!(matched_len("a", "ab"), None);
     }
 
     #[test]

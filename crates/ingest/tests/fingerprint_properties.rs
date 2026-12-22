@@ -15,7 +15,7 @@ use serde_json::json;
 
 use mutrends_ingest::fingerprint::{Fingerprint, MutantId, fingerprint_file, match_mutants};
 use mutrends_ingest::locate::{MutatedNode, SourceFile};
-use mutrends_ingest::report::{FileResult, Mutant, Report};
+use mutrends_ingest::report::{FileResult, Location, Mutant, Position, Report};
 
 // --- Generated files ---------------------------------------------------------------------
 
@@ -115,9 +115,18 @@ fn places(path: &str, source: &str) -> Vec<Range<usize>> {
 /// Line and column of a byte offset, both starting at 1. The generated code is ASCII, so bytes
 /// are UTF-16 code units.
 fn position(source: &str, offset: usize) -> serde_json::Value {
+    let position = position_at(source, offset);
+    json!({ "line": position.line.get(), "column": position.column.get() })
+}
+
+fn position_at(source: &str, offset: usize) -> Position {
     let line = source[..offset].matches('\n').count() + 1;
     let column = offset - source[..offset].rfind('\n').map_or(0, |n| n + 1) + 1;
-    json!({ "line": line, "column": column })
+    let number = |n: usize| NonZeroU32::new(n as u32).unwrap();
+    Position {
+        line: number(line),
+        column: number(column),
+    }
 }
 
 fn file_result(path: &str, source: &str, mutants: &[(Range<usize>, usize)]) -> FileResult {
@@ -227,6 +236,34 @@ fn key(mutant: &Mutant) -> Key {
 
 fn has_text(mutant: &Mutant) -> bool {
     mutant.location.start != mutant.location.end
+}
+
+/// `after` with the mutants a report of new code in `range` of `after.source` would have: at
+/// each place there with the text of a mutant of `file`, a mutant of each of the kinds that
+/// mutants of `file` with that text have. They come after the mutants of `after`.
+fn with_mutants_in(path: &str, file: &FileResult, after: &mut FileResult, range: Range<usize>) {
+    let source = SourceFile::parse(path, &file.source).unwrap();
+    let mut added: Vec<Mutant> = Vec::new();
+    for place in places(path, &after.source) {
+        if place.start < range.start || range.end < place.end {
+            continue;
+        }
+        let location = Location {
+            start: position_at(&after.source, place.start),
+            end: position_at(&after.source, place.end),
+        };
+        for mutant in file.mutants.iter().filter(|m| has_text(m)) {
+            if source.locate(mutant.location).unwrap().text != &after.source[place.clone()] {
+                continue;
+            }
+            let mut copy = mutant.clone();
+            copy.location = location;
+            if !added.iter().any(|m| key(m) == key(&copy)) {
+                added.push(copy);
+            }
+        }
+    }
+    after.mutants.extend(added);
 }
 
 fn fingerprints(path: &str, file: &FileResult) -> Vec<Fingerprint> {
@@ -357,8 +394,18 @@ fn check_subset(path: &str, file: &FileResult, keep: &[bool]) -> Result<(), Test
 }
 
 /// Must hold: a new function between two others, or at the start or the end of the file,
-/// changes no other mutant's `id`, and the mutants match.
-fn check_new_function(path: &str, file: &FileResult, at: Index) -> Result<(), TestCaseError> {
+/// changes no other mutant's `id`, also if it has mutants like theirs.
+///
+/// Best effort, checked if `matches`: the mutants match. If the new function has no mutants,
+/// this holds. With `new_mutants` it can fail, see the known limitations of `match_mutants`:
+/// outside functions, the tokens around a mutant can be those of the function next to it.
+fn check_new_function(
+    path: &str,
+    file: &FileResult,
+    at: Index,
+    new_mutants: bool,
+    matches: bool,
+) -> Result<(), TestCaseError> {
     const NEW: &str = "function inserted(v) {\n  if (v > 0) a();\n  h(a + b);\n  if (v > 0) {\n    a();\n  }\n}\n";
     let mut source = file.source.clone();
     if !source.ends_with('\n') {
@@ -376,6 +423,7 @@ fn check_new_function(path: &str, file: &FileResult, at: Index) -> Result<(), Te
     let line = starts[at.index(starts.len())];
 
     let mut after = file.clone();
+    let start = lines[..line].concat().len();
     after.source = format!("{}{NEW}{}", lines[..line].concat(), lines[line..].concat());
     let shift = NEW.matches('\n').count() as u32;
     for mutant in &mut after.mutants {
@@ -385,24 +433,35 @@ fn check_new_function(path: &str, file: &FileResult, at: Index) -> Result<(), Te
             }
         }
     }
+    if new_mutants {
+        with_mutants_in(path, file, &mut after, start..start + NEW.len());
+    }
     let before = fingerprints(path, file);
     let after = fingerprints(path, &after);
     let ids = |f: &[Fingerprint]| f.iter().map(|f| f.id).collect::<Vec<_>>();
     prop_assert_eq!(
         ids(&before),
-        ids(&after),
+        ids(&after[..before.len()]),
         "function inserted before line {}",
         line + 1
     );
-    let identity: Vec<_> = (0..before.len()).map(Some).collect();
-    prop_assert_eq!(match_mutants(&before, &after), identity);
+    if matches {
+        let mut expected: Vec<_> = (0..before.len()).map(Some).collect();
+        expected.resize(after.len(), None);
+        prop_assert_eq!(match_mutants(&before, &after), expected);
+    }
     Ok(())
 }
 
 /// Inserting `statement` after line `line` (from 0) of `file`, indented one more than that line.
 /// The mutants keep their places. Mutants that span the new statement, whose code changed, are
-/// left out of the result, which has the positions of the others.
-fn with_inserted(file: &FileResult, line: usize, statement: &str) -> (FileResult, Vec<usize>) {
+/// left out of the result, which has the positions of the others and the range of the new
+/// statement.
+fn with_inserted(
+    file: &FileResult,
+    line: usize,
+    statement: &str,
+) -> (FileResult, Vec<usize>, Range<usize>) {
     let lines: Vec<&str> = file.source.split_inclusive('\n').collect();
     let pad: String = lines[line].chars().take_while(|c| *c == ' ').collect();
     let inserted: String = statement.lines().map(|l| format!("{pad}  {l}\n")).collect();
@@ -428,7 +487,7 @@ fn with_inserted(file: &FileResult, line: usize, statement: &str) -> (FileResult
             }
         }
     }
-    (after, kept)
+    (after, kept, start..start + inserted.len())
 }
 
 /// The places before `node` that count for it: the same text, node type and function, sitting
@@ -452,14 +511,17 @@ fn places_before(source: &SourceFile, node: &MutatedNode) -> usize {
 /// that count for it, by adding one or by changing one. Code that only contains the mutant's
 /// text, such as `max > 0` for `x > 0`, changes nothing.
 ///
-/// For matching, must hold: every mutant whose code did not change matches itself, also if
-/// its `id` shifted, unless an identical mutant had the same tokens around it. Then the two
+/// For matching, best effort too: every mutant whose code did not change matches itself, also
+/// if its `id` shifted, unless an identical mutant had the same tokens around it. Then the two
 /// cannot be told apart, and if the other one's code changed, the history can go either way.
+/// With `new_mutants`, the new statement has mutants like the others, as in a real report. Then
+/// this fails, see the known limitations of `match_mutants`.
 fn check_inserted_statement(
     path: &str,
     file: &FileResult,
     at: Index,
     statement: &str,
+    new_mutants: bool,
 ) -> Result<(), TestCaseError> {
     // Lines that open a body, but not that of a class.
     let opening: Vec<usize> = file
@@ -473,7 +535,10 @@ fn check_inserted_statement(
         return Ok(());
     }
     let line = opening[at.index(opening.len())];
-    let (after, kept) = with_inserted(file, line, statement);
+    let (mut after, kept, inserted) = with_inserted(file, line, statement);
+    if new_mutants {
+        with_mutants_in(path, file, &mut after, inserted);
+    }
     let (old_source, new_source) = (
         SourceFile::parse(path, &file.source).unwrap(),
         SourceFile::parse(path, &after.source).unwrap(),
@@ -485,9 +550,15 @@ fn check_inserted_statement(
         let range = old_source.locate(file.mutants[i].location).unwrap().range;
         old_source.tokens_around(range, 4)
     };
+    let around_new = |k: usize| {
+        let range = new_source.locate(after.mutants[k].location).unwrap().range;
+        new_source.tokens_around(range, 4)
+    };
     let ambiguous = |i: usize| {
         (0..old.len())
             .any(|j| j != i && old[j].fuzzy_key == old[i].fuzzy_key && around(j) == around(i))
+            || (old.len()..new.len())
+                .any(|k| new[k].fuzzy_key == old[i].fuzzy_key && around_new(k) == around(i))
     };
 
     for i in kept {
@@ -528,7 +599,8 @@ fn check_all(
     check_order(&path, &file, seed)?;
     check_line_endings(&path, &file, &lines)?;
     check_matches_itself(&path, &file, seed)?;
-    check_new_function(&path, &file, at)?;
+    check_new_function(&path, &file, at, false, true)?;
+    check_new_function(&path, &file, at, true, false)?;
     check_subset(&path, &file, &keep)?;
     Ok(())
 }
@@ -549,7 +621,23 @@ proptest! {
     fn inserted_statements_keep_the_guarantees(
         (path, file) in generated(), at in any::<Index>(), statement in select(STATEMENTS),
     ) {
-        check_inserted_statement(&path, &file, at, statement)?;
+        check_inserted_statement(&path, &file, at, statement, false)?;
+    }
+
+    /// Best effort and known to fail, so it does not block: run it with `--ignored`.
+    #[test]
+    #[ignore = "best effort, fails: see the known limitations of `match_mutants`"]
+    fn inserted_statements_with_mutants_match(
+        (path, file) in generated(), at in any::<Index>(), statement in select(STATEMENTS),
+    ) {
+        check_inserted_statement(&path, &file, at, statement, true)?;
+    }
+
+    /// Best effort and known to fail, so it does not block: run it with `--ignored`.
+    #[test]
+    #[ignore = "best effort, fails: see the known limitations of `match_mutants`"]
+    fn new_functions_with_mutants_match((path, file) in generated(), at in any::<Index>()) {
+        check_new_function(&path, &file, at, true, true)?;
     }
 
     #[test]

@@ -216,6 +216,27 @@ archive nor SQLite.
     --release -p mutrends-ingest --test fingerprint_properties`.
   - History must follow `match_mutants`, not the `id`: an identical place inserted above shifts
     the occurrence index, so a new mutant can get an old one's `id`.
+  - Limits, accepted for now. Task 5 shows how often they happen:
+    - After an identical place is inserted above a mutant, the new mutant gets the old one's
+      `id`. `match_mutants` pairs them correctly, so the history must follow the matches
+      (task 9).
+    - A mutant in a deleted function can pass its history to a new function's mutant if a
+      function was deleted and one was added at the same commit.
+    - Functions that differ only in name pair in source order.
+    - Identical mutants in one function with the same four tokens on each side cannot be told
+      apart: if one of them changes, the other can get its history. Found by the property
+      tests. Mutants that span a whole function body, or an arrow function's expression body,
+      have no tokens around them at all.
+    - New code next to a mutant can take its history if it has an identical mutant whose
+      tokens around it are as close to the old ones: `if (v > 0) a(b);` inserted above
+      `if (v > 0) a();`. Then the old mutant counts as added. Found in the final review.
+    - Moved code loses its history if the code around it changed and the old function still
+      exists.
+    - In partial reports, the last matching step takes a function that the report leaves out
+      for one that is gone.
+    - Mutants without text are numbered among the report's mutants without text, so partial
+      reports can change their IDs.
+    - Renaming a file loses its mutants' history (see the known limitation below).
 - [ ] **5. ID stability test:** run StrykerJS at 10–20 consecutive commits of a real repo
       and measure how many mutants are matched across commits
       (line insertions, renames, moved functions) – *needs 4*

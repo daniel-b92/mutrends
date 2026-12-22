@@ -26,9 +26,6 @@
 //!   whatever order the reports list them.
 //! - A new function between two others, or at the start or the end of the file, changes no
 //!   other mutant's `id`.
-//! - After a statement was inserted into a function, [`match_mutants`] pairs every mutant
-//!   whose code did not change with itself, unless an identical mutant had the same tokens
-//!   around it (see the known limitations).
 //!
 //! # Best effort
 //!
@@ -38,8 +35,10 @@
 //! - A report with only some of a file's mutants gives them the same IDs as a full report.
 //!   Mutants without text are the exception, see below.
 //! - Code inserted into a function changes the `id` of a mutant only if it adds or changes a
-//!   place before the mutant that counts for its occurrence index, see below. [`match_mutants`]
-//!   pairs the mutant anyway.
+//!   place before the mutant that counts for its occurrence index, see below.
+//! - After a statement was inserted into a function, [`match_mutants`] pairs every mutant
+//!   whose code did not change with itself, also if its `id` shifted. It can fail if the new
+//!   code has a mutant of its own with the same `fuzzy_key`, see the known limitations.
 //! - [`match_mutants`] finds mutants again after their function was renamed or their code
 //!   moved to another function. Its docs list the cases it gets wrong.
 //!
@@ -65,7 +64,16 @@
 //!   one gets the old one's `id`. So history has to follow [`match_mutants`], not the `id`.
 //! - Identical mutants in a function with the same four tokens on each side, such as those of
 //!   repeated `if (v > 0) { a(); }` blocks, cannot be told apart. If the code of one of them
-//!   changes, [`match_mutants`] can give its history to the other one.
+//!   changes, [`match_mutants`] can give its history to the other one. A mutant that spans a
+//!   whole function body, or the expression body of an arrow function, has no tokens around
+//!   it at all.
+//! - [`match_mutants`] compares only the four tokens on each side, not a diff of the code. If
+//!   code inserted next to a mutant has a mutant of its own with the same `fuzzy_key`, and the
+//!   tokens around the new one are as much like the old ones as those around the old one still
+//!   are, the new one gets the history. Inserting `if (v > 0) a(b);` above `if (v > 0) a();`
+//!   does that: the old one's tokens changed on one side, the new one's on the other, and the
+//!   earlier one wins the tie. Outside functions, the tokens around a mutant can be those of
+//!   the function next to it, so a new function can do the same.
 //! - Mutants without text have no places to count. They are numbered by their offset among the
 //!   report's mutants without text that match them in every other field, so a partial report
 //!   can change their IDs.
@@ -322,6 +330,10 @@ fn similarity(before: &Fingerprint, after: &Fingerprint) -> u32 {
 /// If there is nothing else, such as for identical functions, mutants pair
 /// in source order. Step 5 knows functions only by their mutants, so for partial reports it
 /// takes a function that the report of `after` leaves out for one that is gone.
+///
+/// Steps 1 and 3 do not know which code is new. If code inserted next to a mutant has an
+/// identical mutant whose tokens around it are as close to the old ones, the new mutant can win
+/// and the old one is taken for added: see the known limitations in the module docs.
 ///
 /// The history has to follow these pairs, not the `id`: after an identical place was inserted
 /// above a mutant, the new mutant has the `id` that the old one had.

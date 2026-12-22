@@ -32,10 +32,14 @@
 //! The IDs depend on nothing but the report's source and the mutants' locations, so the same
 //! mutant gets the same ID whatever else changed in the file: lines inserted above it, other
 //! functions moved around, the engine's own IDs, the order of the report and which of the
-//! file's other mutants it contains. There are two exceptions. Mutants at the same place that
+//! file's other mutants it contains. There are three exceptions. Mutants at the same place that
 //! match in every field, which only happens if the engine gives neither a `replacement` nor a
 //! `description`, are told apart by their order in the report. Mutants without text depend on
-//! the other mutants without text in the report, as above. Changing anything here
+//! the other mutants without text in the report, as above. And mutants whose places do not
+//! count for each other but still get the same index, such as one at `a + b` in `c + a + b`
+//! and one at a later node `a + b`, or two whose locations start or end inside a token, are
+//! told apart by their order in the source among the report's mutants: leaving the first out of
+//! the report gives the second the first's ID. Changing anything here
 //! changes every ID, so it needs a new [`VERSION`].
 
 use std::borrow::Cow;
@@ -133,11 +137,8 @@ pub fn fingerprint_file(path: &str, file: &FileResult) -> Result<Vec<Fingerprint
     // The index counts places in the source, not mutants in the report, because a report may
     // leave out some mutants. Places are found once per text.
     let mut places: HashMap<&str, Vec<MutatedNode>> = HashMap::new();
-    // Mutants that share a place and every field are numbered in the order of the report.
-    let mut twins = HashMap::new();
-
-    let mut fingerprints = Vec::with_capacity(located.len());
-    for (node, (fuzzy_key, strict_key)) in located.iter().zip(&keys) {
+    let mut indices = Vec::with_capacity(located.len());
+    for (node, (_, strict_key)) in located.iter().zip(&keys) {
         let index = if node.text.is_empty() {
             empty_offsets[strict_key.as_slice()]
                 .partition_point(|&offset| offset < node.range.start)
@@ -155,20 +156,36 @@ pub fn fingerprint_file(path: &str, file: &FileResult) -> Result<Vec<Fingerprint
                 })
                 .count()
         };
-
-        let mut twin_key = strict_key.clone();
-        twin_key.extend_from_slice(&(node.range.start as u64).to_le_bytes());
-        let twin = next_twin(&mut twins, twin_key);
-
-        // The twin is only hashed if there is one, so it does not change any other ID.
-        let mut counts = vec![index as u32];
-        counts.extend((twin != 0).then_some(twin as u32));
-        fingerprints.push(Fingerprint {
-            id: hash("strict", strict_key, &counts),
-            fuzzy_key: hash("fuzzy", fuzzy_key, &[]),
-            offset: node.range.start,
-        });
+        indices.push(index);
     }
+
+    // Mutants with the same key and index would get the same ID. That happens to mutants at
+    // the same place that match in every field, and to mutants whose places do not count for
+    // each other, such as `a + b` in `c + a + b` and a later `a + b` node. They are numbered in
+    // source order, and at the same place in the order of the report.
+    let mut twins = vec![0; located.len()];
+    let mut seen: HashMap<(&[u8], usize), usize> = HashMap::new();
+    for i in sorted_by_key(&located, |node| node.range.start) {
+        let count = seen.entry((&keys[i].1, indices[i])).or_insert(0);
+        twins[i] = *count;
+        *count += 1;
+    }
+
+    let fingerprints = located
+        .iter()
+        .zip(&keys)
+        .zip(indices.into_iter().zip(twins))
+        .map(|((node, (fuzzy_key, strict_key)), (index, twin))| {
+            // The twin is only hashed if there is one, so it does not change any other ID.
+            let mut counts = vec![index as u32];
+            counts.extend((twin != 0).then_some(twin as u32));
+            Fingerprint {
+                id: hash("strict", strict_key, &counts),
+                fuzzy_key: hash("fuzzy", fuzzy_key, &[]),
+                offset: node.range.start,
+            }
+        })
+        .collect();
     Ok(fingerprints)
 }
 
@@ -194,11 +211,11 @@ pub fn match_mutants(before: &[Fingerprint], after: &[Fingerprint]) -> Vec<Optio
     let mut free_before: HashMap<MutantId, Vec<usize>> = HashMap::new();
     let mut taken = vec![false; before.len()];
     matches.iter().flatten().for_each(|&i| taken[i] = true);
-    for i in sorted_by_offset(before).filter(|&i| !taken[i]) {
+    for i in sorted_by_key(before, |f| f.offset).filter(|&i| !taken[i]) {
         free_before.entry(before[i].fuzzy_key).or_default().push(i);
     }
     let mut next: HashMap<MutantId, usize> = HashMap::new();
-    let unmatched: Vec<usize> = sorted_by_offset(after)
+    let unmatched: Vec<usize> = sorted_by_key(after, |f| f.offset)
         .filter(|&i| matches[i].is_none())
         .collect();
     for i in unmatched {
@@ -220,18 +237,12 @@ fn spans_its_node(node: &MutatedNode) -> bool {
     node.node_range == node.range
 }
 
-/// The positions of `fingerprints`, in source order.
-fn sorted_by_offset(fingerprints: &[Fingerprint]) -> impl Iterator<Item = usize> {
-    let mut order: Vec<usize> = (0..fingerprints.len()).collect();
-    order.sort_by_key(|&i| fingerprints[i].offset);
+/// The positions of `items`, ordered by `key`. The sort is stable, so items with the same key
+/// keep their order.
+fn sorted_by_key<T>(items: &[T], key: impl Fn(&T) -> usize) -> impl Iterator<Item = usize> {
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    order.sort_by_key(|&i| key(&items[i]));
     order.into_iter()
-}
-
-/// The number of times `key` was seen before.
-fn next_twin(counts: &mut HashMap<Vec<u8>, usize>, key: Vec<u8>) -> usize {
-    let count = counts.entry(key).or_insert(0);
-    *count += 1;
-    *count - 1
 }
 
 /// Everything that identifies a mutant but its function.
@@ -459,6 +470,34 @@ mod tests {
         // An identical node above still counts.
         let shifted = at_last("function f() { h(a + b); g(a + b); }", mutant);
         assert_ne!(shifted.id, alone.id);
+    }
+
+    #[test]
+    fn mutants_whose_places_do_not_count_for_each_other_get_different_ids() {
+        for (source, mutant) in [
+            // The first `a + b` is no node, the second is: both get index 0.
+            (
+                "function f() { g(c + a + b); h(a + b); }",
+                ("a + b", "a - b"),
+            ),
+            // The first `x > 0` starts inside the token `max`.
+            (
+                "function f() { if (max > 0) a(); if (x > 0) b(); }",
+                ("x > 0", "true"),
+            ),
+        ] {
+            let both = file(source, &[mutant, mutant]);
+
+            let ids = fingerprint_file("a.js", &both).unwrap();
+
+            assert_ne!(ids[0].id, ids[1].id, "{source}");
+            let mut reversed = both.clone();
+            reversed.mutants.reverse();
+            let mut backward = fingerprint_file("a.js", &reversed).unwrap();
+            backward.reverse();
+            assert_eq!(ids, backward, "{source}");
+            assert_eq!(match_mutants(&ids, &ids), [Some(0), Some(1)], "{source}");
+        }
     }
 
     #[test]

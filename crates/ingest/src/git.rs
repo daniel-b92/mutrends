@@ -15,8 +15,13 @@
 //!   pull request, so a caller must be able to take the branch from elsewhere.
 //! - `dirty`: tracked files differ from `HEAD`, either in the index (staged) or in the work tree.
 //!   Such a run belongs to no commit and is ephemeral (see the roadmap).
-//! - `root`: the work tree's top directory. A report's paths are relative to the directory the
-//!   engine ran in, and fingerprints need them relative to this one.
+//! - `root`: the work tree's top directory, absolute and with symlinks resolved, however `dir`
+//!   was spelled. A report's paths are relative to the directory the engine ran in, and
+//!   fingerprints need them relative to this one.
+//!
+//! A tracked file that can't be read (no permission, a failing stat) is a [`GitError::Read`]
+//! unless another change already makes the tree dirty: the tree is never called clean when it
+//! wasn't fully checked.
 //!
 //! # Known limitations
 //!
@@ -46,7 +51,7 @@ pub enum GitError {
 /// The git state of a run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitContext {
-    /// The top directory of the work tree.
+    /// The top directory of the work tree, absolute and with symlinks resolved.
     pub root: PathBuf,
     /// `HEAD`'s commit id, in lowercase hex.
     pub commit: String,
@@ -67,10 +72,20 @@ impl GitContext {
             dir: dir.to_path_buf(),
             reason: e.to_string(),
         })?;
-        let root = repo
+        let workdir = repo
             .workdir()
-            .ok_or_else(|| GitError::Bare(repo.git_dir().to_path_buf()))?
-            .to_path_buf();
+            .ok_or_else(|| GitError::Bare(repo.git_dir().to_path_buf()))?;
+        // `workdir()` is spelled as discovery found it: relative to the current directory when
+        // `dir` is relative (`../..`, or even empty at the top), and through any symlink in `dir`.
+        let workdir = if workdir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            workdir
+        };
+        let root = gix::path::realpath(workdir).map_err(|e| GitError::Read {
+            root: workdir.to_path_buf(),
+            reason: e.to_string(),
+        })?;
         let read = |e: &dyn std::fmt::Display| GitError::Read {
             root: root.clone(),
             reason: e.to_string(),
@@ -87,7 +102,7 @@ impl GitContext {
         let commit = repo.head_commit().map_err(|e| read(&e))?;
         let parents = commit.parent_ids().map(|id| id.to_string()).collect();
         let commit = commit.id.to_string();
-        let dirty = repo.is_dirty().map_err(|e| read(&e))?;
+        let dirty = is_dirty(&repo).map_err(|e| read(&e))?;
 
         Ok(Self {
             root,
@@ -96,5 +111,33 @@ impl GitContext {
             branch,
             dirty,
         })
+    }
+}
+
+/// Whether tracked files differ from `HEAD`, in the index or in the work tree.
+///
+/// Not `Repository::is_dirty`: it stops at the first error of the index-to-worktree check and
+/// reports that as clean, which with gix's `parallel` feature makes an unreadable file clean.
+/// Here any change is dirty, and an error without a change is an error.
+fn is_dirty(repo: &gix::Repository) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+    let items = repo
+        .status(gix::progress::Discard)?
+        .tree_index_track_renames(gix::status::tree_index::TrackRenames::Disabled)
+        .index_worktree_rewrites(None)
+        .index_worktree_submodules(gix::status::Submodule::AsConfigured { check_dirty: true })
+        .index_worktree_options_mut(|opts| opts.dirwalk_options = None)
+        .into_iter(Vec::new())?;
+    let mut error = None;
+    for item in items {
+        match item {
+            Ok(_) => return Ok(true),
+            Err(e) => {
+                error.get_or_insert(e);
+            }
+        }
+    }
+    match error {
+        Some(e) => Err(e.into()),
+        None => Ok(false),
     }
 }

@@ -60,15 +60,23 @@ fn captures_a_clean_root_commit() {
 
 #[test]
 fn the_root_is_the_top_of_the_work_tree_even_from_a_subdirectory() {
+    // `root` is compared as returned, not canonicalized, so a relative or unresolved root fails.
     let dir = repo();
     let top = dir.path().canonicalize().unwrap();
-    let from_top = capture(dir.path()).root.canonicalize().unwrap();
-    let from_sub = capture(&dir.path().join("src"))
-        .root
-        .canonicalize()
-        .unwrap();
-    assert_eq!(from_top, top);
-    assert_eq!(from_sub, top);
+    assert_eq!(capture(dir.path()).root, top);
+    assert_eq!(capture(&dir.path().join("src")).root, top);
+}
+
+#[cfg(unix)]
+#[test]
+fn the_root_is_resolved_when_the_directory_is_reached_through_a_symlink() {
+    let dir = repo();
+    let links = TempDir::new().unwrap();
+    let link = links.path().join("link");
+    std::os::unix::fs::symlink(dir.path(), &link).unwrap();
+    let top = dir.path().canonicalize().unwrap();
+    assert_eq!(capture(&link).root, top);
+    assert_eq!(capture(&link.join("src")).root, top);
 }
 
 #[test]
@@ -170,6 +178,53 @@ fn rewriting_a_file_with_the_same_content_is_not_dirty() {
     std::thread::sleep(std::time::Duration::from_millis(20));
     fs::write(dir.path().join("a.txt"), "a\n").unwrap();
     assert!(!capture(dir.path()).dirty);
+}
+
+/// Makes `path` unreadable so the status must read it but can't: its mtime is changed first, so
+/// the stat no longer matches the index. Returns `false` if it is still readable (e.g. as root).
+#[cfg(unix)]
+fn make_unreadable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let content = fs::read(path).unwrap();
+    fs::write(path, content).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::File::open(path).is_ok() {
+        eprintln!(
+            "skipped: {} is still readable, running as root?",
+            path.display()
+        );
+        return false;
+    }
+    true
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unreadable_tracked_file_is_an_error_not_clean() {
+    let dir = repo();
+    if !make_unreadable(&dir.path().join("a.txt")) {
+        return;
+    }
+    let result = GitContext::capture(dir.path());
+    assert!(matches!(result, Err(GitError::Read { .. })), "{result:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unreadable_tracked_file_next_to_a_changed_one_is_never_clean() {
+    // Which of the two the status meets first is not fixed, so dirty and an error are both
+    // right; clean is not.
+    let dir = repo();
+    if !make_unreadable(&dir.path().join("a.txt")) {
+        return;
+    }
+    fs::write(dir.path().join("src/b.txt"), "changed\n").unwrap();
+    let result = GitContext::capture(dir.path());
+    assert!(
+        !matches!(result, Ok(GitContext { dirty: false, .. })),
+        "{result:?}"
+    );
 }
 
 #[test]

@@ -261,7 +261,16 @@ archive nor SQLite.
 **Checkpoint:** if the match rate is poor, fix the fingerprints before building on them.
 
 **B: Store runs**
-- [ ] **6. Git context:** capture commit, parent(s), branch and dirty flag via `gix`
+- [x] **6. Git context:** capture commit, parent(s), branch and dirty flag via `gix`
+  - `GitContext::capture(dir)` in `crates/ingest/src/git.rs`. It also returns the work tree's
+    root, which task 8 needs to make report paths relative to the repo root. The module docs
+    list what is recorded and the limits.
+  - `dirty` means tracked files differ from `HEAD`, staged or not. Untracked files don't
+    count: a run's own output (`.mutrends/`, `.stryker-tmp/`) would make every second run
+    ephemeral. Task 8 can check the report's file paths against the index instead.
+  - `branch` is `None` on a detached `HEAD`, which is how CI checks out a pull request: task 8
+    needs a way to pass the branch in (`--branch` or the CI environment).
+  - A bare repository or one without a commit is an error.
 - [ ] **7. Local archive backend** (`.mutrends/archive/`): run metadata format, gzipped raw
       reports, append-only
 - [ ] **8. `mutrends ingest <report> --engine <name>`:** explicit ingest incl. engine, mode, origin

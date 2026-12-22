@@ -1,0 +1,32 @@
+{
+  "testRunner": "command",
+  "commandRunner": { "command": "true" },
+  "coverageAnalysis": "off",
+  "mutate": [
+    "shared/**/*.ts",
+    "server/src/**/*.ts",
+    "client/src/**/*.ts",
+    "!**/*.test.ts",
+    "!**/*.spec.ts",
+    "!**/*.d.ts",
+    "!**/_testingUtils/**",
+    "!**/__mocks__/**"
+  ],
+  "ignorePatterns": [
+    "/e2e",
+    "/samples",
+    "/syntaxes",
+    "/tsPlugin",
+    "/images",
+    "/issue-drafts",
+    "/changelog.d",
+    "/out",
+    "/dist"
+  ],
+  "disableTypeChecks": false,
+  "concurrency": 10,
+  "reporters": ["json", "progress-append-only"],
+  "jsonReporter": { "fileName": "reports/mutation/mutation.json" },
+  "tempDirName": ".stryker-tmp",
+  "cleanTempDir": "always"
+}

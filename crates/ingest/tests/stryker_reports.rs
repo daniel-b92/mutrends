@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use mutrends_ingest::fingerprint::{MutantId, fingerprint_file};
+use mutrends_ingest::fingerprint::{MutantId, fingerprint_file, match_mutants};
 use mutrends_ingest::locate::{MutatedNode, SourceFile};
 use mutrends_ingest::report::{Mutant, MutantStatus, Report};
 
@@ -210,10 +210,11 @@ fn fingerprints_are_unique_within_a_file() {
             let fingerprints = fingerprint_file(path, file).unwrap();
 
             let ids: BTreeSet<_> = fingerprints.iter().map(|f| f.id).collect();
-            let fuzzy_ids: BTreeSet<_> = fingerprints.iter().map(|f| f.fuzzy_id).collect();
 
             assert_eq!(ids.len(), file.mutants.len(), "{name} {path}");
-            assert_eq!(fuzzy_ids.len(), file.mutants.len(), "{name} {path}");
+            // Matching a file with itself pairs every mutant with itself.
+            let identity: Vec<_> = (0..file.mutants.len()).map(Some).collect();
+            assert_eq!(match_mutants(&fingerprints, &fingerprints), identity);
         }
     }
 }
@@ -250,10 +251,10 @@ fn only_the_mutants_of_changed_code_get_new_fingerprints() {
     }
 }
 
-/// Renaming `sizeLabel` gives its mutants new IDs, but not new fuzzy IDs. The new name is as
+/// Renaming `sizeLabel` gives its mutants new IDs, but they still match their old selves. The new name is as
 /// long as the old one, so the locations still fit.
 #[test]
-fn renaming_a_function_keeps_the_fuzzy_ids() {
+fn renaming_a_function_keeps_the_matches() {
     let report = fixture("full.json");
     let file = &report.files["src/pricing.js"];
     let mut renamed = file.clone();
@@ -262,11 +263,14 @@ fn renaming_a_function_keeps_the_fuzzy_ids() {
     let before = fingerprint_file("src/pricing.js", file).unwrap();
     let after = fingerprint_file("src/pricing.js", &renamed).unwrap();
 
+    let identity: Vec<_> = (0..file.mutants.len()).map(Some).collect();
+    assert_eq!(match_mutants(&before, &after), identity);
+
     let source = SourceFile::parse("src/pricing.js", &file.source).unwrap();
     let mut in_size_label = 0;
     for ((mutant, before), after) in file.mutants.iter().zip(&before).zip(&after) {
         let function = source.locate(mutant.location).unwrap().function;
-        assert_eq!(before.fuzzy_id, after.fuzzy_id);
+        assert_eq!(before.fuzzy_key, after.fuzzy_key);
         let renamed = function.as_deref() == Some("sizeLabel");
         assert_eq!(before.id != after.id, renamed, "{function:?}");
         in_size_label += usize::from(renamed);

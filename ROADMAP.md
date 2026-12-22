@@ -204,10 +204,12 @@ archive nor SQLite.
     - Implement it in `assigned_name` in `crates/ingest/src/locate.rs`, before any IDs are
       stored: changing it later changes the IDs.
   - Done in `crates/ingest/src/fingerprint.rs`: SHA-256 over length-prefixed fields, with a
-    version in every hash (`VERSION`). `Fingerprint` has a strict `id` and a `fuzzy_id`; match by
-    `id` first, then the rest by `fuzzy_id`. The occurrence index counts in source order, within
-    the function for `id` and within the file for `fuzzy_id`. The call naming is in
-    `call_assigned_name` in `locate.rs`.
+    version in every hash (`VERSION`). `Fingerprint` has a strict `id` and a `fuzzy_key` (without
+    function or index); `match_mutants` matches by `id` first, then pairs the left-overs with the
+    same `fuzzy_key` in source order. The occurrence index of `id` counts places in the source
+    (not mutants in the report) within the function, so partial reports give the same IDs. Line
+    endings are normalized, and a missing `replacement` is replaced by the `description`. The
+    call naming is in `call_assigned_name` in `locate.rs`.
 - [ ] **5. ID stability test:** run StrykerJS at 10–20 consecutive commits of a real repo
       and measure how many mutants are matched across commits
       (line insertions, renames, moved functions) – *needs 4*
@@ -220,6 +222,9 @@ archive nor SQLite.
       reports, append-only
 - [ ] **8. `mutrends ingest <report> --engine <name>`:** explicit ingest incl. engine, mode, origin
       and duration; mark dirty-tree runs as ephemeral; print a short summary – *needs 2, 6, 7*
+  - Fingerprints need paths relative to the repo root, but a report's keys are relative to the
+    directory the engine ran in. Convert them here, and store that run directory in the
+    archive: if it is not recorded at ingest, it may not be recoverable later.
 - [ ] **9. SQLite schema and `mutrends rebuild`:** runs, commits, mutants (by fingerprint) and
       results per run, recreated entirely from the archive; print a short summary – *needs 4, 8*
 

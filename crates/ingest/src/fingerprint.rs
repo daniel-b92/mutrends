@@ -1,26 +1,40 @@
 //! Stable mutant IDs, computed here and never taken from the engine.
 //!
-//! A [`Fingerprint`] has two IDs:
+//! A [`Fingerprint`] has two parts:
 //!
 //! - [`Fingerprint::id`] hashes the file path, the enclosing function, the node type, the
 //!   mutation kind (mutator name and replacement), the original text and an occurrence index.
-//! - [`Fingerprint::fuzzy_id`] hashes the same, except the enclosing function. It still finds a
-//!   mutant after its function was renamed.
+//!   It is unique within a file.
+//! - [`Fingerprint::fuzzy_key`] hashes the same, except the enclosing function and the index. It
+//!   still finds a mutant after its function was renamed, but identical mutants share it.
 //!
-//! To follow mutants across commits, match by `id` first. Match the mutants that are left by
-//! `fuzzy_id`. Both are unique within a file.
+//! To follow mutants across commits, use [`match_mutants`]: it matches by `id` first. Of the
+//! mutants that are left, it pairs those with the same `fuzzy_key` in source order. Only the
+//! left-overs are numbered, so a mutant that matched by `id` cannot shift the others.
 //!
-//! The occurrence index tells identical mutants apart. It counts, in source order, the mutants
-//! with the same fields: within the function for `id`, within the file for `fuzzy_id`. The
-//! fuzzy one must count across functions, because after a rename nothing says which function
-//! is which. The index is the weak spot: inserting an identical mutant above another one
-//! shifts it.
+//! The occurrence index of `id` tells identical mutants apart. It counts the places in the
+//! source before the mutant that have the same text and node type and are in the same function.
+//! It counts places in the source, not mutants in the report, so a report that leaves out some
+//! mutants, such as one for a few lines of a file, gives the others the same IDs as a full
+//! report. The index is the weak spot: inserting an identical place above another one in the
+//! same function shifts it.
+//!
+//! Text is hashed with `\r\n` turned into `\n`, so a checkout with CRLF line endings gives the
+//! same IDs as one with LF. A mutant without a `replacement` is told apart by its `description`
+//! instead.
+//!
+//! The path is part of the IDs, so it must be relative to the repository root: see
+//! [`fingerprint_file`].
 //!
 //! The IDs depend on nothing but the report's source and the mutants' locations, so the same
 //! mutant gets the same ID whatever else changed in the file: lines inserted above it, other
-//! functions moved around, the engine's own IDs and the order of the report. Changing anything
-//! here changes every ID, so it needs a new [`VERSION`].
+//! functions moved around, the engine's own IDs, the order of the report and which of the
+//! file's other mutants it contains. The one exception is mutants at the same place that match
+//! in every field, which only happens if the engine gives neither a `replacement` nor a
+//! `description`: they are told apart by their order in the report. Changing anything here
+//! changes every ID, so it needs a new [`VERSION`].
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 
@@ -37,8 +51,12 @@ pub const VERSION: u32 = 1;
 pub struct Fingerprint {
     /// Identifies the mutant within its function.
     pub id: MutantId,
-    /// Identifies the mutant independently of the name of its function.
-    pub fuzzy_id: MutantId,
+    /// Identifies the mutant independently of the name of its function. Not unique: identical
+    /// mutants in different functions share it.
+    pub fuzzy_key: MutantId,
+    /// Byte offset of the mutated code in the source. It orders the mutants with the same
+    /// `fuzzy_key`.
+    pub offset: usize,
 }
 
 /// A SHA-256 hash, shown as 64 hexadecimal digits.
@@ -65,8 +83,14 @@ impl fmt::Debug for MutantId {
 
 /// Computes the fingerprint of every mutant of a file.
 ///
-/// `path` is the file's key in the report. The result has one entry per mutant, in the order of
-/// `file.mutants`.
+/// `path` is part of every hash, and nothing else tells packages apart, so it must be relative
+/// to the root of the repository, with `/` as separator. A report's keys are relative to the
+/// directory the engine ran in, so the caller has to convert them first. Otherwise
+/// `packages/a/src/index.ts` and `packages/b/src/index.ts` would both be `src/index.ts` and
+/// share their mutants' IDs, and running one package from two directories would give every
+/// mutant two IDs. The extension of `path` also selects the grammar.
+///
+/// The result has one entry per mutant, in the order of `file.mutants`.
 pub fn fingerprint_file(path: &str, file: &FileResult) -> Result<Vec<Fingerprint>, LocateError> {
     let source = SourceFile::parse(path, &file.source)?;
     let located = file
@@ -75,36 +99,91 @@ pub fn fingerprint_file(path: &str, file: &FileResult) -> Result<Vec<Fingerprint
         .map(|mutant| source.locate(mutant.location))
         .collect::<Result<Vec<_>, _>>()?;
 
-    // Count in source order, not in the order of the report. The sort is stable, so mutants
-    // at the same place keep their order, and they only share a place if they differ otherwise.
-    let mut order: Vec<usize> = (0..located.len()).collect();
-    order.sort_by_key(|&i| (located[i].range.start, located[i].range.end));
+    // The index counts places in the source, not mutants in the report, because a report may
+    // leave out some mutants. Places are found once per text.
+    let mut places: HashMap<&str, Vec<MutatedNode>> = HashMap::new();
+    // Mutants that share a place and every field are numbered in the order of the report.
+    let mut twins = HashMap::new();
 
-    let mut fingerprints = vec![None; located.len()];
-    let mut strict_counts = HashMap::new();
-    let mut fuzzy_counts = HashMap::new();
-    for i in order {
-        let (mutant, node) = (&file.mutants[i], &located[i]);
+    let mut fingerprints = Vec::with_capacity(located.len());
+    for (mutant, node) in file.mutants.iter().zip(&located) {
+        let same_text = places
+            .entry(node.text)
+            .or_insert_with(|| source.occurrences(node.text));
+        let index = same_text
+            .iter()
+            .take_while(|p| p.range.start < node.range.start)
+            .filter(|p| p.node_type == node.node_type && p.function == node.function)
+            .count();
+
         let fuzzy_key = fuzzy_key(path, mutant, node);
         let strict_key = strict_key(node, &fuzzy_key);
-        fingerprints[i] = Some(Fingerprint {
-            id: hash(
-                "strict",
-                &strict_key,
-                next_index(&mut strict_counts, strict_key.clone()),
-            ),
-            fuzzy_id: hash(
-                "fuzzy",
-                &fuzzy_key,
-                next_index(&mut fuzzy_counts, fuzzy_key.clone()),
-            ),
+        let mut twin_key = strict_key.clone();
+        twin_key.extend_from_slice(&(node.range.start as u64).to_le_bytes());
+        let twin = next_twin(&mut twins, twin_key);
+
+        // The twin is only hashed if there is one, so it does not change any other ID.
+        let mut counts = vec![index as u32];
+        counts.extend((twin != 0).then_some(twin as u32));
+        fingerprints.push(Fingerprint {
+            id: hash("strict", &strict_key, &counts),
+            fuzzy_key: hash("fuzzy", &fuzzy_key, &[]),
+            offset: node.range.start,
         });
     }
-    Ok(fingerprints.into_iter().flatten().collect())
+    Ok(fingerprints)
+}
+
+/// Pairs the mutants of two versions of a file. For each mutant of `after`, the result has the
+/// position in `before` of the same mutant, if there is one.
+///
+/// Mutants match by `id`. Of the others, the first of `after` with a given `fuzzy_key` pairs with
+/// the first of `before` with that key, in source order, and so on. Mutants that stay without a
+/// partner were added or removed.
+pub fn match_mutants(before: &[Fingerprint], after: &[Fingerprint]) -> Vec<Option<usize>> {
+    let by_id: HashMap<MutantId, usize> = before
+        .iter()
+        .enumerate()
+        .map(|(i, fingerprint)| (fingerprint.id, i))
+        .collect();
+    let mut matches: Vec<Option<usize>> = after
+        .iter()
+        .map(|fingerprint| by_id.get(&fingerprint.id).copied())
+        .collect();
+
+    // Number the left-overs of each side by their key. The sort is stable, so mutants at the
+    // same place keep their order.
+    let mut free_before: HashMap<MutantId, Vec<usize>> = HashMap::new();
+    let mut taken = vec![false; before.len()];
+    matches.iter().flatten().for_each(|&i| taken[i] = true);
+    for i in sorted_by_offset(before).filter(|&i| !taken[i]) {
+        free_before.entry(before[i].fuzzy_key).or_default().push(i);
+    }
+    let mut next: HashMap<MutantId, usize> = HashMap::new();
+    let unmatched: Vec<usize> = sorted_by_offset(after)
+        .filter(|&i| matches[i].is_none())
+        .collect();
+    for i in unmatched {
+        let key = after[i].fuzzy_key;
+        let number = next.entry(key).or_insert(0);
+        matches[i] = free_before
+            .get(&key)
+            .and_then(|free| free.get(*number))
+            .copied();
+        *number += 1;
+    }
+    matches
+}
+
+/// The positions of `fingerprints`, in source order.
+fn sorted_by_offset(fingerprints: &[Fingerprint]) -> impl Iterator<Item = usize> {
+    let mut order: Vec<usize> = (0..fingerprints.len()).collect();
+    order.sort_by_key(|&i| fingerprints[i].offset);
+    order.into_iter()
 }
 
 /// The number of times `key` was seen before.
-fn next_index(counts: &mut HashMap<Vec<u8>, u32>, key: Vec<u8>) -> u32 {
+fn next_twin(counts: &mut HashMap<Vec<u8>, usize>, key: Vec<u8>) -> usize {
     let count = counts.entry(key).or_insert(0);
     *count += 1;
     *count - 1
@@ -116,8 +195,18 @@ fn fuzzy_key(path: &str, mutant: &Mutant, node: &MutatedNode) -> Vec<u8> {
     push_text(&mut key, Some(path));
     push_text(&mut key, Some(&node.node_type));
     push_text(&mut key, Some(&mutant.mutator_name));
-    push_text(&mut key, mutant.replacement.as_deref());
-    push_text(&mut key, Some(node.text));
+    push_text(
+        &mut key,
+        mutant.replacement.as_deref().map(unix_newlines).as_deref(),
+    );
+    if mutant.replacement.is_none() {
+        // The description is the next best thing to tell mutants at the same place apart.
+        push_text(
+            &mut key,
+            mutant.description.as_deref().map(unix_newlines).as_deref(),
+        );
+    }
+    push_text(&mut key, Some(&unix_newlines(node.text)));
     key
 }
 
@@ -126,6 +215,15 @@ fn strict_key(node: &MutatedNode, fuzzy_key: &[u8]) -> Vec<u8> {
     push_text(&mut key, node.function.as_deref());
     key.extend_from_slice(fuzzy_key);
     key
+}
+
+/// `text` with `\r\n` turned into `\n`, as Git does when it checks out with other line endings.
+fn unix_newlines(text: &str) -> Cow<'_, str> {
+    if text.contains("\r\n") {
+        Cow::Owned(text.replace("\r\n", "\n"))
+    } else {
+        Cow::Borrowed(text)
+    }
 }
 
 /// Appends `text` so that no two sequences of fields give the same bytes. Text that is missing
@@ -141,12 +239,14 @@ fn push_text(key: &mut Vec<u8>, text: Option<&str>) {
     }
 }
 
-/// `kind` keeps the two kinds of IDs apart, even if their fields were the same.
-fn hash(kind: &str, key: &[u8], index: u32) -> MutantId {
+/// `kind` keeps the two kinds of hashes apart, even if their keys were the same.
+fn hash(kind: &str, key: &[u8], counts: &[u32]) -> MutantId {
     let mut hasher = Sha256::new();
     hasher.update(format!("mutrends/fingerprint/v{VERSION}/{kind}\n"));
     hasher.update(key);
-    hasher.update(index.to_le_bytes());
+    for count in counts {
+        hasher.update(count.to_le_bytes());
+    }
     MutantId(hasher.finalize().into())
 }
 
@@ -223,10 +323,11 @@ mod tests {
         let fingerprints = fingerprints("a.js", SOURCE, &MUTANTS);
 
         let ids: HashSet<_> = fingerprints.iter().map(|f| f.id).collect();
-        let fuzzy_ids: HashSet<_> = fingerprints.iter().map(|f| f.fuzzy_id).collect();
+        let fuzzy_keys: HashSet<_> = fingerprints.iter().map(|f| f.fuzzy_key).collect();
 
         assert_eq!(ids.len(), 3);
-        assert_eq!(fuzzy_ids.len(), 3);
+        // The fuzzy key has no index, so identical mutants share it.
+        assert_eq!(fuzzy_keys.len(), 1);
     }
 
     #[test]
@@ -239,6 +340,118 @@ mod tests {
         backward.reverse();
 
         assert_eq!(forward, backward);
+    }
+
+    #[test]
+    fn a_report_with_some_of_the_mutants_gives_the_same_ids() {
+        let full = fingerprints("a.js", SOURCE, &MUTANTS);
+
+        // Every subset, such as a run for the lines of one function only.
+        for left_out in 0..3 {
+            let mut partial = file(SOURCE, &MUTANTS);
+            partial.mutants.remove(left_out);
+
+            let ids = fingerprint_file("a.js", &partial).unwrap();
+
+            let mut expected = full.clone();
+            expected.remove(left_out);
+            assert_eq!(ids, expected, "without mutant {left_out}");
+        }
+        let mut only_last = file(SOURCE, &MUTANTS);
+        only_last.mutants.drain(..2);
+        assert_eq!(fingerprint_file("a.js", &only_last).unwrap(), full[2..]);
+    }
+
+    #[test]
+    fn places_without_a_mutant_still_count() {
+        // The second `v > 0` has a mutant, but the first is only part of the source.
+        let source = "function f(v) { a(v > 0); b(v > 0); }";
+        let full = fingerprints("a.js", source, &[("v > 0", "true"), ("v > 0", "true")]);
+        let mut second = file(source, &[("v > 0", "true"), ("v > 0", "true")]);
+        second.mutants.remove(0);
+
+        let alone = fingerprint_file("a.js", &second).unwrap();
+
+        assert_eq!(alone[0], full[1]);
+        assert_ne!(alone[0].id, full[0].id);
+    }
+
+    #[test]
+    fn mutants_that_match_in_every_field_get_different_ids() {
+        let mut twins = file("x > 0;", &[("x > 0", "true")]);
+        twins.mutants[0].replacement = None;
+        twins.mutants.push(twins.mutants[0].clone());
+
+        let ids = fingerprint_file("a.js", &twins).unwrap();
+
+        assert_ne!(ids[0].id, ids[1].id);
+        assert_eq!(ids[0].fuzzy_key, ids[1].fuzzy_key);
+    }
+
+    #[test]
+    fn a_missing_replacement_is_replaced_by_the_description() {
+        let mut base = file("x > 0;", &[("x > 0", "true")]);
+        base.mutants[0].replacement = None;
+        let described = |description: &str| {
+            let mut mutant = base.mutants[0].clone();
+            mutant.description = Some(description.to_owned());
+            mutant
+        };
+        let (a, b) = (described("A"), described("B"));
+        let mut forward = base.clone();
+        forward.mutants = vec![a.clone(), b.clone()];
+        let mut backward = base.clone();
+        backward.mutants = vec![b, a];
+
+        let forward = fingerprint_file("a.js", &forward).unwrap();
+        let backward = fingerprint_file("a.js", &backward).unwrap();
+
+        assert_ne!(forward[0], forward[1]);
+        assert_eq!(forward[0], backward[1]);
+        assert_eq!(forward[1], backward[0]);
+    }
+
+    #[test]
+    fn a_replacement_wins_over_the_description() {
+        let base = file("x > 0;", &[("x > 0", "true")]);
+        let mut described = base.clone();
+        described.mutants[0].description = Some("Replaced with true".to_owned());
+
+        assert_eq!(
+            fingerprint_file("a.js", &base).unwrap(),
+            fingerprint_file("a.js", &described).unwrap()
+        );
+    }
+
+    #[test]
+    fn line_endings_do_not_matter() {
+        // The text and the replacement both span lines.
+        let lf = fingerprints(
+            "a.js",
+            "function f(v) {\n  return v;\n}\n",
+            &[("{\n  return v;\n}", "{\n}")],
+        );
+        let crlf = fingerprints(
+            "a.js",
+            "function f(v) {\r\n  return v;\r\n}\r\n",
+            &[("{\r\n  return v;\r\n}", "{\r\n}")],
+        );
+
+        assert_eq!(lf, crlf);
+        let mut description = file("x > 0;", &[("x > 0", "true")]);
+        description.mutants[0].replacement = None;
+        let plain = {
+            description.mutants[0].description = Some("a\nb".to_owned());
+            fingerprint_file("a.js", &description).unwrap()
+        };
+        description.mutants[0].description = Some("a\r\nb".to_owned());
+        assert_eq!(plain, fingerprint_file("a.js", &description).unwrap());
+    }
+
+    #[test]
+    fn only_a_carriage_return_before_a_line_feed_is_a_line_ending() {
+        assert_eq!(unix_newlines("a\r\nb\r\n"), "a\nb\n");
+        assert_eq!(unix_newlines("a\rb\n\r"), "a\rb\n\r");
     }
 
     #[test]
@@ -270,16 +483,16 @@ mod tests {
     }
 
     #[test]
-    fn renaming_the_function_keeps_only_the_fuzzy_id() {
+    fn renaming_the_function_keeps_only_the_fuzzy_key() {
         let before = fingerprints("a.js", SOURCE, &MUTANTS);
         let renamed = SOURCE.replace("function f(", "function h(");
 
         let after = fingerprints("a.js", &renamed, &MUTANTS);
 
         // `h` and `g` are the same two functions as before, in the same order.
-        assert_eq!(after[0].fuzzy_id, before[0].fuzzy_id);
-        assert_eq!(after[1].fuzzy_id, before[1].fuzzy_id);
-        assert_eq!(after[2].fuzzy_id, before[2].fuzzy_id);
+        assert_eq!(after[0].fuzzy_key, before[0].fuzzy_key);
+        assert_eq!(after[1].fuzzy_key, before[1].fuzzy_key);
+        assert_eq!(after[2].fuzzy_key, before[2].fuzzy_key);
         assert_ne!(after[0].id, before[0].id);
         assert_ne!(after[1].id, before[1].id);
         // `g` was not renamed.
@@ -293,8 +506,7 @@ mod tests {
         let after = fingerprints("a.js", &renamed, &MUTANTS);
 
         let ids: HashSet<_> = after.iter().map(|f| f.id).collect();
-        let fuzzy_ids: HashSet<_> = after.iter().map(|f| f.fuzzy_id).collect();
-        assert_eq!((ids.len(), fuzzy_ids.len()), (3, 3));
+        assert_eq!(ids.len(), 3);
     }
 
     #[test]
@@ -329,7 +541,11 @@ mod tests {
             ),
         ] {
             assert_ne!(other[0].id, base.id, "{label}");
-            assert_eq!(other[0].fuzzy_id != base.fuzzy_id, fuzzy_changes, "{label}");
+            assert_eq!(
+                other[0].fuzzy_key != base.fuzzy_key,
+                fuzzy_changes,
+                "{label}"
+            );
         }
     }
 
@@ -350,8 +566,8 @@ mod tests {
             .collect();
 
         let ids: HashSet<_> = all.iter().map(|f| f.id).collect();
-        let fuzzy_ids: HashSet<_> = all.iter().map(|f| f.fuzzy_id).collect();
-        assert_eq!((ids.len(), fuzzy_ids.len()), (4, 4));
+        let fuzzy_keys: HashSet<_> = all.iter().map(|f| f.fuzzy_key).collect();
+        assert_eq!((ids.len(), fuzzy_keys.len()), (4, 4));
     }
 
     #[test]
@@ -361,14 +577,50 @@ mod tests {
         let property = fingerprints("a.js", "f({ a });", &[("a", "x")])[0];
 
         assert_ne!(variable.id, property.id);
-        assert_ne!(variable.fuzzy_id, property.fuzzy_id);
+        assert_ne!(variable.fuzzy_key, property.fuzzy_key);
     }
 
     #[test]
     fn the_ids_of_both_kinds_differ() {
         let fingerprint = fingerprints("a.js", "x > 0;", &[("x > 0", "true")])[0];
 
-        assert_ne!(fingerprint.id, fingerprint.fuzzy_id);
+        assert_ne!(fingerprint.id, fingerprint.fuzzy_key);
+    }
+
+    #[test]
+    fn matches_by_id_first_and_then_by_the_fuzzy_key() {
+        // `f` is renamed to `h` and moved below `g`, which has the same mutant and stays as it
+        // is. Counting `g`'s mutant among the left-overs would pair `h` with nothing.
+        let mutants = [("v > 0", "true"), ("v > 0", "true")];
+        let before = fingerprints(
+            "a.js",
+            "function f(v) { a(v > 0); }\nfunction g(v) { b(v > 0); }",
+            &mutants,
+        );
+        let after = fingerprints(
+            "a.js",
+            "function g(v) { b(v > 0); }\nfunction h(v) { a(v > 0); }",
+            &mutants,
+        );
+
+        assert_eq!(match_mutants(&before, &after), [Some(1), Some(0)]);
+        assert_eq!(match_mutants(&before, &before), [Some(0), Some(1)]);
+    }
+
+    #[test]
+    fn matching_pairs_left_overs_in_source_order_and_leaves_extra_mutants_alone() {
+        let one = [("v > 0", "true")];
+        let two = [("v > 0", "true"), ("v > 0", "true")];
+        let before = fingerprints("a.js", "function f(v) { a(v > 0); b(v > 0); }", &two);
+        // Both functions are renamed, and a third mutant is new. The order of the report does
+        // not decide who is paired.
+        let source =
+            "function x(v) { a(v > 0); }\nfunction y(v) { b(v > 0); }\nfunction z(v) { c(v > 0); }";
+        let mut after = file(source, &[one[0], one[0], one[0]]);
+        after.mutants.reverse();
+        let after = fingerprint_file("a.js", &after).unwrap();
+
+        assert_eq!(match_mutants(&before, &after), [None, Some(1), Some(0)]);
     }
 
     #[test]

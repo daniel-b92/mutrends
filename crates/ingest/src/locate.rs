@@ -78,14 +78,39 @@ impl<'a> SourceFile<'a> {
         let out_of_bounds = || LocateError::OutOfBounds(location);
         let start = self.offset(location.start).ok_or_else(out_of_bounds)?;
         let end = self.offset(location.end).ok_or_else(out_of_bounds)?;
-        let text = self.source.get(start..end).ok_or_else(out_of_bounds)?;
+        self.locate_bytes(start, end).ok_or_else(out_of_bounds)
+    }
+
+    /// Finds the node at every place in the source where `text` occurs, in source order. The
+    /// places may overlap. Nothing is found for empty text.
+    ///
+    /// Each place is located the way a mutant with that text would be, so a mutant is always
+    /// among the places of its own text.
+    pub fn occurrences(&self, text: &str) -> Vec<MutatedNode<'a>> {
+        let mut found = Vec::new();
+        let mut from = 0;
+        while let Some(offset) = self.source[from..].find(text).filter(|_| !text.is_empty()) {
+            let start = from + offset;
+            found.extend(self.locate_bytes(start, start + text.len()));
+            // The next place may start inside this one, but not inside a character.
+            from = start
+                + self.source[start..]
+                    .chars()
+                    .next()
+                    .map_or(1, char::len_utf8);
+        }
+        found
+    }
+
+    fn locate_bytes(&self, start: usize, end: usize) -> Option<MutatedNode<'a>> {
+        let text = self.source.get(start..end)?;
 
         let root = self.tree.root_node();
         let node = root
             .named_descendant_for_byte_range(start, end)
             .unwrap_or(root);
 
-        Ok(MutatedNode {
+        Some(MutatedNode {
             node_type: node.kind().to_owned(),
             text,
             range: start..end,
@@ -529,6 +554,39 @@ mod tests {
 
             assert_eq!(node.function.as_deref(), Some(expected), "{source}");
         }
+    }
+
+    #[test]
+    fn finds_all_occurrences_of_a_text_in_source_order() {
+        // The places are in two functions and a comment.
+        let file = parse(
+            "a.js",
+            "function f() { x > 0; }\nconst g = () => x > 0;\n// x > 0",
+        );
+
+        let found = file.occurrences("x > 0");
+
+        let places: Vec<_> = found
+            .iter()
+            .map(|n| (n.node_type.as_str(), n.function.as_deref()))
+            .collect();
+        assert_eq!(
+            places,
+            [
+                ("binary_expression", Some("f")),
+                ("binary_expression", Some("g")),
+                ("comment", None)
+            ]
+        );
+        assert!(
+            found
+                .windows(2)
+                .all(|w| w[0].range.start < w[1].range.start)
+        );
+
+        let overlapping = parse("a.js", "x = 'ééé';").occurrences("éé");
+        assert_eq!(overlapping.len(), 2);
+        assert!(file.occurrences("").is_empty());
     }
 
     #[test]

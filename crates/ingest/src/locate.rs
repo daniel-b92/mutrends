@@ -4,6 +4,7 @@
 //! any JavaScript line terminator, also one inside a string, and columns are UTF-16 code units.
 //! Tree-sitter counts bytes and only knows `\n`, so locations are turned into byte offsets here.
 
+use std::cell::OnceCell;
 use std::ops::Range;
 
 use tree_sitter::{Language, Node, Parser, Tree};
@@ -26,6 +27,8 @@ pub struct SourceFile<'a> {
     tree: Tree,
     /// Byte offset of the start of each line.
     line_starts: Vec<usize>,
+    /// Byte ranges of the tokens without comments, in source order. Found when first needed.
+    tokens: OnceCell<Vec<Range<usize>>>,
 }
 
 /// The code a mutant replaced.
@@ -74,6 +77,7 @@ impl<'a> SourceFile<'a> {
             source,
             tree,
             line_starts: line_starts(source),
+            tokens: OnceCell::new(),
         })
     }
 
@@ -133,6 +137,45 @@ impl<'a> SourceFile<'a> {
                 self.locate_bytes(start, end)
             })
             .collect()
+    }
+
+    /// Up to `count` tokens right before and up to `count` right after `range`, nearest last
+    /// and nearest first. Comments are left out, and so is a token that `range` splits.
+    ///
+    /// Only tokens in the body of the innermost function or class around `range` count, so its
+    /// name and parameters are never among them: renaming a function does not change the tokens
+    /// around the code in it.
+    pub fn tokens_around(&self, range: Range<usize>, count: usize) -> [Vec<&'a str>; 2] {
+        let root = self.tree.root_node();
+        let node = root
+            .named_descendant_for_byte_range(range.start, range.end)
+            .unwrap_or(root);
+        let bounds = std::iter::successors(Some(node), Node::parent)
+            .filter(|&node| is_function(node) || name_of(node).is_some())
+            .filter_map(|node| node.child_by_field_name("body"))
+            .map(|body| body.byte_range())
+            .find(|body| body.start <= range.start && range.end <= body.end)
+            .unwrap_or(0..self.source.len());
+
+        let tokens = self.tokens.get_or_init(|| token_ranges(root));
+        let text = |token: &Range<usize>| &self.source[token.clone()];
+        let before_end = tokens.partition_point(|token| token.end <= range.start);
+        let after_start = tokens.partition_point(|token| token.start < range.end);
+        let mut before: Vec<&str> = tokens[..before_end]
+            .iter()
+            .rev()
+            .take_while(|token| token.start >= bounds.start)
+            .take(count)
+            .map(text)
+            .collect();
+        before.reverse();
+        let after = tokens[after_start..]
+            .iter()
+            .take_while(|token| token.end <= bounds.end)
+            .take(count)
+            .map(text)
+            .collect();
+        [before, after]
     }
 
     /// Whether a token, such as an identifier, a string fragment or a comment, starts before
@@ -252,6 +295,29 @@ fn leaves(node: Node) -> Vec<Node> {
     }
     let mut cursor = node.walk();
     node.children(&mut cursor).flat_map(leaves).collect()
+}
+
+/// The byte ranges of the tokens of the tree, comments and empty tokens left out, in source
+/// order. Walks the tree without recursion, so deeply nested code cannot overflow the stack.
+fn token_ranges(root: Node) -> Vec<Range<usize>> {
+    let mut tokens = Vec::new();
+    let mut cursor = root.walk();
+    loop {
+        let node = cursor.node();
+        if node.child_count() == 0 || node.is_extra() {
+            // Tree-sitter inserts empty tokens where it recovers from a syntax error.
+            if !node.is_extra() && !node.byte_range().is_empty() {
+                tokens.push(node.byte_range());
+            }
+        } else if cursor.goto_first_child() {
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return tokens;
+            }
+        }
+    }
 }
 
 fn language(path: &str) -> Option<Language> {
@@ -829,5 +895,78 @@ mod tests {
                 "{error}"
             );
         }
+    }
+
+    /// The tokens around the first occurrence of `text`.
+    fn around<'a>(file: &SourceFile<'a>, text: &str, count: usize) -> [Vec<&'a str>; 2] {
+        let start = file.source.find(text).unwrap();
+        file.tokens_around(start..start + text.len(), count)
+    }
+
+    #[test]
+    fn finds_the_tokens_around_code_without_comments() {
+        let file = parse("a.js", "a(); /* x */ if (v > 0) { b(); } c();");
+
+        assert_eq!(
+            around(&file, "v > 0", 3),
+            [vec![";", "if", "("], vec![")", "{", "b"]]
+        );
+        // At the start and end of the file there are fewer.
+        assert_eq!(around(&file, "a()", 2), [vec![], vec![";", "if"]]);
+        assert_eq!(around(&file, "c()", 9)[1], [";"]);
+    }
+
+    #[test]
+    fn a_split_token_is_not_around_the_code() {
+        let file = parse("a.js", "if (max > 0) a();");
+
+        assert_eq!(around(&file, "x > 0", 2), [vec!["if", "("], vec![")", "a"]]);
+    }
+
+    #[test]
+    fn the_tokens_around_code_stay_in_its_function_or_class() {
+        for (source, text, expected) in [
+            // The name and the parameters are left out.
+            (
+                "function f(v) { v > 0; }",
+                "v > 0",
+                [vec!["{"], vec![";", "}"]],
+            ),
+            ("const f = (v) => v > 0;", "v > 0", [vec![], vec![]]),
+            (
+                "class A { m(v) { return v; } }",
+                "return v;",
+                [vec!["{"], vec!["}"]],
+            ),
+            (
+                "class A { x = 1; }",
+                "1",
+                [vec!["{", "x", "="], vec![";", "}"]],
+            ),
+            // The whole body of a function.
+            (
+                "a(); function f() { b(); } c();",
+                "{ b(); }",
+                [vec![], vec![]],
+            ),
+            // A whole function is bounded by the code around it.
+            (
+                "a(); function f() {} c();",
+                "function f() {}",
+                [vec!["a", "(", ")", ";"], vec!["c", "(", ")", ";"]],
+            ),
+        ] {
+            let file = parse("a.js", source);
+
+            assert_eq!(around(&file, text, 4), expected, "{source}");
+        }
+    }
+
+    #[test]
+    fn finds_the_tokens_of_deeply_nested_code() {
+        let source = format!("{}x{};", "(".repeat(2000), ")".repeat(2000));
+        let file = parse("a.js", &source);
+
+        assert_eq!(around(&file, "x", 1), [vec!["("], vec![")"]]);
     }
 }

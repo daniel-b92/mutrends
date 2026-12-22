@@ -205,9 +205,14 @@ archive nor SQLite.
       stored: changing it later changes the IDs.
   - Done in `crates/ingest/src/fingerprint.rs`: SHA-256 over length-prefixed fields, with a
     version in every hash (`VERSION`). `Fingerprint` has a strict `id` and a `fuzzy_key` (without
-    function or index); `match_mutants` matches by `id` first, then pairs the left-overs with the
-    same `fuzzy_key` in source order. The occurrence index of `id` counts places in the source
-    (not mutants in the report) within the function, so partial reports give the same IDs. Only
+    function or index). `match_mutants` pairs mutants with the same `fuzzy_key` by the four
+    tokens on each side of them, within the function body: first within a function, then across
+    functions only if the tokens are the same, another mutant tied the two functions together,
+    or a function that is gone became a new one. History must follow these matches, not the
+    `id`: an identical place inserted above shifts the occurrence index, so a new mutant can get
+    an old one's `id`. The grammars are pinned with `=`, because they decide the IDs. The
+    occurrence index of `id` counts places in the source (not mutants in the report) within the
+    function, so partial reports give the same IDs. Only
     places that sit in their node and split tokens like the mutant count, and unusual placements
     are hashed, so they cannot share an ID with usual ones; mutants without text are numbered by
     offset among the report's mutants without text. Line endings are normalized, function names
@@ -230,6 +235,9 @@ archive nor SQLite.
     archive: if it is not recorded at ingest, it may not be recoverable later.
 - [ ] **9. SQLite schema and `mutrends rebuild`:** runs, commits, mutants (by fingerprint) and
       results per run, recreated entirely from the archive; print a short summary – *needs 4, 8*
+  - Key a mutant's history by its own identity, carried from commit to commit by
+    `match_mutants`, not by its `id`: the same `id` can belong to another mutant at the next
+    commit.
 
 **C: Handle partial runs**
 - [ ] **10. Run scope:** `--base <ref>` → changed files and line ranges; tell fresh results from

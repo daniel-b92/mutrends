@@ -47,8 +47,12 @@ pub struct MutatedNode<'a> {
     /// anonymous function that is an argument of a call takes the name of what the call is
     /// assigned to, such as `B` in `const B = memo(() => …)`. Outside any named function this
     /// is the name of the surrounding class, such as `Cart` for a field initializer, and `None`
-    /// outside classes.
+    /// outside classes. A name of several tokens, such as `module.exports.f`, is written without
+    /// the whitespace and comments between them, so line breaks and formatting do not change it.
     pub function: Option<String>,
+    /// Whether the code starts or ends inside a token, such as `x > 0` in `max > 0` or in a
+    /// comment. An engine mutates whole nodes, so no mutant is expected there.
+    pub splits_token: bool,
 }
 
 impl<'a> SourceFile<'a> {
@@ -85,18 +89,14 @@ impl<'a> SourceFile<'a> {
     /// places may overlap. Nothing is found for empty text.
     ///
     /// Places that start or end inside a token, such as `x > 0` in `max > 0` or in a comment,
-    /// are skipped: an engine mutates whole nodes, so no mutant can be there. Each other place
-    /// is located the way a mutant with that text would be, so a mutant is always among the
-    /// places of its own text.
+    /// are found too, marked by [`MutatedNode::splits_token`]. Each place is located the way a
+    /// mutant with that text would be, so a mutant is always among the places of its own text.
     pub fn occurrences(&self, text: &str) -> Vec<MutatedNode<'a>> {
         let mut found = Vec::new();
         let mut from = 0;
         while let Some(offset) = self.source[from..].find(text).filter(|_| !text.is_empty()) {
             let start = from + offset;
-            let end = start + text.len();
-            if !self.inside_token(start) && !self.inside_token(end) {
-                found.extend(self.locate_bytes(start, end));
-            }
+            found.extend(self.locate_bytes(start, start + text.len()));
             // The next place may start inside this one, but not inside a character.
             from = start
                 + self.source[start..]
@@ -132,6 +132,7 @@ impl<'a> SourceFile<'a> {
             range: start..end,
             node_range: node.byte_range(),
             function: self.qualified_name(node),
+            splits_token: self.inside_token(start) || self.inside_token(end),
         })
     }
 
@@ -184,12 +185,45 @@ impl<'a> SourceFile<'a> {
                 continue;
             }
             if let Some(name) = name {
-                names.push(unquoted(&self.source[name.byte_range()]));
+                names.push(unquoted(&self.tokens(name)).to_owned());
             }
         }
         names.reverse();
         (!names.is_empty()).then(|| names.join("."))
     }
+
+    /// The code of `node` without the whitespace and comments between its tokens, so that
+    /// `module.exports\n  .f` is `module.exports.f`. Whitespace inside a token, as in a string,
+    /// is kept.
+    fn tokens(&self, node: Node) -> String {
+        let mut text = String::new();
+        let mut at = node.start_byte();
+        // Code between the tokens that no child spans, such as the content of a string in some
+        // grammars, is kept if it is more than whitespace.
+        let push_gap = |text: &mut String, gap: &str| {
+            if !gap.trim().is_empty() {
+                text.push_str(gap);
+            }
+        };
+        for leaf in leaves(node) {
+            push_gap(&mut text, &self.source[at..leaf.start_byte()]);
+            if !leaf.is_extra() {
+                text.push_str(&self.source[leaf.byte_range()]);
+            }
+            at = leaf.end_byte();
+        }
+        push_gap(&mut text, &self.source[at..node.end_byte()]);
+        text
+    }
+}
+
+/// The tokens of `node` in source order, comments included.
+fn leaves(node: Node) -> Vec<Node> {
+    if node.child_count() == 0 || node.is_extra() {
+        return vec![node];
+    }
+    let mut cursor = node.walk();
+    node.children(&mut cursor).flat_map(leaves).collect()
 }
 
 fn language(path: &str) -> Option<Language> {
@@ -536,6 +570,48 @@ mod tests {
     }
 
     #[test]
+    fn whitespace_and_comments_are_not_part_of_a_name() {
+        for (source, expected) in [
+            (
+                "module.exports\n  .B = memo(() => x > 0);",
+                "module.exports.B",
+            ),
+            (
+                "module.exports\r\n  .B = memo(() => x > 0);",
+                "module.exports.B",
+            ),
+            (
+                "module /* c */ . exports.f = () => x > 0;",
+                "module.exports.f",
+            ),
+            (
+                "module.exports // c\n  .f = () => x > 0;",
+                "module.exports.f",
+            ),
+            ("a [ 'b' ] = () => x > 0;", "a['b']"),
+            (
+                "class A { [Symbol\n.iterator]() { x > 0; } }",
+                "A.[Symbol.iterator]",
+            ),
+            // Whitespace inside a token stays.
+            ("const o = { 'a  b': () => x > 0 };", "o.a  b"),
+            ("a[`b  c`] = () => x > 0;", "a[`b  c`]"),
+        ] {
+            for path in ["a.js", "a.ts"] {
+                let file = parse(path, source);
+
+                let found = file.occurrences("x > 0");
+
+                assert_eq!(
+                    found[0].function.as_deref(),
+                    Some(expected),
+                    "{path}: {source:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn a_call_does_not_hide_type_annotations() {
         for source in [
             "const B = memo<Props>(() => x > 0);",
@@ -606,7 +682,7 @@ mod tests {
     }
 
     #[test]
-    fn skips_occurrences_that_start_or_end_inside_a_token() {
+    fn marks_occurrences_that_start_or_end_inside_a_token() {
         for source in [
             "max > 0;",
             "x > 01;",
@@ -618,14 +694,20 @@ mod tests {
         ] {
             let file = parse("a.js", source);
 
-            assert!(file.occurrences("x > 0").is_empty(), "{source}");
+            let found = file.occurrences("x > 0");
+
+            assert_eq!(found.len(), 1, "{source}");
+            assert!(found[0].splits_token, "{source}");
         }
         // Tokens may touch each other, or the ends of the source. A string that is just the
         // text is a token of its own, but a node of another type.
         for source in ["x > 0", "(x > 0)", "!x > 0;", "f(x > 0)", "f('x > 0');"] {
             let file = parse("a.js", source);
 
-            assert_eq!(file.occurrences("x > 0").len(), 1, "{source}");
+            let found = file.occurrences("x > 0");
+
+            assert_eq!(found.len(), 1, "{source}");
+            assert!(!found[0].splits_token, "{source}");
         }
     }
 

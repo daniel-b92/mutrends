@@ -238,7 +238,8 @@ archive nor SQLite.
     - In partial reports, the last matching step takes a function that the report leaves out
       for one that is gone.
     - Mutants without text are numbered among the report's mutants without text, so partial
-      reports can change their IDs.
+      reports can change their IDs. In reports of the same source, they are matched by offset
+      instead.
     - Renaming a file loses its mutants' history (see the known limitation below).
 - [x] **5. ID stability test:** run StrykerJS at 10–20 consecutive commits of a real repo
       and measure how many mutants are matched across commits

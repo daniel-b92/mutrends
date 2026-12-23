@@ -7,6 +7,9 @@
 //! - [`Fingerprint::fuzzy_key`] hashes the same, except the enclosing function and the index. It
 //!   still finds a mutant after its function was renamed, but identical mutants share it.
 //!
+//! [`Fingerprint::same_source_key`] is only for two reports of the same source, see
+//! [`match_same_source`](crate::matching::match_same_source).
+//!
 //! To follow mutants across commits, use [`match_mutants`], not the `id`. It pairs mutants with
 //! the same `fuzzy_key` and compares the code around them, so it finds a mutant again after its
 //! `id` shifted, and a mutant does not take on the history of another one with the same
@@ -34,6 +37,9 @@
 //!
 //! - A report with only some of a file's mutants gives them the same IDs as a full report.
 //!   Mutants without text are the exception, see below.
+//! - Two reports of the same source give each mutant the same
+//!   [`same_source_key`](Fingerprint::same_source_key), also if one of them has only some of the
+//!   mutants. This includes mutants without text.
 //! - Code inserted into a function changes the `id` of a mutant only if it adds or changes a
 //!   place before the mutant that counts for its occurrence index, see below.
 //! - After a statement was inserted into a function, [`match_mutants`] pairs every mutant
@@ -83,10 +89,10 @@
 //!   to the second one did that.
 //! - Mutants without text have no places to count. They are numbered by their offset among the
 //!   report's mutants without text that match them in every other field, so a partial report
-//!   can change their IDs.
+//!   can change their IDs. Their `same_source_key` has the offset instead.
 //! - Mutants at the same place that match in every field, which only happens if the engine
 //!   gives neither a `replacement` nor a `description`, are told apart by their order in the
-//!   report.
+//!   report. A partial report that leaves out one of them can give its IDs to another.
 //! - The path is part of the IDs, so it must be relative to the repository root (see
 //!   [`fingerprint_file`]), and renaming a file loses its mutants' history.
 //! - The grammars decide the node types and function names, so they are pinned in
@@ -119,6 +125,10 @@ pub struct Fingerprint {
     /// Identifies the mutant independently of the name of its function. Not unique: identical
     /// mutants in different functions share it.
     pub fuzzy_key: MutantId,
+    /// Identifies the mutant among those of the same source, whichever of them a report has.
+    /// Unique within the file. It is the `id`, except for a mutant without text, whose `id`
+    /// depends on the other mutants of the report. It says nothing about another source.
+    pub same_source_key: MutantId,
     /// Byte offset of the mutated code in the source. It orders the mutants with the same
     /// `fuzzy_key`.
     pub offset: usize,
@@ -255,9 +265,18 @@ pub fn fingerprint_file(path: &str, file: &FileResult) -> Result<Vec<Fingerprint
                 &mut function,
                 node.function.as_deref().map(unix_newlines).as_deref(),
             );
+            let id = hash("strict", strict_key, &counts);
+            let same_source_key = if node.text.is_empty() {
+                // Without the `\r` of line endings, so that LF and CRLF give the same key.
+                let offset = unix_newlines(&file.source[..node.range.start]).len();
+                hash("place", strict_key, &[offset as u32, twin as u32])
+            } else {
+                id
+            };
             Fingerprint {
-                id: hash("strict", strict_key, &counts),
+                id,
                 fuzzy_key: hash("fuzzy", fuzzy_key, &[]),
+                same_source_key,
                 offset: node.range.start,
                 group: short_hash("group", strict_key, &[placement]),
                 function: short_hash("function", &function, &[]),

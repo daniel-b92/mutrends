@@ -92,6 +92,59 @@ fn a_partial_run_with_the_second_of_two_identical_mutants_does_not_take_the_firs
     assert_eq!(db.results(2), db.results(0));
 }
 
+/// A report of `source` with a mutant at the start of each of these lines that inserts code, so it
+/// has no text.
+fn inserts(source: &str, lines: &[usize]) -> Vec<u8> {
+    let mut report = common::report(&[file("a.js", source)]);
+    let mutants: Vec<_> = lines
+        .iter()
+        .map(|line| {
+            let start = serde_json::json!({ "line": line, "column": 3 });
+            serde_json::json!({
+                "id": line.to_string(),
+                "mutatorName": "Insert",
+                "replacement": "return;",
+                "location": { "start": start, "end": start },
+                "status": "Survived",
+            })
+        })
+        .collect();
+    report["files"]["a.js"]["mutants"] = mutants.into();
+    report.to_string().into_bytes()
+}
+
+#[test]
+fn a_partial_run_keeps_mutants_without_text_apart() {
+    // Their `id` depends on which of them the report has.
+    let source = function("f", &["a();", "b();"]);
+    let history = History::new();
+    history.add_report(run("1", ""), &inserts(&source, &[2, 3]));
+    history.add_report(run("2", "1").diff(), &inserts(&source, &[3]));
+    history.add_report(run("3", "2"), &inserts(&source, &[2, 3]));
+
+    let db = history.rebuild();
+
+    let line = |run, line| db.results(run)[&("a.js".to_string(), line)];
+    assert_eq!(line(1, 3), line(0, 3));
+    assert_eq!(db.results(2), db.results(0));
+}
+
+#[test]
+fn mutants_without_text_are_kept_apart_outside_the_history_of_the_base() {
+    // The base has other code, so they are found in the run of the pull request.
+    let source = function("f", &["a();", "b();"]);
+    let other = function("g", &["c();"]);
+    let history = History::new();
+    history.add(run("m", ""), &[file("a.js", &other)]);
+    history.add_report(run("s", "m").branch("side"), &inserts(&source, &[2, 3]));
+    history.add_report(run("n", "m").diff(), &inserts(&source, &[3]));
+
+    let db = history.rebuild();
+
+    let line = |run, line| db.results(run)[&("a.js".to_string(), line)];
+    assert_eq!(line(2, 3), line(1, 3));
+}
+
 #[test]
 fn several_partial_runs_of_changed_code_add_up() {
     // Two mutants that the code around them tells apart.

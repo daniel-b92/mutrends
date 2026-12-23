@@ -29,13 +29,13 @@ pub(crate) struct Lineage {
 
 /// The base and the order of `runs`, which are in the order they were recorded in.
 ///
-/// `repository` gives the parents of a commit, or `None` if it doesn't have it. Then those the
-/// clean runs of that commit recorded are used. Those of an ephemeral run only count for its own
-/// base: it must not lead a clean run to another one.
-pub(crate) fn lineage<E>(
+/// `repository` gives the parents of a commit, or `None` if it doesn't have it or can't read it.
+/// Then those the clean runs of that commit recorded are used. Those of an ephemeral run only
+/// count for its own base: it must not lead a clean run to another one.
+pub(crate) fn lineage(
     runs: &[Node],
-    repository: impl FnMut(&str) -> Result<Option<Vec<String>>, E>,
-) -> Result<Lineage, E> {
+    repository: impl FnMut(&str) -> Option<Vec<String>>,
+) -> Lineage {
     let mut history = Commits {
         repository,
         recorded: HashMap::new(),
@@ -60,7 +60,7 @@ pub(crate) fn lineage<E>(
         };
         base.push(match same_commit {
             Some(found) => Some(found),
-            None => history.nearest_parent(run)?,
+            None => history.nearest_parent(run),
         });
     }
 
@@ -82,7 +82,7 @@ pub(crate) fn lineage<E>(
     }
 
     let order = order(&base);
-    Ok(Lineage { base, order })
+    Lineage { base, order }
 }
 
 /// Whether the history of `run` goes back to `other`.
@@ -119,38 +119,35 @@ struct Commits<'a, F> {
     nearest: HashMap<String, Option<usize>>,
 }
 
-impl<E, F: FnMut(&str) -> Result<Option<Vec<String>>, E>> Commits<'_, F> {
+impl<F: FnMut(&str) -> Option<Vec<String>>> Commits<'_, F> {
     /// The parents of `commit`, or `None` if neither the repository nor a clean run has them.
-    fn parents(&mut self, commit: &str) -> Result<Option<Vec<String>>, E> {
-        let parents = (self.repository)(commit)?;
-        Ok(parents.or_else(|| self.recorded.get(commit).map(|p| p.to_vec())))
+    fn parents(&mut self, commit: &str) -> Option<Vec<String>> {
+        (self.repository)(commit).or_else(|| self.recorded.get(commit).map(|p| p.to_vec()))
     }
 
     /// The last clean run of the parents of `run`'s commit: of the first one that has one itself
     /// or, going back further, in its own parents.
-    fn nearest_parent(&mut self, run: &Node) -> Result<Option<usize>, E> {
-        let parents = self.parents(run.commit)?;
-        for parent in parents.unwrap_or_else(|| run.parents.to_vec()) {
-            if let Some(found) = self.nearest(&parent)? {
-                return Ok(Some(found));
-            }
-        }
-        Ok(None)
+    fn nearest_parent(&mut self, run: &Node) -> Option<usize> {
+        let parents = self.parents(run.commit);
+        parents
+            .unwrap_or_else(|| run.parents.to_vec())
+            .iter()
+            .find_map(|parent| self.nearest(parent))
     }
 
     /// The last clean run of `commit`, or else that of its first parent, then of its other
     /// parents, each in the same way.
     ///
     /// Without recursion, since a history can have 100,000 commits.
-    fn nearest(&mut self, commit: &str) -> Result<Option<usize>, E> {
+    fn nearest(&mut self, commit: &str) -> Option<usize> {
         if let Some(found) = self.known(commit) {
-            return Ok(found);
+            return found;
         }
         // The commits on the way from `commit`, each with its parents that are left to look at.
         // A commit is in `nearest` from the start, so that even a cycle in damaged metadata
         // ends.
         self.nearest.insert(commit.to_string(), None);
-        let parents = self.parents(commit)?.unwrap_or_default().into_iter();
+        let parents = self.parents(commit).unwrap_or_default().into_iter();
         let mut path = vec![(commit.to_string(), parents)];
         while let Some((_, parents)) = path.last_mut() {
             let Some(parent) = parents.next() else {
@@ -163,17 +160,17 @@ impl<E, F: FnMut(&str) -> Result<Option<Vec<String>>, E>> Commits<'_, F> {
                     for (commit, _) in path {
                         self.nearest.insert(commit, Some(found));
                     }
-                    return Ok(Some(found));
+                    return Some(found);
                 }
                 Some(None) => {}
                 None => {
                     self.nearest.insert(parent.clone(), None);
-                    let parents = self.parents(&parent)?.unwrap_or_default().into_iter();
+                    let parents = self.parents(&parent).unwrap_or_default().into_iter();
                     path.push((parent, parents));
                 }
             }
         }
-        Ok(None)
+        None
     }
 
     /// [`Commits::nearest`] of `commit`, if it is known without looking at parents.
@@ -187,8 +184,6 @@ impl<E, F: FnMut(&str) -> Result<Option<Vec<String>>, E>> Commits<'_, F> {
 
 #[cfg(test)]
 mod tests {
-    use std::convert::Infallible;
-
     use super::*;
 
     /// A run of `commit` whose parents are `parents`, separated by spaces.
@@ -223,15 +218,12 @@ mod tests {
                 ephemeral,
             })
             .collect();
-        let Ok(found) = lineage(&nodes, |commit| {
-            Ok::<_, Infallible>(
-                repository
-                    .iter()
-                    .find(|(c, _)| *c == commit)
-                    .map(|(_, parents)| split(parents)),
-            )
-        });
-        found
+        lineage(&nodes, |commit| {
+            repository
+                .iter()
+                .find(|(c, _)| *c == commit)
+                .map(|(_, parents)| split(parents))
+        })
     }
 
     fn bases(runs: &[Spec]) -> Vec<Option<usize>> {
@@ -387,12 +379,10 @@ mod tests {
             ephemeral: false,
         }];
 
-        let Ok(found) = lineage(&nodes, |commit| {
+        let found = lineage(&nodes, |commit| {
             calls += 1;
             let commit: u32 = commit.parse().unwrap();
-            Ok::<_, Infallible>(Some(
-                commit.checked_sub(1).iter().map(u32::to_string).collect(),
-            ))
+            Some(commit.checked_sub(1).iter().map(u32::to_string).collect())
         });
 
         assert_eq!(found.base, [None]);

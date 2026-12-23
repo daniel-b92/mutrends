@@ -10,10 +10,10 @@
 //! one but never is one. Several clean runs of a commit continue each other in the order they
 //! were recorded. Else the base is the last clean run of the nearest earlier commit: the first
 //! parent, or what leads there from it, before the other parents. Parents come from the
-//! repository, or from the commit's clean runs if the repository doesn't have it. What an
-//! ephemeral run recorded only counts for its own base. If there is no such run, it is the last
-//! clean run recorded earlier on the same branch. Runs are processed after their base, and
-//! otherwise in the order they were recorded.
+//! repository, or from the commit's clean runs if the repository doesn't have it or can't read it
+//! ([`Summary::unreadable`] names those). What an ephemeral run recorded only counts for its own
+//! base. If there is no such run, it is the last clean run recorded earlier on the same branch.
+//! Runs are processed after their base, and otherwise in the order they were recorded.
 //!
 //! **Against the base**, mutants are paired file by file (see [`mutrends_ingest::matching`]). A
 //! run keeps the files of its base that its report doesn't have. In a file that a partial
@@ -81,7 +81,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use mutrends_archive::{Archive, ArchiveError, Mode, Origin, RunId, RunMetadata};
-use mutrends_ingest::git::{Commits, GitError};
+use mutrends_ingest::git::Commits;
 use mutrends_ingest::report::{MutantStatus, Report, ReportError};
 use rusqlite::{Connection, Transaction, params};
 
@@ -106,8 +106,6 @@ pub enum RebuildError {
     Archive(#[from] ArchiveError),
     #[error("{}: {source}", path.display())]
     Report { path: PathBuf, source: ReportError },
-    #[error(transparent)]
-    Git(#[from] GitError),
     #[error("writing {} failed: {source}", path.display())]
     Database {
         path: PathBuf,
@@ -130,6 +128,9 @@ pub struct Summary {
     pub results: usize,
     /// The files that runs have but the database doesn't, by path.
     pub skipped: Vec<Skipped>,
+    /// The commits whose parents were needed but that the repository can't read, by id. The
+    /// histories can be less precise there.
+    pub unreadable: Vec<Unreadable>,
 }
 
 impl Summary {
@@ -149,10 +150,17 @@ pub struct Skipped {
     pub reason: String,
 }
 
+/// A commit that the repository has but can't read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unreadable {
+    pub commit: String,
+    pub reason: String,
+}
+
 /// Creates the database at `db` from the runs in `archive`, replacing the one that is there.
 ///
-/// `commits` is the repository of the runs. Without it, or for commits it doesn't have, the runs'
-/// own records of their parents are used, which skip no commits without a run.
+/// `commits` is the repository of the runs. Without it, or for commits it doesn't have or can't
+/// read, the runs' own records of their parents are used, which skip no commits without a run.
 ///
 /// For the archive of a work tree, it also calls [`Archive::keep_out_of_git`], since the database
 /// is usually next to it.
@@ -180,10 +188,14 @@ pub fn rebuild(
             ephemeral: run.is_ephemeral(),
         })
         .collect();
-    let lineage = lineage(&nodes, |commit| match commits {
-        Some(commits) => commits.parents(commit),
-        None => Ok(None),
-    })?;
+    // By commit, since the lineage can ask for one twice.
+    let mut unreadable = BTreeMap::new();
+    let lineage = lineage(&nodes, |commit| {
+        commits?.parents(commit).unwrap_or_else(|error| {
+            unreadable.insert(commit.to_string(), error.to_string());
+            None
+        })
+    });
 
     // The new database is written next to the old one and then takes its name, so that nothing
     // ever writes to the old one.
@@ -218,7 +230,13 @@ pub fn rebuild(
         FillError::Database(source) => database(source),
         FillError::Rebuild(error) => *error,
     })?;
-    let summary = writer.into_summary();
+    let summary = Summary {
+        unreadable: unreadable
+            .into_iter()
+            .map(|(commit, reason)| Unreadable { commit, reason })
+            .collect(),
+        ..writer.into_summary()
+    };
     let inconsistent = transaction
         .prepare("PRAGMA foreign_key_check")
         .and_then(|mut check| check.exists([]))

@@ -71,6 +71,41 @@ fn a_damaged_repository_does_not_stop_the_rebuild() {
 }
 
 #[test]
+fn a_commit_that_cannot_be_read_does_not_stop_the_rebuild() {
+    let repo = Repo::new(&["src/a.js"]);
+    succeeded(&repo.ingest(&bytes(&report(&["src/a.js"])), &[]));
+    write(repo.path(), "README.md", "read me\n");
+    let between = commit_all(repo.path());
+    write(repo.path(), "README.md", "read me again\n");
+    commit_all(repo.path());
+    succeeded(&repo.ingest(&bytes(&report(&["src/a.js"])), &["--again"]));
+    assert_eq!(rebuild_warnings(&repo), "");
+    // What a power failure can leave. Git makes its objects read-only, so it is replaced.
+    let object = format!(".git/objects/{}/{}", &between[..2], &between[2..]);
+    let object = repo.path().join(object);
+    fs::remove_file(&object).unwrap();
+    fs::write(&object, "").unwrap();
+
+    let warnings = rebuild_warnings(&repo);
+
+    assert!(
+        warnings.starts_with("warning: 1 commit could not be read from the repository"),
+        "{warnings}"
+    );
+    assert!(warnings.contains(&between), "{warnings}");
+    assert_eq!(warnings.lines().count(), 1, "{warnings}");
+}
+
+/// What a rebuild that succeeds prints to stderr. It must find the one mutant of two runs again.
+#[track_caller]
+fn rebuild_warnings(repo: &Repo) -> String {
+    let out = repo.mutrends("", &["rebuild"]);
+    let summary = succeeded(&out);
+    assert!(summary.contains("results:  2, 1 of them"), "{summary}");
+    String::from_utf8(out.stderr).unwrap()
+}
+
+#[test]
 fn names_ephemeral_runs_and_skipped_files() {
     let repo = Repo::new(&["a.vue", "b.vue", "c.vue", "d.vue", "e.js"]);
     let files = ["a.vue", "b.vue", "c.vue", "d.vue", "e.js"];

@@ -209,6 +209,16 @@ fn run_rebuild() -> Result<(), Box<dyn Error>> {
     let archive = Archive::in_work_tree(root);
     let summary = rebuild(&archive, Some(&commits), &root.join(DATABASE))?;
     check_printed(print_rebuilt(&mut io::stdout().lock(), &summary));
+    if let Some(first) = summary.unreadable.first() {
+        let _ = writeln!(
+            io::stderr(),
+            "warning: {} could not be read from the repository, so mutants may have lost their \
+             history there. The first is {}: {}",
+            count(summary.unreadable.len(), "commit"),
+            first.commit,
+            first.reason
+        );
+    }
     Ok(())
 }
 

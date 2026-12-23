@@ -130,7 +130,8 @@ pub(crate) struct History {
     /// For each branch, the state after its last run and after its last run of another commit,
     /// each with its commit, the latest first.
     branches: HashMap<String, Vec<(String, Rc<State>)>>,
-    /// The mutants of the clean runs by engine, path and source, each with its `id`.
+    /// The mutants of the clean runs by engine, path and source, each with its
+    /// [`Fingerprint::same_source_key`].
     sources: HashMap<(String, String, SourceHash), HashMap<MutantId, usize>>,
 }
 
@@ -253,9 +254,9 @@ impl History {
 
         // Any clean run with the same source.
         let key = (engine.clone(), file.path.clone(), file.source);
-        if let Some(ids) = self.sources.get(&key) {
+        if let Some(known) = self.sources.get(&key) {
             for (mutant, fingerprint) in file.mutants.iter_mut().zip(file.fingerprints.iter()) {
-                if let Some(&found) = ids.get(&fingerprint.id) {
+                if let Some(&found) = known.get(&fingerprint.same_source_key) {
                     take(mutant, found);
                 }
             }
@@ -300,11 +301,11 @@ impl History {
         let files = state.engines.entry(engine.into()).or_default();
         for file in current {
             let mutants: Vec<usize> = file.mutants.into_iter().flatten().collect();
-            let ids = file.fingerprints.iter().map(|fingerprint| fingerprint.id);
+            let keys = file.fingerprints.iter().map(|f| f.same_source_key);
             self.sources
                 .entry((engine.to_string(), file.path.clone(), file.source))
                 .or_default()
-                .extend(ids.zip(mutants.iter().copied()));
+                .extend(keys.zip(mutants.iter().copied()));
 
             let path: Rc<str> = file.path.into();
             let report = Version {

@@ -13,9 +13,10 @@
 //! the version they were last seen in.
 //!
 //! 1. A version with the same source (LF and CRLF count as the same) comes first: its mutants
-//!    pair by their `id`. That is right for the same source and only there. [`match_mutants`]
-//!    would pair the second of two identical mutants with the first if a partial report only has
-//!    the second.
+//!    pair by their [`same_source_key`](Fingerprint::same_source_key), which only holds for the
+//!    same source. [`match_mutants`] would pair the second of two identical mutants with the
+//!    first if a partial report only has the second. The `id` would do the same to mutants
+//!    without text. The limits of the key are in the docs of [`crate::fingerprint`].
 //! 2. The other versions are matched with [`match_mutants`], newest first, each with the mutants
 //!    that are still without a partner.
 
@@ -96,14 +97,14 @@ pub fn match_files<'a>(
 /// same source. Unlike [`match_mutants`], it can tell identical mutants apart if a partial report
 /// has only some of them.
 pub fn match_same_source(before: &[Fingerprint], after: &[Fingerprint]) -> Vec<Option<usize>> {
-    let ids: HashMap<_, _> = before
+    let positions: HashMap<_, _> = before
         .iter()
         .enumerate()
-        .map(|(position, fingerprint)| (fingerprint.id, position))
+        .map(|(position, fingerprint)| (fingerprint.same_source_key, position))
         .collect();
     after
         .iter()
-        .map(|fingerprint| ids.get(&fingerprint.id).copied())
+        .map(|fingerprint| positions.get(&fingerprint.same_source_key).copied())
         .collect()
 }
 
@@ -204,7 +205,7 @@ mod tests {
     const TWO: &str = "function f(v) { if (v > 0) { a(); } if (v > 0) { a(); } }";
 
     #[test]
-    fn the_same_source_pairs_by_id() {
+    fn the_same_source_tells_identical_mutants_apart() {
         let both = mutants(TWO, &[0, 1]);
         let second = mutants(TWO, &[1]);
 

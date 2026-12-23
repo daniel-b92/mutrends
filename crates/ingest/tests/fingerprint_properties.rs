@@ -15,6 +15,7 @@ use serde_json::json;
 
 use mutrends_ingest::fingerprint::{Fingerprint, MutantId, fingerprint_file, match_mutants};
 use mutrends_ingest::locate::{MutatedNode, SourceFile};
+use mutrends_ingest::matching::match_same_source;
 use mutrends_ingest::report::{FileResult, Location, Mutant, Position, Report};
 
 // --- Generated files ---------------------------------------------------------------------
@@ -393,6 +394,49 @@ fn check_subset(path: &str, file: &FileResult, keep: &[bool]) -> Result<(), Test
     Ok(())
 }
 
+/// Best effort: two reports of the same source pair each mutant with itself, also if one of them
+/// has only some of the mutants, in another order or with other line endings. Unlike
+/// [`check_subset`], this includes mutants without text.
+fn check_same_source(
+    path: &str,
+    file: &FileResult,
+    seed: u64,
+    keep: &[bool],
+) -> Result<(), TestCaseError> {
+    let mut order = permutation(file.mutants.len(), seed);
+    order.retain(|&i| keep[i % keep.len()]);
+    let mut subset = reordered(file, &order);
+    if keep[0] && !subset.source.contains('\r') {
+        subset.source = subset.source.replace('\n', "\r\n");
+    }
+    let full = fingerprints(path, file);
+    let some = fingerprints(path, &subset);
+
+    let matches = match_same_source(&full, &some);
+    let mut taken = vec![false; full.len()];
+    for (mutant, found) in subset.mutants.iter().zip(&matches) {
+        let Some(b) = *found else {
+            return Err(TestCaseError::fail(format!(
+                "{:?} has no match",
+                key(mutant)
+            )));
+        };
+        prop_assert!(!taken[b], "two mutants match {}", b);
+        taken[b] = true;
+        prop_assert_eq!(key(mutant), key(&file.mutants[b]));
+    }
+
+    // The other way round, those that the report leaves out have no partner.
+    let back = match_same_source(&some, &full);
+    for (b, found) in back.iter().enumerate() {
+        prop_assert_eq!(found.is_some(), taken[b]);
+        if let Some(a) = *found {
+            prop_assert_eq!(matches[a], Some(b));
+        }
+    }
+    Ok(())
+}
+
 /// Must hold: a new function between two others, or at the start or the end of the file,
 /// changes no other mutant's `id`, also if it has mutants like theirs.
 ///
@@ -602,6 +646,7 @@ fn check_all(
     check_new_function(&path, &file, at, false, true)?;
     check_new_function(&path, &file, at, true, false)?;
     check_subset(&path, &file, &keep)?;
+    check_same_source(&path, &file, seed, &keep)?;
     Ok(())
 }
 
@@ -615,6 +660,17 @@ proptest! {
         file in generated(), seed in any::<u64>(), lines in flags(), keep in flags(), at in any::<Index>(),
     ) {
         check_all(file, seed | 1, lines, keep, at)?;
+    }
+
+    /// Few files of `generated` have two mutants without text that match in every other field.
+    #[test]
+    fn mutants_without_text_match_in_the_same_source(
+        (path, mut file) in generated(), seed in any::<u64>(), keep in flags(),
+    ) {
+        for mutant in &mut file.mutants {
+            mutant.location.end = mutant.location.start;
+        }
+        check_same_source(&path, &file, seed | 1, &keep)?;
     }
 
     #[test]

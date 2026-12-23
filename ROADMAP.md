@@ -271,8 +271,16 @@ archive nor SQLite.
   - `branch` is `None` on a detached `HEAD`, which is how CI checks out a pull request: task 8
     needs a way to pass the branch in (`--branch` or the CI environment).
   - A bare repository or one without a commit is an error.
-- [ ] **7. Local archive backend** (`.mutrends/archive/`): run metadata format, gzipped raw
+- [x] **7. Local archive backend** (`.mutrends/archive/`): run metadata format, gzipped raw
       reports, append-only
+  - `Archive` in `crates/archive/src/lib.rs`: one gzipped file per run, a line of JSON metadata
+    (`RunMetadata`) followed by the report unchanged. The module docs list the layout, what is
+    guaranteed, how the format may change and the limits.
+  - The crate doesn't depend on `mutrends-ingest`: task 8 fills `RunMetadata` from the
+    `GitContext`, with `run_dir` relative to its `root`, and opens the archive with
+    `Archive::in_work_tree`.
+  - The same report recorded at two different times is two runs. Task 8 has to decide whether
+    ingesting a report twice should be refused.
 - [ ] **8. `mutrends ingest <report> --engine <name>`:** explicit ingest incl. engine, mode, origin
       and duration; mark dirty-tree runs as ephemeral; print a short summary – *needs 2, 6, 7*
   - Fingerprints need paths relative to the repo root, but a report's keys are relative to the

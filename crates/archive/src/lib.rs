@@ -109,6 +109,8 @@ pub struct Engine {
 }
 
 /// How much of the code the engine was asked to mutate.
+///
+/// Another variant needs a new [`FORMAT`]: older readers take a name they don't know for damage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
@@ -121,6 +123,8 @@ pub enum Mode {
 }
 
 /// Where a run was made.
+///
+/// Another variant needs a new [`FORMAT`]: older readers take a name they don't know for damage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Origin {

@@ -36,15 +36,15 @@
 //! The run is ephemeral (see the roadmap) if tracked files differ from `HEAD`, or if git doesn't
 //! track one of the files that were compared: either way, what ran belongs to no commit.
 //!
-//! If the report doesn't have the source of all its tests, untracked files may have been among
+//! If not all tests were compared, untracked files may have been among them, or compiled to one of
 //! them. [`Stored::maybe_used`] lists those, but they don't make the run ephemeral: most often they
 //! have nothing to do with it.
 //!
 //! The same report is stored once per commit, so a repeated CI step adds nothing. A run of another
 //! engine or in another run directory doesn't count: two packages with the same files can have the
-//! same report. An ephemeral
-//! run doesn't count as an earlier one of a clean run either, for the same or another commit: the
-//! report may be ingested on a dirty tree first and after the commit again.
+//! same report. An ephemeral run belongs to no commit, so it only counts for another ephemeral run
+//! on top of the same commit: the report may be ingested on a dirty tree first and after the commit
+//! again.
 //!
 //! [`Request::again`] stores a report that was stored before. That is needed if the engine did
 //! run again and wrote the very same report, e.g. an incremental run that had nothing to do.
@@ -54,6 +54,8 @@
 //! - The git state is read at ingest, not when the engine ran. Only the report's files are
 //!   compared: a change to another file (a helper, a configuration, a test file the report has no
 //!   source for) that was made or undone in between is not noticed.
+//! - If git tracks a file the engine writes, such as the report or StrykerJS's incremental file, the
+//!   run is ephemeral whenever the engine changed it. [`Stored::changed`] names it.
 //! - Local changes to a file marked `assume-unchanged` or `skip-worktree` are not noticed (see
 //!   [`crate::git`]): the run counts as clean.
 //! - The archive belongs to one work tree. `git worktree remove` deletes the archive of a linked
@@ -138,11 +140,13 @@ pub struct Stored {
     /// How many of the report's mutants have each status. In a partial or incremental run these
     /// are not the status counts of the project.
     pub statuses: BTreeMap<MutantStatus, usize>,
+    /// The tracked files that differ from the commit, relative to the top of the work tree.
+    pub changed: Vec<String>,
     /// The report's mutated and test files that git doesn't track, relative to the top of the work
     /// tree. Test files that git ignores are not listed.
     pub untracked: Vec<String>,
-    /// Untracked files that the run may have used as tests, for a clean run whose report doesn't
-    /// have the source of all its tests. Relative to the top of the work tree, and without files
+    /// Untracked files that the run may have used as tests, for a clean run whose tests were not
+    /// all compared with the work tree. Relative to the top of the work tree, and without files
     /// that git ignores. A directory without tracked files stands for its files.
     pub maybe_used: Vec<String>,
 }
@@ -250,8 +254,14 @@ pub fn ingest(json: &[u8], request: &Request) -> Result<Outcome, IngestError> {
         paths.push(path);
         sources.push((key, &file.source));
     }
+    // Whether the run may have used tests that are not compared below.
+    let mut unchecked_tests = report
+        .test_files
+        .as_ref()
+        .is_none_or(|files| files.is_empty());
     for (key, file) in report.test_files.iter().flatten() {
         let Some(source) = &file.source else {
+            unchecked_tests = true;
             continue;
         };
         let path = match absolute_in_root(Path::new(key), &root) {
@@ -261,6 +271,8 @@ pub fn ingest(json: &[u8], request: &Request) -> Result<Outcome, IngestError> {
         if let Some(path) = path {
             paths.push(path);
             sources.push((key, source));
+        } else {
+            unchecked_tests = true;
         }
     }
     let tracking = git::tracking(&context.root, &paths)?;
@@ -268,6 +280,8 @@ pub fn ingest(json: &[u8], request: &Request) -> Result<Outcome, IngestError> {
     for (i, (path, tracking)) in paths.into_iter().zip(tracking).enumerate() {
         let is_test = i >= report.files.len();
         if is_test && tracking == Tracking::Ignored {
+            // It may be compiled from an untracked file.
+            unchecked_tests = true;
             continue;
         }
         let (key, source) = sources[i];
@@ -285,7 +299,7 @@ pub fn ingest(json: &[u8], request: &Request) -> Result<Outcome, IngestError> {
         earlier.retain(|(_, run)| {
             run.run_dir == relative
                 && run.engine.name == request.engine
-                && (dirty || !run.is_ephemeral())
+                && (!run.is_ephemeral() || (dirty && run.commit == context.commit))
         });
         if let Some((id, _)) = earlier.iter().find(|(_, run)| run.commit == context.commit) {
             return Ok(Outcome::AlreadyArchived(id.clone()));
@@ -298,7 +312,7 @@ pub fn ingest(json: &[u8], request: &Request) -> Result<Outcome, IngestError> {
         }
     }
 
-    let maybe_used = if !dirty && lacks_test_sources(&report) {
+    let maybe_used = if !dirty && unchecked_tests {
         git::untracked(&context.root)?
     } else {
         Vec::new()
@@ -355,17 +369,10 @@ pub fn ingest(json: &[u8], request: &Request) -> Result<Outcome, IngestError> {
         metadata,
         files: report.files.len(),
         statuses,
+        changed: context.changed,
         untracked,
         maybe_used,
     })))
-}
-
-/// Whether the run may have used tests the report has no source for.
-fn lacks_test_sources(report: &Report) -> bool {
-    match &report.test_files {
-        Some(files) => files.is_empty() || files.values().any(|file| file.source.is_none()),
-        None => true,
-    }
 }
 
 /// Checks that the file at `path`, which the report calls `key`, has the source the report has.

@@ -158,8 +158,9 @@ fn run_ingest(args: IngestArgs) -> Result<(), Box<dyn Error>> {
     {
         let _ = writeln!(
             io::stderr(),
-            "warning: git doesn't track {}, and the report doesn't have the source of all its \
-             tests. If the run used untracked tests, its results are not those of the commit.",
+            "warning: git doesn't track {}, and not all tests of the run could be compared with \
+             the work tree. If the run used untracked tests, its results are not those of the \
+             commit.",
             some_of(&stored.maybe_used)
         );
     }
@@ -238,7 +239,7 @@ fn source_branch(branch: &str, source: Option<&str>, target: Option<&str>) -> Op
     })
 }
 
-/// How many untracked files the output names.
+/// How many files the output names in one place.
 const NAMED_FILES: usize = 3;
 
 /// The first of `files`, and how many more there are.
@@ -315,9 +316,11 @@ fn print_summary(out: &mut impl Write, stored: &Stored) -> io::Result<()> {
             out,
             "Ephemeral: this run belongs to no commit and is for the local view only."
         )?;
-        if stored.untracked.is_empty() {
-            writeln!(out, "  Tracked files differ from the commit.")?;
-        } else {
+        if !stored.changed.is_empty() {
+            let files = some_of(&stored.changed);
+            writeln!(out, "  Tracked files differ from the commit: {files}")?;
+        }
+        if !stored.untracked.is_empty() {
             let files = some_of(&stored.untracked);
             writeln!(out, "  Git doesn't track files of the report: {files}")?;
         }

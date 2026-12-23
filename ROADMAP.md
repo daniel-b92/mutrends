@@ -293,8 +293,8 @@ archive nor SQLite.
     without files. A run with a mutated or test file git doesn't track is ephemeral.
     A report whose `projectRoot` is in another work tree is refused, unless `--run-dir` is given.
   - The same report is stored once per commit, engine and run directory, and refused for another
-    commit, where it is most likely left over; `--again` stores it anyway. An ephemeral run doesn't
-    block a clean one.
+    commit, where it is most likely left over; `--again` stores it anyway. An ephemeral run only
+    blocks another ephemeral one of the same commit.
   - A pull request from a fork is recorded as `owner/repo:branch`, so that it can't pass for a
     branch of this repository. The branch CI names is only recorded for the commit CI started for.
   - Each work tree has its own archive, so removing a linked one deletes its runs.

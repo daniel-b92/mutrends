@@ -475,7 +475,25 @@ fn a_run_on_a_dirty_tree_is_ephemeral() {
 
     assert!(repo.only_run().metadata.is_ephemeral());
     assert!(
-        summary.contains("Ephemeral") && summary.contains("Tracked files differ"),
+        summary.contains("Ephemeral")
+            && summary.contains("Tracked files differ from the commit: test.js"),
+        "{summary}"
+    );
+}
+
+/// The user has to see why the run is ephemeral, since the engine changed the file, not they.
+#[test]
+fn names_the_engines_own_output_if_git_tracks_it() {
+    let repo = Repo::new(&["a.js", "reports/incremental.json"]);
+    write(repo.path(), "reports/incremental.json", "{}\n");
+    write(repo.path(), "new.js", SOURCE);
+
+    let summary = succeeded(&repo.ingest(&bytes(&report(&["a.js", "new.js"])), &[]));
+
+    assert!(repo.only_run().metadata.is_ephemeral());
+    assert!(
+        summary.contains("differ from the commit: reports/incremental.json")
+            && summary.contains("report: new.js"),
         "{summary}"
     );
 }
@@ -626,6 +644,42 @@ fn a_report_ingested_before_the_commit_can_be_ingested_after_it() {
     assert_eq!(runs.len(), 2);
     assert!(!runs[1].metadata.dirty);
     assert_eq!(runs[1].metadata.commit, commit);
+}
+
+#[test]
+fn an_ephemeral_run_does_not_make_a_report_one_of_another_commit() {
+    let repo = Repo::new(&["a.js", "lock", "other"]);
+    let report = bytes(&report(&["a.js"]));
+    write(repo.path(), "lock", "changed\n");
+    write(repo.path(), "other", "changed\n");
+    succeeded(&repo.ingest(&report, &[]));
+    git(repo.path(), &["commit", "-q", "-m", "change", "other"]);
+
+    // The tree is still dirty.
+    succeeded(&repo.ingest(&report, &[]));
+    let repeated = succeeded(&repo.ingest(&report, &[]));
+    assert!(repeated.contains("nothing stored"), "{repeated}");
+
+    let runs = repo.runs();
+    assert_eq!(runs.len(), 2);
+    assert!(runs.iter().all(|run| run.metadata.is_ephemeral()));
+    assert_ne!(runs[0].metadata.commit, runs[1].metadata.commit);
+}
+
+/// A clean run does belong to its commit, so a report left over from it is refused as usual.
+#[test]
+fn a_report_left_over_from_a_clean_run_is_refused_on_a_dirty_tree() {
+    let repo = Repo::new(&["a.js", "lock"]);
+    let report = bytes(&report(&["a.js"]));
+    succeeded(&repo.ingest(&report, &[]));
+    write(repo.path(), "README.md", "read me\n");
+    commit_all(repo.path());
+    write(repo.path(), "lock", "changed\n");
+
+    let error = failed(&repo.ingest(&report, &[]));
+
+    assert!(error.contains("--again"), "{error}");
+    assert_eq!(repo.runs().len(), 1);
 }
 
 #[test]
@@ -834,6 +888,34 @@ fn warns_about_untracked_files_if_the_report_lacks_test_sources() {
     // An ephemeral run is for the local view only anyway.
     write(repo.path(), "a.test.js", "// changed\n");
     assert_eq!(warning(&no_tests), "");
+}
+
+/// The report has the source of these tests, but it isn't compared: they may be compiled from an
+/// untracked file.
+#[test]
+fn warns_about_untracked_files_if_test_sources_are_not_compared() {
+    for test in ["dist/new.test.js", "../new.test.js"] {
+        let repo = Repo::new(&["a.js"]);
+        write(repo.path(), ".gitignore", "dist/\n");
+        commit_all(repo.path());
+        write(repo.path(), "dist/new.test.js", SOURCE);
+        let mut report = report(&["a.js"]);
+        add_test_file(&mut report, test, SOURCE);
+        let warning = || {
+            let out = repo.ingest(&bytes(&report), &["--again"]);
+            succeeded(&out);
+            String::from_utf8(out.stderr).unwrap()
+        };
+
+        assert_eq!(warning(), "", "{test}");
+        write(repo.path(), "new.test.ts", SOURCE);
+        let warning = warning();
+        assert!(
+            warning.starts_with("warning:") && warning.contains("new.test.ts"),
+            "{test}: {warning}"
+        );
+        assert!(repo.runs().iter().all(|run| !run.metadata.dirty));
+    }
 }
 
 /// Compiled tests, tests the report has no source for, and tests outside the repository.

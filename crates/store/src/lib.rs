@@ -49,6 +49,18 @@
 //!   final state has no clean run in the archive. Requiring branches to be up to date before
 //!   merging avoids the first. For a merge commit, the runs of its second parent could be matched
 //!   too, but only the base is.
+//! - After a squash merge, new mutants of a pull request also start over if its last run was a
+//!   partial one that didn't test them again, such as one limited to the changes since the
+//!   previous push. A run is only found by its source with the mutants of its own report, not with
+//!   those it carries along. Partial runs that cover all changes since `main` avoid this.
+//! - If the pushes of a pull request have only `main` as a common ancestor (GitHub's merge commits,
+//!   rebases), a new mutant starts over if the previous push has no report of its file and the
+//!   file's source changed since the last one that has. Only the last run of the branch for another
+//!   commit is searched, and it continues `main`, not the earlier pushes. That happens if CI only
+//!   tests the packages or files a push changed.
+//! - After a rebase, a new mutant can start over if the branch has several versions of its file. In
+//!   an older version, an identical mutant that the base already knows can win over it, and then
+//!   neither gets the history.
 //! - If a revert brings back the exact source of a file, its mutants are those of the last
 //!   processed clean run with that source, even if that run is not in the history of the base. So
 //!   if a pull request had the same source, but came to it in another way, identical mutants can

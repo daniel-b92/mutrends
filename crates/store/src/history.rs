@@ -249,9 +249,11 @@ impl History {
         }
         let engine = &metadata.engine.name;
         let mut take = |mutant: &mut Option<usize>, found: usize| {
-            if mutant.is_none() && !carried.contains(&found) && taken.insert(found) {
+            let free = mutant.is_none() && !carried.contains(&found) && taken.insert(found);
+            if free {
                 *mutant = Some(found);
             }
+            free
         };
 
         // Any clean run with the same source.
@@ -278,17 +280,23 @@ impl History {
             versions.iter().flat_map(|v| v.fingerprints.iter()),
             file.fingerprints.iter(),
         );
+        // A mutant found in one version is left out of the older ones, where it could win over the
+        // mutant that belongs there. Those found before this loop stay in: they keep new mutants
+        // from pairing with their old selves.
+        let mut rest: Vec<usize> = (0..file.mutants.len()).collect();
         for version in versions {
+            let fingerprints: Vec<Fingerprint> =
+                rest.iter().map(|&i| file.fingerprints[i]).collect();
             let pairs = if version.source == file.source {
-                match_same_source(&version.fingerprints, &file.fingerprints)
+                match_same_source(&version.fingerprints, &fingerprints)
             } else {
-                match_some_mutants(&version.fingerprints, &file.fingerprints, &functions)
+                match_some_mutants(&version.fingerprints, &fingerprints, &functions)
             };
-            for (mutant, pair) in file.mutants.iter_mut().zip(pairs) {
-                if let Some(position) = pair {
-                    take(mutant, version.mutants[position]);
-                }
-            }
+            let mut pairs = pairs.into_iter();
+            rest.retain(|&i| {
+                let pair = pairs.next().flatten();
+                !pair.is_some_and(|position| take(&mut file.mutants[i], version.mutants[position]))
+            });
         }
     }
 

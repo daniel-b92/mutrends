@@ -100,6 +100,36 @@ fn pushes_that_share_only_main_keep_the_identity_of_new_mutants() {
 }
 
 #[test]
+fn a_rebased_branch_finds_its_mutants_in_all_versions_of_a_file() {
+    let none = function("f", &[]);
+    let first = function("f", &["a(v > 0);", "b(v > 0);"]);
+    let second = function("f", &["x(v > 0);", "b(v > 0);"]);
+    let rebased = function("f", &["x(v > 0);", "c(v > 0);", "n();"]);
+    for diff in [false, true] {
+        let history = History::new();
+        history.add(run("m0", ""), &[file("a.js", &none)]);
+        let push = |commit, parent| run(commit, parent).branch("side");
+        history.add(push("p1", "m0").diff(), &[file("a.js", &first)]);
+        // From here on, the branch has two versions: `b` was last seen in the first.
+        history.add(
+            push("p2", "p1").diff(),
+            &[some("a.js", &second, &["x(v > 0);"])],
+        );
+        history.add(run("m1", "m0"), &[file("a.js", &none)]);
+        let last = push("p3", "m1");
+        let last = if diff { last.diff() } else { last };
+        history.add(last, &[file("a.js", &rebased)]);
+
+        let db = history.rebuild();
+
+        let before = db.mutants(1, "a.js", &first);
+        let after = db.mutants(4, "a.js", &rebased);
+        assert_eq!(after["x(v > 0);"], before["a(v > 0);"], "diff: {diff}");
+        assert_eq!(after["c(v > 0);"], before["b(v > 0);"], "diff: {diff}");
+    }
+}
+
+#[test]
 fn partial_pushes_of_the_same_source_do_not_mix_up_identical_mutants() {
     let main = function("f", &[]);
     // Both lines read the same, so the results are told apart by their line.

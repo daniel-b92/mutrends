@@ -87,7 +87,9 @@ Between two commits, a mutant usually keeps its history when:
 - its function is renamed,
 - the commit doesn't change any source code, like a dependency update,
 - its pull request is merged, squashed or rebased, unless `main` has a change to the same file
-  that the pull request's last run didn't have.
+  that the pull request's last run didn't have. New mutants of the pull request can also start
+  over if its runs only cover what changed since the previous push, so let them cover all changes
+  since `main`.
 
 It loses its history and shows up as a new mutant when:
 

@@ -2,7 +2,8 @@
 
 **Mutation testing with memory.** History and analytics for mutation testing, for any engine.
 
-> **Status:** early development (phase 1 of the [roadmap](ROADMAP.md)). Not usable yet.
+> **Status:** early development (phase 1 of the [roadmap](ROADMAP.md)). It can collect reports,
+> but it can't show their history yet.
 
 ## Why
 
@@ -18,20 +19,48 @@ from run to run, and keeps the history. That makes it possible to answer questio
 - **Flaky mutants:** which mutants change their result without a code change?
 - **Hotspots:** where does frequently changed code meet weak tests?
 
-## How it will work
+## How to use it
+
+Run your engine as usual, then add its report to the history:
 
 ```sh
-# Run your engine as usual
 npx stryker run
+cargo run --release -p mutrends -- ingest reports/mutation/mutation.json --engine stryker
+```
 
-# Add its report to the history
+To run it in another repository, install the command with
+`cargo install --path crates/cli` and call it as `mutrends ingest …` there. It needs the `json`
+reporter of StrykerJS, and it stores each run in `.mutrends/archive/` at the top of the
+repository, which git ignores.
+
+Ingest a report before you commit again: it is recorded for the current commit, and it is
+refused if its files or tests differ from those in the work tree, or if it was already ingested
+for another commit. A run is marked as ephemeral, for your local view only, if tracked files have
+uncommitted changes or if git doesn't track one of the report's files or tests. Other untracked
+files don't count, even if the run used them. If `ingest` can't compare all tests with the work
+tree (the report has no source for them, or they are compiled to a directory git ignores), it
+warns you about them. `mutrends ingest --help` lists the options.
+
+In CI, a pull request from a fork is recorded as `owner/repo:branch`. If your workflow checks out
+the fork's branch by name, pass that as `--branch`: the branch may have got a newer commit since
+the workflow was started, and the run would then be recorded for your own branch of that name.
+
+Don't commit files the engine writes, such as its report or the incremental file of StrykerJS:
+each run that changes one is marked as ephemeral.
+
+Each work tree has its own archive. If you use `git worktree`, copy the files in
+`.mutrends/archive/` to the archive of another work tree before you remove one: `git worktree
+remove` deletes them without a warning.
+
+Planned, not implemented yet:
+
+```sh
+# Say which diff the run covered
 mutrends ingest reports/mutation/mutation.json --engine stryker --base main
 
 # See which mutants have survived the longest
 mutrends show survivors --age
 ```
-
-These commands are planned, not implemented yet.
 
 ## How well mutants are recognized
 
@@ -70,7 +99,7 @@ JSON format, which several engines can write.
 
 | Language | Engine | Status |
 |---|---|---|
-| JavaScript / TypeScript | [StrykerJS](https://stryker-mutator.io/) | Planned (phase 1) |
+| JavaScript / TypeScript | [StrykerJS](https://stryker-mutator.io/) | Reports can be ingested (phase 1) |
 | Python | [irradiate](https://github.com/nwyin/irradiate) | Planned (phase 2) |
 
 ## Development

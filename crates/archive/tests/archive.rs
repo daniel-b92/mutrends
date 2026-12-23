@@ -162,6 +162,67 @@ fn optional_fields_may_be_left_out_and_unknown_ones_are_ignored() {
     assert!(!run.metadata.is_ephemeral());
 }
 
+/// `metadata(5)` with the report `report`, as format 1 stores it. Every field has a value, since a
+/// renamed optional field would otherwise pass for one that isn't set.
+///
+/// Never edit this: runs like it are in archives already. If the format changes, add another
+/// sample and keep reading this one.
+const FORMAT_1: &str = concat!(
+    r#"{"format":1,"recordedAtMs":5,"commit":"1111111111111111111111111111111111111111","#,
+    r#""parents":["2222222222222222222222222222222222222222"],"branch":"main","dirty":false,"#,
+    r#""engine":{"name":"stryker","version":"10.2.0"},"mode":"diff","origin":"ci","#,
+    r#""startedAtMs":1000,"durationMs":2000,"runDir":"packages/app","#,
+    r#""scope":[{"path":"packages/app/src/a.ts","lines":[{"start":3,"end":7}]},"#,
+    r#"{"path":"packages/app/src/b.ts","lines":null}]}"#,
+    "\nreport"
+);
+
+/// If this fails, values of old runs are lost or misread, maybe without an error.
+#[test]
+fn every_field_of_a_format_1_run_is_read() {
+    let dir = TempDir::new().unwrap();
+    let archive = Archive::new(dir.path());
+    let id = plant(&archive, FORMAT_1.as_bytes());
+
+    let run = archive.read(&id).unwrap();
+
+    assert_eq!(run.metadata, metadata(5));
+    assert_eq!(run.report, b"report");
+}
+
+/// If this fails, the format has changed: see "Changing the format" in the crate docs for whether
+/// that needs a new `FORMAT`.
+#[test]
+fn a_run_is_written_as_format_1() {
+    let dir = TempDir::new().unwrap();
+    let archive = Archive::new(dir.path());
+
+    let id = archive.append(&metadata(5), b"report").unwrap();
+
+    let content = gunzip(&dir.path().join(format!("{id}.run.gz")));
+    assert_eq!(String::from_utf8(content).unwrap(), FORMAT_1);
+}
+
+/// Another mode or origin needs a new `FORMAT`: older readers take a name they don't know for
+/// damage.
+#[test]
+fn modes_and_origins_keep_their_names() {
+    let modes = [
+        (Mode::Full, "full"),
+        (Mode::Diff, "diff"),
+        (Mode::Incremental, "incremental"),
+    ];
+    for (mode, name) in modes {
+        assert_eq!(serde_json::to_value(mode).unwrap(), name);
+        assert_eq!(serde_json::from_value::<Mode>(name.into()).unwrap(), mode);
+    }
+    for (origin, name) in [(Origin::Ci, "ci"), (Origin::Local, "local")] {
+        assert_eq!(serde_json::to_value(origin).unwrap(), name);
+        let read: Origin = serde_json::from_value(name.into()).unwrap();
+        assert_eq!(read, origin);
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn a_run_file_has_the_permissions_of_any_new_file() {
@@ -382,4 +443,43 @@ fn a_file_that_cannot_be_read_is_not_reported_as_damaged() {
     let error = archive.read(&id).unwrap_err();
 
     assert!(matches!(error, ArchiveError::Io { .. }), "{error}");
+}
+
+#[test]
+fn the_metadata_is_read_without_the_report() {
+    let dir = TempDir::new().unwrap();
+    let archive = Archive::new(dir.path());
+    let id = archive.append(&metadata(1), b"report\n").unwrap();
+    assert_eq!(archive.metadata(&id).unwrap(), metadata(1));
+
+    let newer = plant(&archive, b"{\"format\":2}\n");
+    let error = archive.metadata(&newer).unwrap_err();
+    assert!(
+        matches!(error, ArchiveError::UnsupportedFormat { format: 2, .. }),
+        "{error}"
+    );
+    for content in [&b"{\"format\":1}"[..], b"not json\n", b""] {
+        let damaged = plant(&archive, content);
+        let error = archive.metadata(&damaged).unwrap_err();
+        assert!(matches!(error, ArchiveError::Corrupt { .. }), "{error}");
+    }
+}
+
+#[test]
+fn finds_the_runs_that_have_a_report() {
+    let dir = TempDir::new().unwrap();
+    let archive = Archive::new(dir.path());
+    assert_eq!(archive.with_report(b"report").unwrap(), []);
+
+    let first = archive.append(&metadata(1), b"report").unwrap();
+    // As long as the first one, but not the same.
+    archive.append(&metadata(2), b"REPORT").unwrap();
+    archive.append(&metadata(3), b"longer report").unwrap();
+    let last = archive.append(&metadata(4), b"report").unwrap();
+
+    assert_eq!(
+        archive.with_report(b"report").unwrap(),
+        [(first, metadata(1)), (last, metadata(4))]
+    );
+    assert_eq!(archive.with_report(b"other").unwrap(), []);
 }

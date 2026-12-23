@@ -14,7 +14,7 @@
 //!   `refs/heads/feature/x`). `None` on a detached `HEAD`, which is how CI usually checks out a
 //!   pull request, so a caller must be able to take the branch from elsewhere.
 //! - `dirty`: tracked files differ from `HEAD`, either in the index (staged) or in the work tree.
-//!   Such a run belongs to no commit and is ephemeral (see the roadmap).
+//!   Such a run belongs to no commit and is ephemeral (see the roadmap). `changed` names the files.
 //! - `root`: the work tree's top directory, absolute and with symlinks resolved, however `dir`
 //!   was spelled. A report's paths are relative to the directory the engine ran in, and
 //!   fingerprints need them relative to this one.
@@ -27,13 +27,18 @@
 //!
 //! - **Untracked files don't make a tree dirty.** A run that mutated a file git doesn't know
 //!   still counts as clean. Counting them would turn every run dirty that leaves its own output
-//!   (`.mutrends/`, `.stryker-tmp/`) outside `.gitignore`. Whoever has the report can check its
-//!   file paths against the index instead.
+//!   (`.mutrends/`, `.stryker-tmp/`) outside `.gitignore`. [`crate::ingest`] checks the report's
+//!   files against the index instead.
+//! - **Files git is told not to look at count as unchanged:** local changes to a tracked file marked
+//!   `assume-unchanged` or `skip-worktree` don't make the tree dirty, like in `git status`.
 //! - Submodules are checked as configured (`submodule.<name>.ignore`), like `git status` does.
 //! - Bare repositories and repositories without a commit are errors: such a run belongs to no
 //!   commit.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+
+use gix::index::entry::Mode;
 
 /// Why the git state could not be captured.
 #[derive(Debug, thiserror::Error)]
@@ -61,6 +66,8 @@ pub struct GitContext {
     pub branch: Option<String>,
     /// Whether tracked files differ from `HEAD`. Untracked files don't count.
     pub dirty: bool,
+    /// The files that make the tree dirty, sorted and relative to `root`. Empty if it is clean.
+    pub changed: Vec<String>,
 }
 
 impl GitContext {
@@ -102,24 +109,113 @@ impl GitContext {
         let commit = repo.head_commit().map_err(|e| read(&e))?;
         let parents = commit.parent_ids().map(|id| id.to_string()).collect();
         let commit = commit.id.to_string();
-        let dirty = is_dirty(&repo).map_err(|e| read(&e))?;
+        let changed = changed(&repo).map_err(|e| read(&e))?;
 
         Ok(Self {
             root,
             commit,
             parents,
             branch,
-            dirty,
+            dirty: !changed.is_empty(),
+            changed,
         })
     }
 }
 
-/// Whether tracked files differ from `HEAD`, in the index or in the work tree.
+/// What git knows about a path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Tracking {
+    /// It is in the index as a file, whether or not a `.gitignore` matches it.
+    Tracked,
+    /// It is not in the index, and git is told to ignore it.
+    Ignored,
+    /// Neither, or a tracked symlink: git knows where it points to, not what is there.
+    Untracked,
+}
+
+/// What git knows about each of `paths` in the work tree at `root`, in their order.
+///
+/// The paths are relative to `root`, use `/` and don't have to exist.
+pub(crate) fn tracking(root: &Path, paths: &[String]) -> Result<Vec<Tracking>, GitError> {
+    let read = |e: &dyn std::fmt::Display| GitError::Read {
+        root: root.to_path_buf(),
+        reason: e.to_string(),
+    };
+    let repo = gix::open(root).map_err(|e| read(&e))?;
+    let index = repo.index_or_empty().map_err(|e| read(&e))?;
+    let source = gix::worktree::stack::state::ignore::Source::WorktreeThenIdMappingIfNotSkipped;
+    let mut excludes = repo.excludes(&index, None, source).map_err(|e| read(&e))?;
+    paths
+        .iter()
+        .map(|path| {
+            if let Some(entry) = index.entry_by_path(path.as_str().into()) {
+                let is_file = matches!(entry.mode, Mode::FILE | Mode::FILE_EXECUTABLE);
+                return Ok(if is_file {
+                    Tracking::Tracked
+                } else {
+                    Tracking::Untracked
+                });
+            }
+            let ignored = excludes
+                .at_path(path, None)
+                .map_err(|e| read(&e))?
+                .is_excluded();
+            Ok(if ignored {
+                Tracking::Ignored
+            } else {
+                Tracking::Untracked
+            })
+        })
+        .collect()
+}
+
+/// The top directory of the work tree that contains `dir`, with symlinks resolved. `None` if there
+/// is none, or if its repository can't be opened.
+pub(crate) fn work_tree(dir: &Path) -> Option<PathBuf> {
+    let repo = gix::discover(dir).ok()?;
+    std::fs::canonicalize(repo.workdir()?).ok()
+}
+
+/// The untracked files in the work tree at `root` that git doesn't ignore, sorted and relative to
+/// `root`. A directory without tracked files is listed instead of its files.
+pub(crate) fn untracked(root: &Path) -> Result<Vec<String>, GitError> {
+    list_untracked(root).map_err(|e| GitError::Read {
+        root: root.to_path_buf(),
+        reason: e.to_string(),
+    })
+}
+
+fn list_untracked(root: &Path) -> Result<Vec<String>, Box<dyn std::error::Error + Send + Sync>> {
+    let repo = gix::open(root)?;
+    // Set here, since `status.showUntrackedFiles` may turn them off.
+    let options = repo
+        .dirwalk_options()?
+        .emit_untracked(gix::dir::walk::EmissionMode::CollapseDirectory);
+    let items = repo
+        .status(gix::progress::Discard)?
+        .index_worktree_rewrites(None)
+        .index_worktree_options_mut(|opts| opts.dirwalk_options = Some(options))
+        .into_index_worktree_iter(Vec::new())?;
+    let mut files = Vec::new();
+    for item in items {
+        if let gix::status::index_worktree::Item::DirectoryContents { entry, .. } = item?
+            && entry.status == gix::dir::entry::Status::Untracked
+        {
+            files.push(entry.rela_path.to_string());
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+/// The tracked files that differ from `HEAD`, in the index or in the work tree, sorted.
 ///
 /// Not `Repository::is_dirty`: it stops at the first error of the index-to-worktree check and
 /// reports that as clean, which with gix's `parallel` feature makes an unreadable file clean.
-/// Here any change is dirty, and an error without a change is an error.
-fn is_dirty(repo: &gix::Repository) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+/// Here any change counts, and an error without a change is an error.
+fn changed(
+    repo: &gix::Repository,
+) -> Result<Vec<String>, Box<dyn std::error::Error + Send + Sync>> {
     let items = repo
         .status(gix::progress::Discard)?
         .tree_index_track_renames(gix::status::tree_index::TrackRenames::Disabled)
@@ -127,17 +223,21 @@ fn is_dirty(repo: &gix::Repository) -> Result<bool, Box<dyn std::error::Error + 
         .index_worktree_submodules(gix::status::Submodule::AsConfigured { check_dirty: true })
         .index_worktree_options_mut(|opts| opts.dirwalk_options = None)
         .into_iter(Vec::new())?;
+    // A set, since a file can differ both in the index and in the work tree.
+    let mut changed = BTreeSet::new();
     let mut error = None;
     for item in items {
         match item {
-            Ok(_) => return Ok(true),
+            Ok(item) => {
+                changed.insert(item.location().to_string());
+            }
             Err(e) => {
                 error.get_or_insert(e);
             }
         }
     }
     match error {
-        Some(e) => Err(e.into()),
-        None => Ok(false),
+        Some(e) if changed.is_empty() => Err(e.into()),
+        _ => Ok(changed.into_iter().collect()),
     }
 }

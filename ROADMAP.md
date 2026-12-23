@@ -281,11 +281,30 @@ archive nor SQLite.
     `Archive::in_work_tree`.
   - The same report recorded at two different times is two runs. Task 8 has to decide whether
     ingesting a report twice should be refused.
-- [ ] **8. `mutrends ingest <report> --engine <name>`:** explicit ingest incl. engine, mode, origin
+- [x] **8. `mutrends ingest <report> --engine <name>`:** explicit ingest incl. engine, mode, origin
       and duration; mark dirty-tree runs as ephemeral; print a short summary – *needs 2, 6, 7*
   - Fingerprints need paths relative to the repo root, but a report's keys are relative to the
     directory the engine ran in. Convert them here, and store that run directory in the
     archive: if it is not recorded at ingest, it may not be recoverable later.
+  - `ingest` in `crates/ingest/src/ingest.rs`, called by the CLI. The module docs list how the
+    run directory is found, what is checked and the limits.
+  - A report whose files or tests differ from the work tree is refused, since an archived run
+    can't be removed: it was made from other code, or the run directory is wrong. So is a report
+    without files. A run with a mutated or test file git doesn't track is ephemeral.
+    A report whose `projectRoot` is in another work tree is refused, unless `--run-dir` is given.
+  - The same report is stored once per commit, engine and run directory, and refused for another
+    commit, where it is most likely left over; `--again` stores it anyway. An ephemeral run only
+    blocks another ephemeral one of the same commit. A clean run of that commit is stored with a
+    warning, since the changes were undone, not committed.
+  - A pull request from a fork is recorded as `owner/repo:branch`, so that it doesn't pass
+    for a branch of this repository, even if the workflow checked it out by name. The branch CI
+    names is only recorded for the commit CI started for, so a workflow that may check out a newer
+    commit by name has to pass `--branch`.
+  - Each work tree has its own archive, so removing a linked one deletes its runs.
+  - The scope is stored as unknown (task 10). `--mode` defaults to `incremental` if the report
+    says so, else `full`, so a run limited to a diff needs `--mode diff`.
+  - The git state is read at ingest, not when the engine ran. Wrapper mode (phase 2) closes
+    this gap.
 - [ ] **9. SQLite schema and `mutrends rebuild`:** runs, commits, mutants (by fingerprint) and
       results per run, recreated entirely from the archive; print a short summary – *needs 4, 8*
   - Key a mutant's history by its own identity, carried from commit to commit by
@@ -295,6 +314,12 @@ archive nor SQLite.
     them, so that task 13 can change it without touching the rest. The matching is not part of
     the IDs, so changing it needs no new fingerprint `VERSION`: a rebuild applies it to the
     whole archive.
+  - A report's paths are relative to the directory the engine ran in: convert them with
+    `repo_path` and the run's `run_dir` before fingerprinting.
+  - Ingest doesn't fingerprint, so the archive can hold reports that `fingerprint_file`
+    rejects: a file type without a grammar (such as `.vue`), or a mutant location outside the
+    source. One such file must not stop the rebuild. Recommended: skip that file and name it in
+    the summary.
 
 **C: Handle partial runs**
 - [ ] **10. Run scope:** `--base <ref>` → changed files and line ranges; tell fresh results from
@@ -341,6 +366,12 @@ stability test reports a match rate you trust.
 - [ ] Ingest irradiate reports without changing the ingest core
 - [ ] Wrapper mode `mutrends run -- <engine cmd>` with engine presets
       (StrykerJS, irradiate: report path, scope from arguments)
+  - Close a gap of explicit ingest (task 8): it reads the git state after the engine ran, so a
+    change to a file the report has no source for (a helper, a configuration) that is made or
+    undone in between goes unnoticed, and the dirty flag or even the commit can be wrong. The
+    wrapper has to capture the state before the run and hand it to `ingest`, which captures it
+    itself today. Decide what to do if the state has changed by the end of the run (e.g. mark the
+    run ephemeral).
 - [ ] Fallback if irradiate doesn't work out: cosmic-ray via its Stryker-report adapter
 - [ ] Review the abstraction and refactor where needed
 

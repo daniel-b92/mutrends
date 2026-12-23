@@ -173,6 +173,22 @@ fn a_staged_change_that_is_undone_in_the_work_tree_is_still_dirty() {
 }
 
 #[test]
+fn names_each_changed_file_once_from_the_top_of_the_work_tree() {
+    let dir = repo();
+    assert!(capture(dir.path()).changed.is_empty());
+    // Differs both in the index and in the work tree.
+    fs::write(dir.path().join("src/b.txt"), "staged\n").unwrap();
+    git(dir.path(), &["add", "src/b.txt"]);
+    fs::write(dir.path().join("src/b.txt"), "changed again\n").unwrap();
+    fs::remove_file(dir.path().join("a.txt")).unwrap();
+    fs::write(dir.path().join("untracked.txt"), "u\n").unwrap();
+
+    let ctx = capture(&dir.path().join("src"));
+
+    assert_eq!(ctx.changed, ["a.txt", "src/b.txt"]);
+}
+
+#[test]
 fn rewriting_a_file_with_the_same_content_is_not_dirty() {
     let dir = repo();
     std::thread::sleep(std::time::Duration::from_millis(20));

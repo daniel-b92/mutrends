@@ -1,8 +1,369 @@
 //! Command-line interface: arguments and output only, no analysis logic.
 
-fn main() {
-    println!(
-        "mutrends {}: no commands implemented yet, see ROADMAP.md",
-        env!("CARGO_PKG_VERSION")
-    );
+use std::env;
+use std::error::Error;
+use std::fs;
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::builder::NonEmptyStringValueParser;
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use mutrends_archive::{Mode, Origin};
+use mutrends_ingest::ingest::{CiBranch, IngestError, Outcome, Request, Stored, ingest};
+use serde_json::Value;
+
+/// Mutation testing with memory.
+#[derive(Parser)]
+#[command(version)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Add the report of an engine run to the history.
+    ///
+    /// The run is recorded for the current commit, so ingest it before committing again. The
+    /// report's files must be the same as in the work tree.
+    Ingest(IngestArgs),
+}
+
+#[derive(Args)]
+struct IngestArgs {
+    /// The report, in the mutation-testing-elements JSON format.
+    report: PathBuf,
+
+    /// The engine that wrote the report, e.g. stryker.
+    #[arg(long, value_parser = NonEmptyStringValueParser::new())]
+    engine: String,
+
+    /// How much of the code the engine was asked to mutate [default: incremental if the report
+    /// says so, else full]
+    #[arg(long)]
+    mode: Option<ModeArg>,
+
+    /// Where the engine ran [default: ci if the CI environment variable is set, else local]
+    #[arg(long)]
+    origin: Option<OriginArg>,
+
+    /// The branch of the run [default: the current one, or the one CI names for this commit if
+    /// there is none or it is in a fork, then as OWNER/REPO:BRANCH]
+    ///
+    /// Give it if a CI job checks out a fork's branch by name and may get a newer commit than the
+    /// one it was started for: the run would be recorded for the branch of that name here.
+    #[arg(long, value_parser = NonEmptyStringValueParser::new())]
+    branch: Option<String>,
+
+    /// The directory the engine ran in [default: the report's projectRoot if it is inside the
+    /// repository, else the current directory]
+    #[arg(long, value_name = "DIR")]
+    run_dir: Option<PathBuf>,
+
+    /// When the engine started, in seconds since the Unix epoch (`date +%s`).
+    #[arg(long, value_name = "UNIX_SECONDS")]
+    started_at: Option<u64>,
+
+    /// How long the engine ran, in seconds.
+    #[arg(long, value_name = "SECONDS", value_parser = parse_seconds)]
+    duration: Option<u64>,
+
+    /// Store the report even if it was already ingested. Only for an engine that ran again and
+    /// wrote the same report.
+    #[arg(long)]
+    again: bool,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ModeArg {
+    Full,
+    Diff,
+    Incremental,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum OriginArg {
+    Ci,
+    Local,
+}
+
+/// Seconds, possibly with a fraction, as milliseconds.
+fn parse_seconds(text: &str) -> Result<u64, String> {
+    let seconds: f64 = text.parse().map_err(|_| "not a number".to_string())?;
+    if !(seconds.is_finite() && seconds >= 0.0) {
+        return Err("must be zero or more".to_string());
+    }
+    Ok((seconds * 1000.0).round() as u64)
+}
+
+fn main() -> ExitCode {
+    let Command::Ingest(args) = Cli::parse().command;
+    match run_ingest(args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("error: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_ingest(args: IngestArgs) -> Result<(), Box<dyn Error>> {
+    let report = fs::read(&args.report)
+        .map_err(|e| format!("reading {} failed: {e}", args.report.display()))?;
+    let origin = match args.origin {
+        Some(OriginArg::Ci) => Origin::Ci,
+        Some(OriginArg::Local) => Origin::Local,
+        None if running_in_ci() => Origin::Ci,
+        None => Origin::Local,
+    };
+    let request = Request {
+        current_dir: env::current_dir()?,
+        run_dir: args.run_dir,
+        engine: args.engine,
+        mode: args.mode.map(|mode| match mode {
+            ModeArg::Full => Mode::Full,
+            ModeArg::Diff => Mode::Diff,
+            ModeArg::Incremental => Mode::Incremental,
+        }),
+        origin,
+        branch: args.branch,
+        ci_branch: ci_branch(),
+        started_at_ms: args.started_at.map(|seconds| seconds.saturating_mul(1000)),
+        duration_ms: args.duration,
+        again: args.again,
+    };
+
+    let outcome = ingest(&report, &request).map_err(|error| match error {
+        IngestError::StoredForOtherCommit { .. } => {
+            format!("{error}. If the engine did run again and wrote the same report, use --again.")
+                .into()
+        }
+        IngestError::OtherWorkTree { .. } => format!(
+            "{error}. Ingest it there, or give the directory the engine ran in as --run-dir."
+        )
+        .into(),
+        error => Box::<dyn Error>::from(error),
+    })?;
+
+    // The archive is done. If the output fails now, that must not look like a failed ingest: the
+    // caller would store the run again.
+    match print_outcome(&mut io::stdout().lock(), &outcome) {
+        // Whoever read the output has seen enough, e.g. `head`.
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {}
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "warning: printing the summary failed: {e}");
+        }
+        Ok(()) => {}
+    }
+    if let Outcome::Stored(stored) = &outcome
+        && let Some(id) = &stored.ephemeral_before
+    {
+        let _ = writeln!(
+            io::stderr(),
+            "warning: this report was already ingested for this commit as the ephemeral run {id}, \
+             and the changes of that time were not committed but undone. If the engine used them, \
+             the results are not those of the commit."
+        );
+    }
+    if let Outcome::Stored(stored) = &outcome
+        && !stored.maybe_used.is_empty()
+    {
+        let _ = writeln!(
+            io::stderr(),
+            "warning: git doesn't track {}, and not all tests of the run could be compared with \
+             the work tree. If the run used untracked tests, its results are not those of the \
+             commit.",
+            some_of(&stored.maybe_used)
+        );
+    }
+    Ok(())
+}
+
+/// Whether the `CI` environment variable is set, as most CI services do.
+fn running_in_ci() -> bool {
+    env::var("CI").is_ok_and(|value| !matches!(value.as_str(), "" | "0" | "false"))
+}
+
+/// The branch according to GitHub Actions or GitLab CI, which mostly check out a detached `HEAD`.
+///
+/// It only holds for the commits CI started the job for. A job may check out another one, e.g. that
+/// of a pull request in a `workflow_run` workflow, for which GitHub names the default branch.
+fn ci_branch() -> Option<CiBranch> {
+    let var = |name| {
+        env::var(name)
+            .ok()
+            .filter(|value: &String| !value.is_empty())
+    };
+    // The source branch of a pull request first, and nothing else if there is one. It is taken
+    // from the event, since GitHub sets `GITHUB_HEAD_REF` for some of the pull request events only.
+    let event: Option<Value> = var("GITHUB_EVENT_PATH")
+        .and_then(|path| fs::read(path).ok())
+        .and_then(|event| serde_json::from_slice(&event).ok());
+    let pull_request = event
+        .as_ref()
+        .map(|event| &event["pull_request"])
+        .filter(|pull_request| pull_request.is_object());
+    if let Some(pull_request) = pull_request {
+        let repository = |side: &str| pull_request[side]["repo"]["full_name"].as_str();
+        let head = &pull_request["head"];
+        // The merge of the pull request. For `pull_request_target`, it is a commit of the target
+        // branch instead.
+        let merge = var("GITHUB_SHA")
+            .filter(|_| var("GITHUB_REF").is_some_and(|name| name.starts_with("refs/pull/")));
+        let commits = head["sha"].as_str().map(str::to_string);
+        return source_branch(
+            head["ref"].as_str()?,
+            repository("head"),
+            repository("base"),
+            commits.into_iter().chain(merge).collect(),
+        );
+    }
+    if var("GITHUB_HEAD_REF").is_some() {
+        // A pull request, but without the event nothing says whether it is from a fork.
+        return None;
+    }
+    if let Some(branch) = var("CI_MERGE_REQUEST_SOURCE_BRANCH_NAME") {
+        // The second one is only set if the first one is the merged result.
+        let commits = ["CI_COMMIT_SHA", "CI_MERGE_REQUEST_SOURCE_BRANCH_SHA"];
+        return source_branch(
+            &branch,
+            var("CI_MERGE_REQUEST_SOURCE_PROJECT_PATH").as_deref(),
+            var("CI_MERGE_REQUEST_PROJECT_PATH").as_deref(),
+            commits.into_iter().filter_map(var).collect(),
+        );
+    }
+    // Not `GITHUB_REF_NAME` and `GITHUB_REF_TYPE`: they call `refs/pull/7/merge` the branch
+    // `7/merge`.
+    let github_ref = var("GITHUB_REF");
+    let github_branch = github_ref
+        .as_deref()
+        .and_then(|name| name.strip_prefix("refs/heads/"));
+    let (name, commit) = match github_branch {
+        Some(name) => (name.to_string(), var("GITHUB_SHA")),
+        None => (var("CI_COMMIT_BRANCH")?, var("CI_COMMIT_SHA")),
+    };
+    Some(CiBranch {
+        name,
+        fork: false,
+        commits: commit.into_iter().collect(),
+    })
+}
+
+/// The source branch of a pull request from the repository `source` to `target`.
+///
+/// A fork's branch must not pass for the branch of the same name in this repository. Its name
+/// here can't be one of a branch, since git allows no `:` in them. If one of the repositories
+/// isn't known (the fork may have been deleted), neither is the branch.
+fn source_branch(
+    branch: &str,
+    source: Option<&str>,
+    target: Option<&str>,
+    commits: Vec<String>,
+) -> Option<CiBranch> {
+    let source = source?;
+    let fork = source != target?;
+    Some(CiBranch {
+        name: if fork {
+            format!("{source}:{branch}")
+        } else {
+            branch.to_string()
+        },
+        fork,
+        commits,
+    })
+}
+
+/// How many files the output names in one place.
+const NAMED_FILES: usize = 3;
+
+/// The first of `files`, and how many more there are.
+fn some_of(files: &[String]) -> String {
+    let mut text = files[..files.len().min(NAMED_FILES)].join(", ");
+    let more = files.len().saturating_sub(NAMED_FILES);
+    if more > 0 {
+        text += &format!(" and {more} more");
+    }
+    text
+}
+
+fn print_outcome(out: &mut impl Write, outcome: &Outcome) -> io::Result<()> {
+    match outcome {
+        Outcome::Stored(stored) => print_summary(out, stored)?,
+        Outcome::AlreadyArchived(id) => writeln!(
+            out,
+            "Already ingested for this commit as run {id}, nothing stored. \
+             Use --again to store it as another run."
+        )?,
+    }
+    out.flush()
+}
+
+fn print_summary(out: &mut impl Write, stored: &Stored) -> io::Result<()> {
+    let metadata = &stored.metadata;
+    let commit = metadata.commit.get(..12).unwrap_or(&metadata.commit);
+    let branch = match &metadata.branch {
+        Some(branch) => format!("on {branch}"),
+        None => "on no branch".to_string(),
+    };
+    let version = match &metadata.engine.version {
+        Some(version) => format!(" {version}"),
+        None => String::new(),
+    };
+    let mode = match metadata.mode {
+        Mode::Full => "full",
+        Mode::Diff => "diff",
+        Mode::Incremental => "incremental",
+    };
+    let origin = match metadata.origin {
+        Origin::Ci => "CI",
+        Origin::Local => "local",
+    };
+
+    writeln!(out, "Ingested run {}", stored.id)?;
+    writeln!(out, "  commit:   {commit} {branch}")?;
+    writeln!(
+        out,
+        "  engine:   {}{version}, {mode} run, {origin}",
+        metadata.engine.name
+    )?;
+    if !metadata.run_dir.is_empty() {
+        writeln!(out, "  run dir:  {}", metadata.run_dir)?;
+    }
+    let mutants: usize = stored.statuses.values().sum();
+    let statuses: Vec<String> = stored
+        .statuses
+        .iter()
+        .map(|(status, count)| format!("{count} {status:?}"))
+        .collect();
+    writeln!(
+        out,
+        "  report:   {} in {}",
+        count(mutants, "mutant"),
+        count(stored.files, "file")
+    )?;
+    if !statuses.is_empty() {
+        writeln!(out, "  statuses: {}", statuses.join(", "))?;
+    }
+
+    if metadata.is_ephemeral() {
+        writeln!(
+            out,
+            "Ephemeral: this run belongs to no commit and is for the local view only."
+        )?;
+        if !stored.changed.is_empty() {
+            let files = some_of(&stored.changed);
+            writeln!(out, "  Tracked files differ from the commit: {files}")?;
+        }
+        if !stored.untracked.is_empty() {
+            let files = some_of(&stored.untracked);
+            writeln!(out, "  Git doesn't track files of the report: {files}")?;
+        }
+    }
+    Ok(())
+}
+
+fn count(n: usize, noun: &str) -> String {
+    let plural = if n == 1 { "" } else { "s" };
+    format!("{n} {noun}{plural}")
 }

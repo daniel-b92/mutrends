@@ -134,7 +134,7 @@ pub struct Mutant {
 }
 
 /// The outcome of a mutant, as the engine reported it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
 pub enum MutantStatus {
     Killed,
     Survived,

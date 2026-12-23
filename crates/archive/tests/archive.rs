@@ -1,0 +1,319 @@
+//! The local archive on a real file system.
+
+use std::fs;
+use std::io::{Read, Write};
+use std::path::Path;
+
+use flate2::Compression;
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
+use mutrends_archive::{
+    Archive, ArchiveError, Engine, LineRange, Mode, Origin, RunId, RunMetadata, ScopedFile,
+};
+use tempfile::TempDir;
+
+fn metadata(recorded_at_ms: u64) -> RunMetadata {
+    RunMetadata {
+        recorded_at_ms,
+        commit: "1111111111111111111111111111111111111111".to_string(),
+        parents: vec!["2222222222222222222222222222222222222222".to_string()],
+        branch: Some("main".to_string()),
+        dirty: false,
+        engine: Engine {
+            name: "stryker".to_string(),
+            version: Some("10.2.0".to_string()),
+        },
+        mode: Mode::Diff,
+        origin: Origin::Ci,
+        started_at_ms: Some(1_000),
+        duration_ms: Some(2_000),
+        run_dir: "packages/app".to_string(),
+        scope: Some(vec![
+            ScopedFile {
+                path: "packages/app/src/a.ts".to_string(),
+                lines: Some(vec![LineRange { start: 3, end: 7 }]),
+            },
+            ScopedFile {
+                path: "packages/app/src/b.ts".to_string(),
+                lines: None,
+            },
+        ]),
+    }
+}
+
+fn gzip(content: &[u8]) -> Vec<u8> {
+    let mut gzip = GzEncoder::new(Vec::new(), Compression::default());
+    gzip.write_all(content).unwrap();
+    gzip.finish().unwrap()
+}
+
+fn gunzip(path: &Path) -> Vec<u8> {
+    let mut content = Vec::new();
+    GzDecoder::new(fs::File::open(path).unwrap())
+        .read_to_end(&mut content)
+        .unwrap();
+    content
+}
+
+/// The names of everything in `dir`, sorted.
+fn names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<_> = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+/// Puts `content`, gzipped, into the archive under a made-up id, and returns that id.
+fn plant(archive: &Archive, content: &[u8]) -> RunId {
+    fs::create_dir_all(archive.dir()).unwrap();
+    fs::write(archive.dir().join("planted.run.gz"), gzip(content)).unwrap();
+    archive.runs().unwrap().pop().unwrap()
+}
+
+#[test]
+fn a_run_is_read_back_as_it_was_appended() {
+    let dir = TempDir::new().unwrap();
+    let archive = Archive::new(dir.path());
+    // Line breaks, a CR, no final newline, a BOM, bytes that are no UTF-8, and nothing at all.
+    let reports: [&[u8]; 3] = [b"\xef\xbb\xbf{\r\n  \"a\": 1\n}", b"\n\n\0\xff\n", b""];
+    let mut empty = metadata(1);
+    empty.parents = Vec::new();
+    empty.branch = None;
+    empty.engine.version = None;
+    empty.started_at_ms = None;
+    empty.duration_ms = None;
+    empty.run_dir = String::new();
+    empty.scope = None;
+    // A line break in a value must not end the metadata line.
+    let mut awkward = metadata(2);
+    awkward.branch = Some("a\nb".to_string());
+    awkward.scope = Some(Vec::new());
+
+    for metadata in [empty, awkward] {
+        for report in reports {
+            let id = archive.append(&metadata, report).unwrap();
+
+            let run = archive.read(&id).unwrap();
+
+            assert_eq!(run.metadata, metadata);
+            assert_eq!(run.report, report);
+        }
+    }
+}
+
+#[test]
+fn the_file_is_a_metadata_line_followed_by_the_report() {
+    let dir = TempDir::new().unwrap();
+    let archive = Archive::new(dir.path());
+    let report = b"{\n  \"schemaVersion\": \"2\"\n}\n";
+
+    let id = archive.append(&metadata(42), report).unwrap();
+
+    assert_eq!(names(dir.path()), [format!("{id}.run.gz")]);
+    assert!(id.as_str().starts_with("0000000000042-"), "{id}");
+    let content = gunzip(&dir.path().join(format!("{id}.run.gz")));
+    let end = content.iter().position(|&byte| byte == b'\n').unwrap();
+    assert_eq!(&content[end + 1..], report);
+    let line: serde_json::Value = serde_json::from_slice(&content[..end]).unwrap();
+    assert_eq!(line["format"], 1);
+    assert_eq!(line["recordedAtMs"], 42);
+    assert_eq!(line["mode"], "diff");
+    assert_eq!(line["origin"], "ci");
+}
+
+/// Archives outlive the code that wrote them. If this fails, old runs have become unreadable:
+/// make the new field optional, or raise the format and keep reading this one.
+#[test]
+fn a_format_1_run_stays_readable() {
+    let dir = TempDir::new().unwrap();
+    let archive = Archive::new(dir.path());
+    let id = plant(
+        &archive,
+        br#"{"format":1,"recordedAtMs":5,"commit":"abc","parents":[],"branch":null,"dirty":true,"engine":{"name":"stryker","version":null},"mode":"incremental","origin":"local","startedAtMs":null,"durationMs":null,"runDir":"","scope":[{"path":"a.ts","lines":[{"start":1,"end":2}]}]}
+report"#,
+    );
+
+    let run = archive.read(&id).unwrap();
+
+    assert_eq!(run.report, b"report");
+    assert!(run.metadata.is_ephemeral());
+    assert_eq!(run.metadata.mode, Mode::Incremental);
+    assert_eq!(run.metadata.origin, Origin::Local);
+    let scope = run.metadata.scope.unwrap();
+    assert_eq!(scope[0].lines, Some(vec![LineRange { start: 1, end: 2 }]));
+}
+
+#[test]
+fn optional_fields_may_be_left_out_and_unknown_ones_are_ignored() {
+    let dir = TempDir::new().unwrap();
+    let archive = Archive::new(dir.path());
+    let id = plant(
+        &archive,
+        br#"{"format":1,"recordedAtMs":5,"commit":"abc","parents":[],"dirty":false,"engine":{"name":"stryker"},"mode":"full","origin":"ci","runDir":"","somethingNew":{"a":1}}
+"#,
+    );
+
+    let run = archive.read(&id).unwrap();
+
+    assert!(run.metadata.branch.is_none());
+    assert!(run.metadata.scope.is_none());
+    assert!(!run.metadata.is_ephemeral());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_run_file_has_the_permissions_of_any_new_file() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new().unwrap();
+    let archive = Archive::new(dir.path().join("archive"));
+    let id = archive.append(&metadata(1), b"report").unwrap();
+    let plain = dir.path().join("plain");
+    fs::write(&plain, "x").unwrap();
+
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode();
+
+    let run = archive.dir().join(format!("{id}.run.gz"));
+    assert_eq!(mode(&run), mode(&plain));
+}
+
+#[test]
+fn a_run_cannot_be_replaced() {
+    let dir = TempDir::new().unwrap();
+    let archive = Archive::new(dir.path());
+    let id = archive.append(&metadata(1), b"report").unwrap();
+    let path = dir.path().join(format!("{id}.run.gz"));
+    // Stands for any content under that name: it must survive.
+    fs::write(&path, b"first").unwrap();
+
+    let error = archive.append(&metadata(1), b"report").unwrap_err();
+
+    assert!(
+        matches!(&error, ArchiveError::AlreadyArchived(other) if *other == id),
+        "{error}"
+    );
+    assert_eq!(fs::read(&path).unwrap(), b"first");
+    // No temporary file stays behind.
+    assert_eq!(names(dir.path()), [format!("{id}.run.gz")]);
+}
+
+#[test]
+fn different_runs_get_different_ids() {
+    let dir = TempDir::new().unwrap();
+    let archive = Archive::new(dir.path());
+    let mut other_commit = metadata(1);
+    other_commit.commit = "3".repeat(40);
+
+    archive.append(&metadata(1), b"report").unwrap();
+    archive.append(&metadata(1), b"other report").unwrap();
+    archive.append(&other_commit, b"report").unwrap();
+    archive.append(&metadata(2), b"report").unwrap();
+
+    assert_eq!(archive.runs().unwrap().len(), 4);
+}
+
+#[test]
+fn runs_are_listed_by_the_time_they_were_recorded() {
+    let dir = TempDir::new().unwrap();
+    let archive = Archive::new(dir.path());
+    // Numbers of different lengths, which sort wrongly without padding.
+    let times = [1_000, 5, 1_800_000_000_000, 20];
+    for time in times {
+        archive.append(&metadata(time), b"report").unwrap();
+    }
+
+    let recorded: Vec<_> = archive
+        .runs()
+        .unwrap()
+        .iter()
+        .map(|id| archive.read(id).unwrap().metadata.recorded_at_ms)
+        .collect();
+
+    assert_eq!(recorded, [5, 20, 1_000, 1_800_000_000_000]);
+}
+
+#[test]
+fn other_files_are_not_runs() {
+    let dir = TempDir::new().unwrap();
+    let archive = Archive::new(dir.path());
+    for name in [".tmp-abc", ".tmp-abc.run.gz", "notes.txt", "a.run.gz.bak"] {
+        fs::write(dir.path().join(name), "x").unwrap();
+    }
+
+    assert_eq!(archive.runs().unwrap(), []);
+}
+
+#[test]
+fn an_archive_that_does_not_exist_is_empty_and_is_not_created_by_reading() {
+    let dir = TempDir::new().unwrap();
+    let archive = Archive::in_work_tree(dir.path());
+
+    assert_eq!(archive.runs().unwrap(), []);
+    assert!(names(dir.path()).is_empty());
+}
+
+#[test]
+fn damaged_files_are_errors() {
+    let dir = TempDir::new().unwrap();
+    let archive = Archive::new(dir.path());
+    let report = "report ".repeat(1_000);
+    let id = archive.append(&metadata(1), report.as_bytes()).unwrap();
+    let path = dir.path().join(format!("{id}.run.gz"));
+    let whole = fs::read(&path).unwrap();
+    let mut flipped = whole.clone();
+    let checksum = flipped.len() - 8;
+    flipped[checksum] ^= 1;
+
+    for damaged in [
+        &whole[..0],
+        &whole[..10],
+        &whole[..whole.len() / 2],
+        &whole[..whole.len() - 1],
+        &flipped,
+        b"not gzip",
+        &gzip(b"no line break"),
+        &gzip(b"{}\nreport"),
+        &gzip(br#"{"format":1}"#),
+        &gzip(b"{\"format\":1}\nreport"),
+    ] {
+        fs::write(&path, damaged).unwrap();
+
+        let error = archive.read(&id).unwrap_err();
+
+        assert!(matches!(error, ArchiveError::Corrupt { .. }), "{error}");
+    }
+}
+
+#[test]
+fn a_newer_format_is_reported_as_such() {
+    let dir = TempDir::new().unwrap();
+    let archive = Archive::new(dir.path());
+    let id = plant(&archive, b"{\"format\":2,\"mode\":\"new\"}\nreport");
+
+    let error = archive.read(&id).unwrap_err();
+
+    assert!(
+        matches!(error, ArchiveError::UnsupportedFormat { format: 2, .. }),
+        "{error}"
+    );
+}
+
+#[test]
+fn the_work_tree_archive_keeps_itself_out_of_git() {
+    let dir = TempDir::new().unwrap();
+    let archive = Archive::in_work_tree(dir.path());
+    assert_eq!(archive.dir(), dir.path().join(".mutrends/archive"));
+
+    archive.append(&metadata(1), b"report").unwrap();
+
+    let gitignore = dir.path().join(".mutrends/.gitignore");
+    assert_eq!(fs::read_to_string(&gitignore).unwrap(), "*\n");
+
+    // One that is there already is left alone.
+    fs::write(&gitignore, "mine\n").unwrap();
+    archive.append(&metadata(2), b"report").unwrap();
+
+    assert_eq!(fs::read_to_string(&gitignore).unwrap(), "mine\n");
+}

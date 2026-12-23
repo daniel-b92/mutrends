@@ -30,7 +30,8 @@ pub(crate) struct Lineage {
 /// The base and the order of `runs`, which are in the order they were recorded in.
 ///
 /// `repository` gives the parents of a commit, or `None` if it doesn't have it. Then those the
-/// runs of that commit recorded are used.
+/// clean runs of that commit recorded are used. Those of an ephemeral run only count for its own
+/// base: it must not lead a clean run to another one.
 pub(crate) fn lineage<E>(
     runs: &[Node],
     repository: impl FnMut(&str) -> Result<Option<Vec<String>>, E>,
@@ -44,8 +45,8 @@ pub(crate) fn lineage<E>(
     // The clean run of the same commit that was recorded before a clean run.
     let mut previous = vec![None; runs.len()];
     for (i, run) in runs.iter().enumerate() {
-        history.recorded.entry(run.commit).or_insert(run.parents);
         if !run.ephemeral {
+            history.recorded.entry(run.commit).or_insert(run.parents);
             previous[i] = history.last_clean.insert(run.commit.to_string(), i);
         }
     }
@@ -59,7 +60,7 @@ pub(crate) fn lineage<E>(
         };
         base.push(match same_commit {
             Some(found) => Some(found),
-            None => history.nearest_parent(run.commit)?,
+            None => history.nearest_parent(run)?,
         });
     }
 
@@ -110,7 +111,7 @@ fn order(base: &[Option<usize>]) -> Vec<usize> {
 
 struct Commits<'a, F> {
     repository: F,
-    /// The parents the runs recorded.
+    /// The parents the clean runs recorded.
     recorded: HashMap<&'a str, &'a [String]>,
     /// The clean run of each commit that was recorded last.
     last_clean: HashMap<String, usize>,
@@ -119,20 +120,17 @@ struct Commits<'a, F> {
 }
 
 impl<E, F: FnMut(&str) -> Result<Option<Vec<String>>, E>> Commits<'_, F> {
-    fn parents(&mut self, commit: &str) -> Result<Vec<String>, E> {
-        Ok(match (self.repository)(commit)? {
-            Some(parents) => parents,
-            None => self
-                .recorded
-                .get(commit)
-                .map_or_else(Vec::new, |p| p.to_vec()),
-        })
+    /// The parents of `commit`, or `None` if neither the repository nor a clean run has them.
+    fn parents(&mut self, commit: &str) -> Result<Option<Vec<String>>, E> {
+        let parents = (self.repository)(commit)?;
+        Ok(parents.or_else(|| self.recorded.get(commit).map(|p| p.to_vec())))
     }
 
-    /// The last clean run of `commit`'s parents: of the first one that has one itself or, going
-    /// back further, in its own parents.
-    fn nearest_parent(&mut self, commit: &str) -> Result<Option<usize>, E> {
-        for parent in self.parents(commit)? {
+    /// The last clean run of the parents of `run`'s commit: of the first one that has one itself
+    /// or, going back further, in its own parents.
+    fn nearest_parent(&mut self, run: &Node) -> Result<Option<usize>, E> {
+        let parents = self.parents(run.commit)?;
+        for parent in parents.unwrap_or_else(|| run.parents.to_vec()) {
             if let Some(found) = self.nearest(&parent)? {
                 return Ok(Some(found));
             }
@@ -152,7 +150,7 @@ impl<E, F: FnMut(&str) -> Result<Option<Vec<String>>, E>> Commits<'_, F> {
         // A commit is in `nearest` from the start, so that even a cycle in damaged metadata
         // ends.
         self.nearest.insert(commit.to_string(), None);
-        let parents = self.parents(commit)?.into_iter();
+        let parents = self.parents(commit)?.unwrap_or_default().into_iter();
         let mut path = vec![(commit.to_string(), parents)];
         while let Some((_, parents)) = path.last_mut() {
             let Some(parent) = parents.next() else {
@@ -170,7 +168,7 @@ impl<E, F: FnMut(&str) -> Result<Option<Vec<String>>, E>> Commits<'_, F> {
                 Some(None) => {}
                 None => {
                     self.nearest.insert(parent.clone(), None);
-                    let parents = self.parents(&parent)?.into_iter();
+                    let parents = self.parents(&parent)?.unwrap_or_default().into_iter();
                     path.push((parent, parents));
                 }
             }
@@ -313,6 +311,19 @@ mod tests {
         let runs = [clean("a", ""), ephemeral("b", "a"), clean("c", "b")];
 
         assert_eq!(with(&runs, &[("b", "a")]).base, [None, Some(0), Some(0)]);
+    }
+
+    #[test]
+    fn the_parents_an_ephemeral_run_recorded_only_count_for_itself() {
+        // Only the ephemeral run knows that `b` leads to `a`.
+        let runs = [
+            clean("a", ""),
+            ephemeral("b", "a"),
+            on("side", "c", "b"),
+            Spec("d", "b", None, true),
+        ];
+
+        assert_eq!(bases(&runs), [None, Some(0), None, None]);
     }
 
     #[test]

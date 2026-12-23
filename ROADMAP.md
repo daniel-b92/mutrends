@@ -346,6 +346,9 @@ archive nor SQLite.
 - [ ] **12. Retire mutants** whose code is gone or changed according to git – *needs 11*
   - A retired mutant can come back: if a revert restores the exact source of a file, `rebuild`
     finds its mutants again.
+  - It takes them from the last processed clean run with that source, which can be one of a pull
+    request. Prefer runs in the history of the base (see the limits in
+    `crates/store/src/lib.rs`).
 
 **D: Follow mutants across files**
 - [ ] **13. Match across files:** pair the mutants left unmatched in files that were renamed,

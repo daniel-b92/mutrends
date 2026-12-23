@@ -41,6 +41,36 @@ fn rebuilds_the_database_from_the_runs_of_several_commits() {
 }
 
 #[test]
+fn keeps_the_database_out_of_git_if_the_archive_was_copied() {
+    let repo = Repo::new(&["src/a.js"]);
+    succeeded(&repo.ingest(&bytes(&report(&["src/a.js"])), &[]));
+    // Copying `.mutrends/archive/` to another work tree leaves this file behind.
+    fs::remove_file(repo.path().join(".mutrends/.gitignore")).unwrap();
+
+    succeeded(&repo.mutrends("", &["rebuild"]));
+
+    assert!(repo.path().join(".mutrends/history.db").exists());
+    assert_eq!(git(repo.path(), &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn a_damaged_repository_does_not_stop_the_rebuild() {
+    let repo = Repo::new(&["src/a.js"]);
+    succeeded(&repo.ingest(&bytes(&report(&["src/a.js"])), &[]));
+    let tree = git(repo.path(), &["rev-parse", "HEAD:src"]);
+    write(repo.path(), "src/notes.txt", "note\n");
+    commit_all(repo.path());
+    succeeded(&repo.ingest(&bytes(&report(&["src/a.js"])), &["--again"]));
+    // The commits and their top directories are still there, but they can't be compared.
+    let object = format!(".git/objects/{}/{}", &tree[..2], &tree[2..]);
+    fs::remove_file(repo.path().join(object)).unwrap();
+
+    let out = succeeded(&repo.mutrends("", &["rebuild"]));
+
+    assert!(out.contains("results:  2, 1 of them"), "{out}");
+}
+
+#[test]
 fn names_ephemeral_runs_and_skipped_files() {
     let repo = Repo::new(&["a.vue", "b.vue", "c.vue", "d.vue", "e.js"]);
     let files = ["a.vue", "b.vue", "c.vue", "d.vue", "e.js"];

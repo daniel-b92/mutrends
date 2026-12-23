@@ -61,7 +61,8 @@ mutrends rebuild
 It creates `.mutrends/history.db`, an SQLite database with the runs, commits, mutants and one
 result per mutant and run. The database is only a cache: run `rebuild` again after new runs, and
 delete it whenever you like. A run continues the history of the nearest earlier commit that has
-one, so runs of pull requests don't disturb the history of `main`.
+one, so runs of pull requests don't disturb the history of `main`, except in rare cases after a
+revert.
 [`crates/store/src/lib.rs`](crates/store/src/lib.rs) describes the rules and their limits. An
 incremental run's reused results are stored like fresh ones for now, so don't read regressions or
 flaky mutants from the database yet.
@@ -85,8 +86,8 @@ Between two commits, a mutant usually keeps its history when:
 - lines are added or removed above it, or its file changes somewhere else,
 - its function is renamed,
 - the commit doesn't change any source code, like a dependency update,
-- its pull request is squashed or rebased, unless `main` changed the same file after the pull
-  request's last run.
+- its pull request is merged, squashed or rebased, unless `main` has a change to the same file
+  that the pull request's last run didn't have.
 
 It loses its history and shows up as a new mutant when:
 

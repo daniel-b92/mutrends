@@ -11,7 +11,9 @@ use mutrends_archive::{Mode, RunMetadata};
 use mutrends_ingest::fingerprint::{Fingerprint, MutantId, fingerprint_file, match_mutants};
 use mutrends_ingest::git::Changes;
 use mutrends_ingest::ingest::repo_path;
-use mutrends_ingest::matching::{After, Before, Mutants, SourceHash, match_files};
+use mutrends_ingest::matching::{
+    After, Before, Mutants, SourceHash, match_files, match_same_source,
+};
 use mutrends_ingest::report::{FileResult, Location, Mutant, MutantStatus, Report};
 
 /// What a run adds to the history.
@@ -269,9 +271,13 @@ impl History {
             return;
         };
         for version in state.versions(engine, &file.path) {
-            // All mutants of the file: `match_mutants` takes a function with none on one side
-            // for one that is gone.
-            let pairs = match_mutants(&version.fingerprints, &file.fingerprints);
+            let pairs = if version.source == file.source {
+                match_same_source(&version.fingerprints, &file.fingerprints)
+            } else {
+                // All mutants of the file: `match_mutants` takes a function with none on one
+                // side for one that is gone.
+                match_mutants(&version.fingerprints, &file.fingerprints)
+            };
             for (mutant, pair) in file.mutants.iter_mut().zip(pairs) {
                 if let Some(position) = pair {
                     take(mutant, version.mutants[position]);

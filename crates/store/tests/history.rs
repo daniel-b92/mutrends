@@ -201,6 +201,24 @@ fn an_ephemeral_run_changes_no_identity_in_a_clean_one() {
 }
 
 #[test]
+fn an_ephemeral_run_does_not_link_clean_ones() {
+    // Without a repository, only the ephemeral run knows that `b` leads to `a`.
+    let source = two();
+    let identities = |with_ephemeral: bool| {
+        let history = History::new();
+        history.add(run("a", ""), &[file("a.js", &source)]);
+        if with_ephemeral {
+            history.add(run("b", "a").dirty(), &[file("a.js", &source)]);
+        }
+        let changed = function("f", &["n();", "a(v > 0);", "b(v > 0);"]);
+        let last = history.add(run("c", "b").branch("side"), &[file("a.js", &changed)]);
+        history.rebuild().identities(last)
+    };
+
+    assert_eq!(identities(true), identities(false));
+}
+
+#[test]
 fn packages_and_engines_do_not_disturb_each_other() {
     let before = two();
     let after = function("f", &["n();", "a(v > 0);", "b(v > 0);"]);

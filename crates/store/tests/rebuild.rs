@@ -109,6 +109,37 @@ fn a_damaged_run_stops_the_rebuild_and_leaves_the_old_database() {
 }
 
 #[test]
+fn files_sqlite_left_next_to_the_old_database_do_not_get_into_the_new_one() {
+    let history = some_history();
+    let expected = history.rebuild().dump();
+    let db = history.db_path();
+    let beside = |suffix: &str| history.dir.path().join(format!("history.db{suffix}"));
+    // What a tool leaves that writes to the database and is killed. Closing the connection would
+    // clean up, so the files are read before.
+    let tool = Connection::open(&db).unwrap();
+    tool.pragma_update(None, "journal_mode", "WAL").unwrap();
+    tool.execute_batch("PRAGMA foreign_keys = OFF; DELETE FROM results; DELETE FROM mutants;")
+        .unwrap();
+    let left = ["", "-wal"].map(|suffix| (beside(suffix), fs::read(beside(suffix)).unwrap()));
+    drop(tool);
+    for (path, content) in left {
+        fs::write(path, content).unwrap();
+    }
+    fs::write(beside("-journal"), "old").unwrap();
+
+    history.try_rebuild().unwrap();
+
+    for suffix in ["-wal", "-shm", "-journal"] {
+        assert!(!beside(suffix).exists(), "{suffix}");
+    }
+    let rebuilt = common::Db {
+        connection: Connection::open(&db).unwrap(),
+        summary: Default::default(),
+    };
+    assert_eq!(rebuilt.dump(), expected);
+}
+
+#[test]
 fn a_report_that_does_not_parse_stops_the_rebuild() {
     let history = History::new();
     history.add_report(run("1", ""), b"not a report");

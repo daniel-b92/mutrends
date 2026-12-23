@@ -10,9 +10,10 @@
 //! one but never is one. Several clean runs of a commit continue each other in the order they
 //! were recorded. Else the base is the last clean run of the nearest earlier commit: the first
 //! parent, or what leads there from it, before the other parents. Parents come from the
-//! repository, or from the run if the repository doesn't have the commit. If there is no such
-//! run, it is the last clean run recorded earlier on the same branch. Runs are processed after
-//! their base, and otherwise in the order they were recorded.
+//! repository, or from the commit's clean runs if the repository doesn't have it. What an
+//! ephemeral run recorded only counts for its own base. If there is no such run, it is the last
+//! clean run recorded earlier on the same branch. Runs are processed after their base, and
+//! otherwise in the order they were recorded.
 //!
 //! **Against the base**, mutants are paired file by file (see [`mutrends_ingest::matching`]). A
 //! run keeps the files of its base that its report doesn't have. In a file that a partial
@@ -21,7 +22,8 @@
 //! **Mutants the base doesn't know** are looked up in other clean runs, first in any that had the
 //! file with the same source, then in the last run of the same branch for another commit. That
 //! finds the mutants of a pull request again after it was squashed or rebased. The base always
-//! comes first, so a pull request can't change the history of a mutant that `main` has.
+//! comes first, so a pull request can't change the history of a mutant that `main` has. It can
+//! change which mutant a revert brings back, see the limitations.
 //!
 //! # Guarantees
 //!
@@ -29,7 +31,10 @@
 //! - Every mutant of every report is in `results`, or counted in `skipped_files`.
 //! - No run has a mutant twice.
 //! - Ephemeral runs don't change which mutants of the clean runs are the same.
-//! - A rebuild that fails or is interrupted leaves the old database as it was.
+//! - A rebuild that fails or is interrupted leaves the old database as it was. The one exception:
+//!   if SQLite left files next to it, such as after a crash of a tool that wrote to it, a rebuild
+//!   that is stopped while it replaces the database can leave none. Those files would damage the
+//!   new one.
 //!
 //! A run that is damaged or can't be read stops the rebuild: a history with a silent gap would be
 //! worse. A single source file that can't be fingerprinted is skipped.
@@ -39,10 +44,15 @@
 //! - `results` has every status as reported, including those an incremental run reused. Don't use
 //!   it to find regressions or flaky mutants until the two are told apart (task 10 of the
 //!   roadmap).
-//! - After a squash merge or rebase, new mutants of a pull request start over on `main` if their
-//!   file was changed on `main` after the pull request's last run, or if its final state has no
-//!   clean run in the archive. Requiring branches to be up to date before merging avoids the
-//!   first.
+//! - After a merge, squash merge or rebase, new mutants of a pull request start over on `main` if
+//!   `main` has a change to their file that the pull request's last run didn't have, or if its
+//!   final state has no clean run in the archive. Requiring branches to be up to date before
+//!   merging avoids the first. For a merge commit, the runs of its second parent could be matched
+//!   too, but only the base is.
+//! - If a revert brings back the exact source of a file, its mutants are those of the last
+//!   processed clean run with that source, even if that run is not in the history of the base. So
+//!   if a pull request had the same source, but came to it in another way, identical mutants can
+//!   get each other's history.
 //! - If a branch name is used again, mutants can take over the history of similar ones in the
 //!   same file on the old branch.
 //! - A run limited to some files or lines but ingested without `--mode diff` counts as full. The
@@ -143,6 +153,9 @@ pub struct Skipped {
 ///
 /// `commits` is the repository of the runs. Without it, or for commits it doesn't have, the runs'
 /// own records of their parents are used, which skip no commits without a run.
+///
+/// For the archive of a work tree, it also calls [`Archive::keep_out_of_git`], since the database
+/// is usually next to it.
 pub fn rebuild(
     archive: &Archive,
     commits: Option<&Commits>,
@@ -186,6 +199,7 @@ pub fn rebuild(
         path: db.to_path_buf(),
         source,
     };
+    archive.keep_out_of_git()?;
     fs::create_dir_all(dir).map_err(io)?;
     let temp = temp_file(dir).map_err(io)?;
 
@@ -218,11 +232,36 @@ pub fn rebuild(
     connection.close().map_err(|(_, source)| database(source))?;
 
     temp.as_file().sync_all().map_err(io)?;
+    remove_side_files(db).map_err(io)?;
     temp.persist(db).map_err(|e| io(e.error))?;
     // Makes the new name survive a power failure. The database is in place even if this fails.
     #[cfg(unix)]
     let _ = File::open(dir).and_then(|dir| dir.sync_all());
     Ok(summary)
+}
+
+/// Removes the files that SQLite left next to the old database, if there are any: it would apply
+/// them to the new one. The old database goes first, since it can be damaged without them.
+fn remove_side_files(db: &Path) -> io::Result<()> {
+    let mut left = Vec::new();
+    for suffix in ["-journal", "-wal", "-shm"] {
+        let mut path = db.as_os_str().to_owned();
+        path.push(suffix);
+        let path = PathBuf::from(path);
+        if path.try_exists()? {
+            left.push(path);
+        }
+    }
+    if left.is_empty() {
+        return Ok(());
+    }
+    for path in std::iter::once(db).chain(left.iter().map(PathBuf::as_path)) {
+        match fs::remove_file(path) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// Places every run of the archive in the history and writes it.
@@ -244,7 +283,11 @@ fn fill(
             source,
         })?;
         let changes = match (commits, base) {
-            (Some(commits), Some(base)) => commits.changes(&runs[base].commit, &runs[i].commit)?,
+            // The histories don't need the changes, so a damaged or partial clone that can't
+            // compare the commits is like one that doesn't have them.
+            (Some(commits), Some(base)) => commits
+                .changes(&runs[base].commit, &runs[i].commit)
+                .unwrap_or(None),
             _ => None,
         };
         let placed = history.add(i, base, &run.metadata, report, changes.as_ref());
@@ -272,12 +315,6 @@ impl From<RebuildError> for FillError {
 
 impl From<ArchiveError> for FillError {
     fn from(error: ArchiveError) -> Self {
-        RebuildError::from(error).into()
-    }
-}
-
-impl From<GitError> for FillError {
-    fn from(error: GitError) -> Self {
         RebuildError::from(error).into()
     }
 }

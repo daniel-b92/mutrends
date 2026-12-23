@@ -92,6 +92,21 @@ pub fn match_files<'a>(
         .collect()
 }
 
+/// For each mutant of `after`, the position of its partner in `before`, if both are mutants of the
+/// same source. Unlike [`match_mutants`], it can tell identical mutants apart if a partial report
+/// has only some of them.
+pub fn match_same_source(before: &[Fingerprint], after: &[Fingerprint]) -> Vec<Option<usize>> {
+    let ids: HashMap<_, _> = before
+        .iter()
+        .enumerate()
+        .map(|(position, fingerprint)| (fingerprint.id, position))
+        .collect();
+    after
+        .iter()
+        .map(|fingerprint| ids.get(&fingerprint.id).copied())
+        .collect()
+}
+
 /// For each mutant of `after`, the version and position of its partner.
 fn match_file(versions: &[Mutants], after: &Mutants) -> Vec<Option<(usize, usize)>> {
     let mut found = vec![None; after.fingerprints.len()];
@@ -99,14 +114,9 @@ fn match_file(versions: &[Mutants], after: &Mutants) -> Vec<Option<(usize, usize
         .iter()
         .position(|version| version.source == after.source);
     if let Some(v) = same_source {
-        let ids: HashMap<_, _> = versions[v]
-            .fingerprints
-            .iter()
-            .enumerate()
-            .map(|(position, fingerprint)| (fingerprint.id, position))
-            .collect();
-        for (found, fingerprint) in found.iter_mut().zip(after.fingerprints) {
-            *found = ids.get(&fingerprint.id).map(|&position| (v, position));
+        let pairs = match_same_source(versions[v].fingerprints, after.fingerprints);
+        for (found, position) in found.iter_mut().zip(pairs) {
+            *found = position.map(|position| (v, position));
         }
     }
     for (v, version) in versions.iter().enumerate() {

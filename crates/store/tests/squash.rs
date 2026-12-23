@@ -1,5 +1,5 @@
-//! Histories after squash merges, rebases and reverts, where the commits of the runs don't lead
-//! to each other.
+//! Histories after merges, squash merges, rebases and reverts, where a run's base doesn't have all
+//! of its mutants.
 
 mod common;
 
@@ -100,6 +100,56 @@ fn pushes_that_share_only_main_keep_the_identity_of_new_mutants() {
 }
 
 #[test]
+fn partial_pushes_of_the_same_source_do_not_mix_up_identical_mutants() {
+    let main = function("f", &[]);
+    // Both lines read the same, so the results are told apart by their line.
+    let pr = function("f", &["if (v > 0) { a(); }", "if (v > 0) { a(); }"]);
+    let all = common::report(&[file("a.js", &pr)]);
+    let only = |mutant: usize| {
+        let mut report = all.clone();
+        let mutants = report["files"]["a.js"]["mutants"].as_array_mut().unwrap();
+        *mutants = vec![mutants[mutant].clone()];
+        report.to_string()
+    };
+    let history = History::new();
+    history.add(run("m0", ""), &[file("a.js", &main)]);
+    let push = |commit, parents| run(commit, parents).branch("side");
+    history.add_report(push("x1", "m0 p1").diff(), only(0).as_bytes());
+    history.add_report(push("x2", "m0 p2").diff(), only(1).as_bytes());
+    history.add(push("x3", "m0 p3"), &[file("a.js", &pr)]);
+
+    let db = history.rebuild();
+
+    let line = |run, line| db.results(run)[&("a.js".to_string(), line)];
+    assert_ne!(line(1, 2), line(2, 3));
+    assert_eq!(line(3, 2), line(1, 2));
+    assert_eq!(line(3, 3), line(2, 3));
+}
+
+#[test]
+fn a_merge_commit_keeps_new_mutants_only_if_main_did_not_change_the_file() {
+    // Known limitation: the run of the second parent is only found by its source.
+    let (main, pr) = (main_source(), pr_source());
+    let moved_on = function("f", &["a(v > 0);", "n();"]);
+    let both = function("f", &["a(v > 0);", "p(v > 0);", "n();"]);
+    for (on_main, merged, kept) in [(&main, &pr, true), (&moved_on, &both, false)] {
+        let history = History::new();
+        history.add(run("m0", ""), &[file("a.js", &main)]);
+        history.add(run("p", "m0").branch("side"), &[file("a.js", &pr)]);
+        history.add(run("m1", "m0"), &[file("a.js", on_main)]);
+        history.add(run("merge", "m1 p"), &[file("a.js", merged)]);
+
+        let db = history.rebuild();
+
+        let in_pr = db.mutants(1, "a.js", &pr);
+        let results = db.mutants(3, "a.js", merged);
+        assert_eq!(results["a(v > 0);"], in_pr["a(v > 0);"]);
+        assert_eq!(results["p(v > 0);"] == in_pr["p(v > 0);"], kept);
+        assert_eq!(db.is_new(3, results["p(v > 0);"]), !kept);
+    }
+}
+
+#[test]
 fn pushes_of_two_packages_keep_the_identity_of_new_mutants() {
     let (main, pr) = (main_source(), pr_source());
     let pushed_again = function("f", &["a(v > 0);", "p(v > 0);", "n();"]);
@@ -196,4 +246,38 @@ fn a_reverted_deletion_brings_the_old_identities_back() {
     let db = history.rebuild();
 
     assert_eq!(db.results(2), db.results(0));
+}
+
+#[test]
+fn a_pull_request_can_change_which_identical_mutant_a_revert_brings_back() {
+    // Known limitation: of the runs with the same source, the one processed last counts, even if
+    // it is not in the history of the base.
+    let (x, y) = ("x(v > 0);", "y(v > 0);");
+    let both = function("f", &[x, y]);
+    let second = function("f", &[y]);
+    // Step by step, this is the second mutant. In one step from `both`, it is the first.
+    let edited = function("f", &[x]);
+    let none = function("f", &[]);
+    for with_pull_request in [false, true] {
+        let history = History::new();
+        history.add(run("m1", ""), &[file("a.js", &both)]);
+        history.add(run("m2", "m1"), &[file("a.js", &second)]);
+        history.add(run("m3", "m2"), &[file("a.js", &edited)]);
+        if with_pull_request {
+            history.add(run("p", "m1").branch("side"), &[file("a.js", &edited)]);
+        }
+        history.add(run("m4", "m3"), &[file("a.js", &none)]);
+        let reverted = history.add(run("m5", "m4"), &[file("a.js", &edited)]);
+
+        let db = history.rebuild();
+
+        let first = db.mutants(0, "a.js", &both);
+        assert_eq!(db.mutants(2, "a.js", &edited)[x], first[y]);
+        let expected = if with_pull_request {
+            first[x]
+        } else {
+            first[y]
+        };
+        assert_eq!(db.mutants(reverted, "a.js", &edited)[x], expected);
+    }
 }

@@ -207,8 +207,7 @@ impl Archive {
     /// The default archive of the work tree with the top directory `root`:
     /// `.mutrends/archive/`.
     ///
-    /// The first append also writes a `.mutrends/.gitignore` that ignores everything in
-    /// `.mutrends/`, unless there is one already.
+    /// The first append also calls [`Archive::keep_out_of_git`].
     pub fn in_work_tree(root: &Path) -> Self {
         let mutrends = root.join(".mutrends");
         Self {
@@ -343,6 +342,16 @@ impl Archive {
             path: self.dir.clone(),
             source,
         })?;
+        self.keep_out_of_git()
+    }
+
+    /// Writes a `.mutrends/.gitignore` that ignores everything in `.mutrends/`, unless there is
+    /// one already. That directory must exist. Does nothing for an archive that was opened with
+    /// [`Archive::new`].
+    ///
+    /// Call it before writing another file to `.mutrends/`: an archive that was copied from
+    /// another work tree can have runs, but no `.gitignore`.
+    pub fn keep_out_of_git(&self) -> Result<(), ArchiveError> {
         let Some(ignored) = &self.ignored else {
             return Ok(());
         };

@@ -4,6 +4,7 @@
 //! places, and on the files of the real StrykerJS reports in `fixtures/stryker-sample`.
 //! Each guarantee is one `check_*` function, and both kinds of input run through all of them.
 
+use std::collections::{BTreeMap, HashSet};
 use std::num::NonZeroU32;
 use std::ops::Range;
 use std::path::Path;
@@ -15,7 +16,7 @@ use serde_json::json;
 
 use mutrends_ingest::fingerprint::{Fingerprint, MutantId, fingerprint_file, match_mutants};
 use mutrends_ingest::locate::{MutatedNode, SourceFile};
-use mutrends_ingest::matching::match_same_source;
+use mutrends_ingest::matching::{Mutants, SourceHash, match_files, match_same_source};
 use mutrends_ingest::report::{FileResult, Location, Mutant, Position, Report};
 
 // --- Generated files ---------------------------------------------------------------------
@@ -437,12 +438,98 @@ fn check_same_source(
     Ok(())
 }
 
+/// Must hold, see `mutrends_ingest::matching`: however the old mutants are spread over versions of the file, as partial runs leave
+/// them, a mutant only pairs with one of another function if the tokens around the two are the
+/// same, if such a pair ties the two functions together, or if the old function is gone and the
+/// other one is new. `versions` has the version of each old mutant, repeated as needed.
+fn check_versions(
+    path: &str,
+    file: &FileResult,
+    new_source: &str,
+    versions: &[usize],
+) -> Result<(), TestCaseError> {
+    let mut after = file_result(path, new_source, &[]);
+    with_mutants_in(path, file, &mut after, 0..new_source.len());
+    let (old, new) = (fingerprints(path, file), fingerprints(path, &after));
+
+    let mut members = vec![Vec::new(); versions.iter().max().unwrap() + 1];
+    for i in 0..old.len() {
+        members[versions[i % versions.len()]].push(i);
+    }
+    let spread: Vec<Vec<Fingerprint>> = members
+        .iter()
+        .map(|members| members.iter().map(|&i| old[i]).collect())
+        .collect();
+    let before = spread
+        .iter()
+        .enumerate()
+        .map(|(v, fingerprints)| Mutants {
+            // Only has to differ from version to version and from the new source.
+            source: SourceHash::of(&format!("version {v}")),
+            fingerprints,
+        })
+        .collect();
+    let report = Mutants {
+        source: SourceHash::of(new_source),
+        fingerprints: &new,
+    };
+    let matches = match_files(
+        &BTreeMap::from([(path, before)]),
+        &BTreeMap::from([(path, report)]),
+        None,
+    );
+
+    // The function of each mutant and the tokens around it.
+    let places = |file: &FileResult| -> Vec<(Option<String>, [Vec<String>; 2])> {
+        let source = SourceFile::parse(path, &file.source).unwrap();
+        let mutants = file.mutants.iter();
+        mutants
+            .map(|mutant| {
+                let node = source.locate(mutant.location).unwrap();
+                let tokens = source.tokens_around(node.range, 4);
+                let tokens = tokens.map(|side| side.into_iter().map(str::to_string).collect());
+                (node.function.map(|name| name.to_string()), tokens)
+            })
+            .collect()
+    };
+    let (old_places, new_places) = (places(file), places(&after));
+    let old_functions: HashSet<_> = old_places.iter().map(|(function, _)| function).collect();
+    let new_functions: HashSet<_> = new_places.iter().map(|(function, _)| function).collect();
+    let pairs: Vec<_> = matches[path]
+        .iter()
+        .enumerate()
+        .filter_map(|(a, partner)| {
+            let partner = (*partner)?;
+            let b = members[partner.version][partner.position];
+            Some((&old_places[b], &new_places[a]))
+        })
+        .collect();
+    let tied: HashSet<_> = pairs
+        .iter()
+        .filter(|(b, a)| b.1 == a.1)
+        .map(|(b, a)| (&b.0, &a.0))
+        .collect();
+    for (b, a) in &pairs {
+        prop_assert!(
+            b.0 == a.0
+                || tied.contains(&(&b.0, &a.0))
+                || (!new_functions.contains(&b.0) && !old_functions.contains(&a.0)),
+            "a mutant of {:?} took over one of {:?}",
+            a.0,
+            b.0
+        );
+    }
+    Ok(())
+}
+
 /// Must hold: a new function between two others, or at the start or the end of the file,
 /// changes no other mutant's `id`, also if it has mutants like theirs.
 ///
-/// Best effort, checked if `matches`: the mutants match. If the new function has no mutants,
-/// this holds. With `new_mutants` it can fail, see the known limitations of `match_mutants`:
-/// outside functions, the tokens around a mutant can be those of the function next to it.
+/// Best effort, checked if `matches`: the mutants match, unless the new function gives one of them
+/// the tokens around it that an identical one had before. Then these and those identical to them
+/// can be mixed up. With `new_mutants` it can fail for others too. Both are known limitations of
+/// `match_mutants`: outside functions, the tokens around a mutant can be those of the function
+/// next to it.
 fn check_new_function(
     path: &str,
     file: &FileResult,
@@ -480,6 +567,18 @@ fn check_new_function(
     if new_mutants {
         with_mutants_in(path, file, &mut after, start..start + NEW.len());
     }
+    let around = |file: &FileResult| -> Vec<[Vec<String>; 2]> {
+        let source = SourceFile::parse(path, &file.source).unwrap();
+        let mutants = file.mutants.iter();
+        mutants
+            .map(|mutant| {
+                let range = source.locate(mutant.location).unwrap().range;
+                let tokens = source.tokens_around(range, 4);
+                tokens.map(|side| side.into_iter().map(str::to_string).collect())
+            })
+            .collect()
+    };
+    let (around_before, around_after) = (around(file), around(&after));
     let before = fingerprints(path, file);
     let after = fingerprints(path, &after);
     let ids = |f: &[Fingerprint]| f.iter().map(|f| f.id).collect::<Vec<_>>();
@@ -490,9 +589,24 @@ fn check_new_function(
         line + 1
     );
     if matches {
-        let mut expected: Vec<_> = (0..before.len()).map(Some).collect();
-        expected.resize(after.len(), None);
-        prop_assert_eq!(match_mutants(&before, &after), expected);
+        // The keys of the mutants whose tokens changed to those an identical one had.
+        let mixed_up: HashSet<MutantId> = (0..before.len())
+            .filter(|&j| around_after[j] != around_before[j])
+            .filter(|&j| {
+                (0..before.len()).any(|i| {
+                    i != j
+                        && before[i].fuzzy_key == before[j].fuzzy_key
+                        && around_before[i] == around_after[j]
+                })
+            })
+            .map(|j| before[j].fuzzy_key)
+            .collect();
+        for (a, found) in match_mutants(&before, &after).into_iter().enumerate() {
+            if !mixed_up.contains(&after[a].fuzzy_key) {
+                let expected = (a < before.len()).then_some(a);
+                prop_assert_eq!(found, expected, "match of mutant {}", a);
+            }
+        }
     }
     Ok(())
 }
@@ -671,6 +785,14 @@ proptest! {
             mutant.location.end = mutant.location.start;
         }
         check_same_source(&path, &file, seed | 1, &keep)?;
+    }
+
+    #[test]
+    fn mutants_of_several_versions_stay_out_of_unrelated_functions(
+        (path, file) in generated(), new_source in source(),
+        versions in prop::collection::vec(0..3usize, 1..8),
+    ) {
+        check_versions(&path, &file, &new_source, &versions)?;
     }
 
     #[test]

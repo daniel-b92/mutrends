@@ -154,6 +154,36 @@ fn a_report_that_does_not_parse_stops_the_rebuild() {
 }
 
 #[test]
+fn parents_that_form_a_cycle_stop_the_rebuild_and_leave_the_old_database() {
+    let source = function("f", &["a(v > 0);"]);
+    // Each run with its parent. The last run continues none of the others by its commit, so its
+    // branch is looked at.
+    for (runs, in_cycle) in [
+        (&[("a", "b"), ("b", "a")][..], &[0, 1][..]),
+        (&[("a", "a")], &[0]),
+        (&[("r", ""), ("a", "b"), ("b", "a"), ("c", "?")], &[1, 2]),
+        (&[("a", "b"), ("b", "a"), ("c", "b")], &[0, 1]),
+    ] {
+        let history = History::new();
+        fs::write(history.db_path(), "old").unwrap();
+        for (commit, parent) in runs {
+            history.add(run(commit, parent), &[file("a.js", &source)]);
+        }
+
+        let error = history.try_rebuild().unwrap_err();
+
+        assert!(matches!(error, RebuildError::Cycle { .. }), "{error}");
+        let message = error.to_string();
+        for (i, id) in history.archive.runs().unwrap().iter().enumerate() {
+            let named = message.contains(path(&history.archive.path(id)));
+            assert_eq!(named, in_cycle.contains(&i), "{runs:?}: {message}");
+        }
+        assert_eq!(fs::read(history.db_path()).unwrap(), b"old");
+        assert_eq!(temporary_files(history.dir.path()), 0);
+    }
+}
+
+#[test]
 fn an_archive_without_runs_is_an_error_and_leaves_the_database_alone() {
     let history = History::new();
     fs::write(history.db_path(), "old").unwrap();

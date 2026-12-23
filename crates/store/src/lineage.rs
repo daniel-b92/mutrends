@@ -27,6 +27,11 @@ pub(crate) struct Lineage {
     pub order: Vec<usize>,
 }
 
+/// Runs that each continue the next one, and the last one the first. Only damaged metadata or a
+/// damaged repository can say that, since a commit can't be its own ancestor.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Cycle(pub Vec<usize>);
+
 /// The base and the order of `runs`, which are in the order they were recorded in.
 ///
 /// `repository` gives the parents of a commit, or `None` if it doesn't have it or can't read it.
@@ -35,7 +40,7 @@ pub(crate) struct Lineage {
 pub(crate) fn lineage(
     runs: &[Node],
     repository: impl FnMut(&str) -> Option<Vec<String>>,
-) -> Lineage {
+) -> Result<Lineage, Cycle> {
     let mut history = Commits {
         repository,
         recorded: HashMap::new(),
@@ -64,6 +69,11 @@ pub(crate) fn lineage(
         });
     }
 
+    // Before anything follows the bases: it would not end in a cycle.
+    if let Some(cycle) = cycle(&base) {
+        return Err(cycle);
+    }
+
     // Without an earlier commit that has a run, the branch has to do.
     let mut last_on_branch: HashMap<&str, usize> = HashMap::new();
     for (i, run) in runs.iter().enumerate() {
@@ -82,10 +92,32 @@ pub(crate) fn lineage(
     }
 
     let order = order(&base);
-    Lineage { base, order }
+    Ok(Lineage { base, order })
 }
 
-/// Whether the history of `run` goes back to `other`.
+/// The first cycle in `base`, if there is one.
+fn cycle(base: &[Option<usize>]) -> Option<Cycle> {
+    // The run whose history was followed when each run was reached first.
+    let mut reached_from = vec![None; base.len()];
+    for start in 0..base.len() {
+        let mut next = Some(start);
+        while let Some(run) = next {
+            match reached_from[run] {
+                None => reached_from[run] = Some(start),
+                Some(from) if from == start => {
+                    let rest = std::iter::successors(base[run], |&run| base[run]);
+                    let rest = rest.take_while(|&other| other != run);
+                    return Some(Cycle(std::iter::once(run).chain(rest).collect()));
+                }
+                Some(_) => break,
+            }
+            next = base[run];
+        }
+    }
+    None
+}
+
+/// Whether the history of `run` goes back to `other`. `base` must have no cycle.
 fn continues(base: &[Option<usize>], run: usize, other: usize) -> bool {
     std::iter::successors(Some(run), |&run| base[run]).any(|run| run == other)
 }
@@ -206,7 +238,7 @@ mod tests {
     }
 
     /// The lineage of `runs` with a repository that has the commits of `repository`.
-    fn with(runs: &[Spec], repository: &[(&str, &str)]) -> Lineage {
+    fn try_with(runs: &[Spec], repository: &[(&str, &str)]) -> Result<Lineage, Cycle> {
         let parents: Vec<Vec<String>> = runs.iter().map(|run| split(run.1)).collect();
         let nodes: Vec<Node> = runs
             .iter()
@@ -224,6 +256,10 @@ mod tests {
                 .find(|(c, _)| *c == commit)
                 .map(|(_, parents)| split(parents))
         })
+    }
+
+    fn with(runs: &[Spec], repository: &[(&str, &str)]) -> Lineage {
+        try_with(runs, repository).unwrap()
     }
 
     fn bases(runs: &[Spec]) -> Vec<Option<usize>> {
@@ -369,6 +405,27 @@ mod tests {
     }
 
     #[test]
+    fn runs_that_continue_each_other_in_a_cycle_are_an_error() {
+        // `r` continues nothing, `d` leads into the cycle, and `e` has only its branch.
+        let runs = [
+            clean("r", ""),
+            clean("d", "c"),
+            clean("a", "c"),
+            clean("b", "a"),
+            clean("c", "b"),
+            clean("e", "?"),
+        ];
+        assert_eq!(try_with(&runs, &[]).unwrap_err(), Cycle(vec![4, 3, 2]));
+
+        // Also if only the repository says so, or a commit is its own parent.
+        let runs = [clean("a", ""), clean("b", "a")];
+        let error = try_with(&runs, &[("a", "x"), ("x", "b")]).unwrap_err();
+        assert_eq!(error, Cycle(vec![0, 1]));
+        let error = try_with(&[clean("a", "a")], &[]).unwrap_err();
+        assert_eq!(error, Cycle(vec![0]));
+    }
+
+    #[test]
     fn a_long_history_does_not_overflow() {
         let mut calls = 0;
         let parents = split("99999");
@@ -383,7 +440,8 @@ mod tests {
             calls += 1;
             let commit: u32 = commit.parse().unwrap();
             Some(commit.checked_sub(1).iter().map(u32::to_string).collect())
-        });
+        })
+        .unwrap();
 
         assert_eq!(found.base, [None]);
         assert_eq!(calls, 100_001);

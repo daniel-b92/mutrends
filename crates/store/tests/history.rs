@@ -169,6 +169,46 @@ fn several_partial_runs_of_changed_code_add_up() {
 }
 
 #[test]
+fn a_function_whose_mutants_are_in_another_version_is_not_new() {
+    // `f` loses its mutant while `h` gets a new one. If the run before is a diff run that only has
+    // `h`, the base has the mutants of the two functions in different versions.
+    let first = function("f", &["p();", "if (v > 0) { a(); }"]) + &function("h", &["w(v > 0, 1);"]);
+    let second =
+        function("f", &["p();", "if (v > 0) { a(); }"]) + &function("h", &["w(v > 0, 1);", "q();"]);
+    let third = function("f", &["p();"])
+        + &function(
+            "h",
+            &["w(v > 0, 1);", "q();", "z();", "if (v > 0) { b(); }"],
+        );
+    for diff in [false, true] {
+        // The last run finds the others through its base, or through its branch.
+        for (branch, parent) in [("main", "2"), ("side", "m")] {
+            let history = History::new();
+            history.add(run("m", ""), &[file("a.js", "const x = 1;\n")]);
+            history.add(run("1", "m").branch(branch), &[file("a.js", &first)]);
+            if diff {
+                history.add(
+                    run("2", "1").branch(branch).diff(),
+                    &[some("a.js", &second, &["w(v > 0, 1);"])],
+                );
+            } else {
+                history.add(run("2", "1").branch(branch), &[file("a.js", &second)]);
+            }
+            history.add(run("3", parent).branch(branch), &[file("a.js", &third)]);
+
+            let db = history.rebuild();
+
+            let case = format!("diff: {diff}, branch: {branch}");
+            let old = db.mutants(1, "a.js", &first);
+            let new = db.mutants(3, "a.js", &third);
+            assert_eq!(new["w(v > 0, 1);"], old["w(v > 0, 1);"], "{case}");
+            assert!(db.is_new(3, new["if (v > 0) { b(); }"]), "{case}");
+            assert_eq!(db.summary.mutants, 3, "{case}");
+        }
+    }
+}
+
+#[test]
 fn a_new_mutant_of_a_partial_run_can_take_the_history_of_an_identical_one() {
     // Known limitation: the diff run tests only the new call, and nothing says that the old one
     // next to it is still there. The next full run doesn't set it right: the history stays with

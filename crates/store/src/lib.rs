@@ -37,7 +37,7 @@
 //!   new one.
 //!
 //! A run that is damaged or can't be read stops the rebuild: a history with a silent gap would be
-//! worse. A single source file that can't be fingerprinted is skipped.
+//! worse. So do runs whose commits are their own ancestors, according to their parents. A single source file that can't be fingerprinted is skipped.
 //!
 //! # Known limitations
 //!
@@ -86,7 +86,7 @@ use mutrends_ingest::report::{MutantStatus, Report, ReportError};
 use rusqlite::{Connection, Transaction, params};
 
 use crate::history::{History, Placed};
-use crate::lineage::{Lineage, Node, lineage};
+use crate::lineage::{Cycle, Lineage, Node, lineage};
 
 /// The version of the database. Raise it whenever the schema, the matching or the fingerprints
 /// change, so that readers can ask for a rebuild.
@@ -106,6 +106,13 @@ pub enum RebuildError {
     Archive(#[from] ArchiveError),
     #[error("{}: {source}", path.display())]
     Report { path: PathBuf, source: ReportError },
+    /// The runs whose commits would be their own ancestors.
+    #[error(
+        "these runs continue each other in a circle, so the parents of their commits are \
+         damaged, in the runs or in the repository: {}",
+        list(runs)
+    )]
+    Cycle { runs: Vec<PathBuf> },
     #[error("writing {} failed: {source}", path.display())]
     Database {
         path: PathBuf,
@@ -115,6 +122,11 @@ pub enum RebuildError {
     Io { path: PathBuf, source: io::Error },
     #[error("writing {} failed: its references are inconsistent", path.display())]
     Inconsistent { path: PathBuf },
+}
+
+fn list(paths: &[PathBuf]) -> String {
+    let paths: Vec<_> = paths.iter().map(|p| p.display().to_string()).collect();
+    paths.join(", ")
 }
 
 /// What a rebuild put into the database.
@@ -195,7 +207,10 @@ pub fn rebuild(
             unreadable.insert(commit.to_string(), error.to_string());
             None
         })
-    });
+    })
+    .map_err(|Cycle(runs)| RebuildError::Cycle {
+        runs: runs.iter().map(|&run| archive.path(&ids[run])).collect(),
+    })?;
 
     // The new database is written next to the old one and then takes its name, so that nothing
     // ever writes to the old one.

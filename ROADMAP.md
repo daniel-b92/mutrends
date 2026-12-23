@@ -233,6 +233,9 @@ archive nor SQLite.
     - The same goes for deleted code: if one of two identical mutants in a function is deleted
       and the code next to the other one changes, the one that stays can take over the deleted
       one's history. Found in task 5.
+    - A new function without mutants can mix up identical mutants outside functions: inserted
+      between two of them, it can give the second one the tokens around it that the first one
+      had. Found by the property tests.
     - Moved code loses its history if the code around it changed and the old function still
       exists.
     - In partial reports, the last matching step takes a function that the report leaves out

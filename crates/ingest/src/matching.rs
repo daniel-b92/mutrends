@@ -14,17 +14,21 @@
 //!
 //! 1. A version with the same source (LF and CRLF count as the same) comes first: its mutants
 //!    pair by their [`same_source_key`](Fingerprint::same_source_key), which only holds for the
-//!    same source. [`match_mutants`] would pair the second of two identical mutants with the
+//!    same source. [`match_some_mutants`] would pair the second of two identical mutants with the
 //!    first if a partial report only has the second. The `id` would do the same to mutants
 //!    without text. The limits of the key are in the docs of [`crate::fingerprint`].
-//! 2. The other versions are matched with [`match_mutants`], newest first, each with the mutants
-//!    that are still without a partner.
+//! 2. The other versions are matched with [`match_some_mutants`], newest first, each with the
+//!    mutants that are still without a partner. A function only counts as new if no version has
+//!    it, and as gone if the whole report doesn't: otherwise, a new mutant could take over the
+//!    history of a deleted one in an unrelated function. The price is that in a function that was
+//!    renamed since an older version, mutants can start over if a newer version already has the
+//!    new name and the code around them changed.
 
 use std::collections::{BTreeMap, HashMap};
 
 use sha2::{Digest, Sha256};
 
-use crate::fingerprint::{Fingerprint, match_mutants};
+use crate::fingerprint::{Fingerprint, Functions, match_some_mutants};
 use crate::git::Changes;
 
 /// A file's source, as far as matching is concerned: CRLF and LF are the same.
@@ -94,7 +98,7 @@ pub fn match_files<'a>(
 }
 
 /// For each mutant of `after`, the position of its partner in `before`, if both are mutants of the
-/// same source. Unlike [`match_mutants`], it can tell identical mutants apart if a partial report
+/// same source. Unlike [`match_some_mutants`], it can tell identical mutants apart if a partial report
 /// has only some of them.
 pub fn match_same_source(before: &[Fingerprint], after: &[Fingerprint]) -> Vec<Option<usize>> {
     let positions: HashMap<_, _> = before
@@ -120,6 +124,10 @@ fn match_file(versions: &[Mutants], after: &Mutants) -> Vec<Option<(usize, usize
             *found = position.map(|position| (v, position));
         }
     }
+    let functions = Functions::of(
+        versions.iter().flat_map(|version| version.fingerprints),
+        after.fingerprints,
+    );
     for (v, version) in versions.iter().enumerate() {
         if Some(v) == same_source {
             continue;
@@ -129,7 +137,7 @@ fn match_file(versions: &[Mutants], after: &Mutants) -> Vec<Option<(usize, usize
             break;
         }
         let fingerprints: Vec<Fingerprint> = rest.iter().map(|&a| after.fingerprints[a]).collect();
-        let pairs = match_mutants(version.fingerprints, &fingerprints);
+        let pairs = match_some_mutants(version.fingerprints, &fingerprints, &functions);
         for (a, position) in rest.into_iter().zip(pairs) {
             found[a] = position.map(|position| (v, position));
         }

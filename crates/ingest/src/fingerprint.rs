@@ -87,6 +87,10 @@
 //!   history, and its own old version is taken for removed. In the stability test, deleting
 //!   the first of two `xs?.map((x) => x.p) ?? []` in a function and editing the arguments next
 //!   to the second one did that.
+//! - A new function without mutants can also mix up identical mutants outside functions. If it is
+//!   inserted between two of them, the second one can get the tokens around it that the first
+//!   one had, such as the `}` of another function before it. Then it takes over the first one's
+//!   history, and the first one can start over.
 //! - Mutants without text have no places to count. They are numbered by their offset among the
 //!   report's mutants without text that match them in every other field, so a partial report
 //!   can change their IDs. Their `same_source_key` has the offset instead.
@@ -355,7 +359,8 @@ fn similarity(before: &Fingerprint, after: &Fingerprint) -> u32 {
 /// to go by: a deleted mutant does not pass its history to a new one in an unrelated function.
 /// If there is nothing else, such as for identical functions, mutants pair
 /// in source order. Step 5 knows functions only by their mutants, so for partial reports it
-/// takes a function that the report of `after` leaves out for one that is gone.
+/// takes a function that the report of `after` leaves out for one that is gone. If the caller
+/// has more mutants of the file than it wants to pair, [`match_some_mutants`] avoids that.
 ///
 /// Steps 1 and 3 do not know which code is new. If code inserted next to a mutant has an
 /// identical mutant whose tokens around it are as close to the old ones, the new mutant can win
@@ -366,6 +371,37 @@ fn similarity(before: &Fingerprint, after: &Fingerprint) -> u32 {
 /// The history has to follow these pairs, not the `id`: after an identical place was inserted
 /// above a mutant, the new mutant has the `id` that the old one had.
 pub fn match_mutants(before: &[Fingerprint], after: &[Fingerprint]) -> Vec<Option<usize>> {
+    match_some_mutants(before, after, &Functions::of(before, after))
+}
+
+/// The functions that have mutants before and after, for [`match_some_mutants`].
+#[derive(Debug, Clone)]
+pub struct Functions {
+    before: HashSet<u64>,
+    after: HashSet<u64>,
+}
+
+impl Functions {
+    /// The functions of all mutants that are known of the file before and after.
+    pub fn of<'a>(
+        before: impl IntoIterator<Item = &'a Fingerprint>,
+        after: impl IntoIterator<Item = &'a Fingerprint>,
+    ) -> Self {
+        Self {
+            before: before.into_iter().map(|f| f.function).collect(),
+            after: after.into_iter().map(|f| f.function).collect(),
+        }
+    }
+}
+
+/// [`match_mutants`] for only some of the mutants of a file. `functions` are those of all of its
+/// mutants, so that step 5 does not take a function whose mutants are left out here for one that
+/// is gone or new.
+pub fn match_some_mutants(
+    before: &[Fingerprint],
+    after: &[Fingerprint],
+    functions: &Functions,
+) -> Vec<Option<usize>> {
     let mut pairs = Pairs {
         before,
         after,
@@ -421,20 +457,16 @@ pub fn match_mutants(before: &[Fingerprint], after: &[Fingerprint]) -> Vec<Optio
         .collect();
     pairs.pair_left_overs(|b, a| renamed.contains(&(b.function, a.function)));
 
-    let functions = |fingerprints: &[Fingerprint]| -> HashSet<u64> {
-        fingerprints.iter().map(|f| f.function).collect()
-    };
-    let (before_functions, after_functions) = (functions(before), functions(after));
     pairs.pair_left_overs(|b, a| {
-        !after_functions.contains(&b.function)
-            && !before_functions.contains(&a.function)
+        !functions.after.contains(&b.function)
+            && !functions.before.contains(&a.function)
             && similarity(b, a) >= CONTEXT_TOKENS as u32
     });
 
     pairs.matches
 }
 
-/// The pairs [`match_mutants`] has found so far.
+/// The pairs [`match_some_mutants`] has found so far.
 struct Pairs<'a> {
     before: &'a [Fingerprint],
     after: &'a [Fingerprint],
@@ -1381,6 +1413,24 @@ mod tests {
         assert_eq!(match_mutants(&before, &after), [Some(0), Some(1)]);
         // Without `v > 0`, nothing ties the two functions together.
         assert_eq!(match_mutants(&before[1..], &after[1..]), [None]);
+    }
+
+    #[test]
+    fn a_new_function_without_mutants_can_shift_identical_mutants_outside_functions() {
+        // Known limitation: the new function ends like the class, so the second call now has the
+        // tokens around it that the first one had.
+        let two = [("a + b", "a - b"), ("a + b", "a - b")];
+        let class = "class G { f(v) { } }\n";
+        let calls = "h(a + b);\nh(a + b);\nh(a + b);\n";
+        let before = fingerprints("a.js", &format!("{class}{calls}"), &two);
+        let source = format!(
+            "{class}{}",
+            calls.replacen('\n', "\nfunction n() { { } }\n", 1)
+        );
+        let after = fingerprints("a.js", &source, &two);
+
+        assert_eq!(after[1].context, before[0].context);
+        assert_eq!(match_mutants(&before, &after), [None, Some(0)]);
     }
 
     #[test]

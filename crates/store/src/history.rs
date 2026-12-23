@@ -8,7 +8,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
 use mutrends_archive::{Mode, RunMetadata};
-use mutrends_ingest::fingerprint::{Fingerprint, MutantId, fingerprint_file, match_mutants};
+use mutrends_ingest::fingerprint::{
+    Fingerprint, Functions, MutantId, fingerprint_file, match_some_mutants,
+};
 use mutrends_ingest::git::Changes;
 use mutrends_ingest::ingest::repo_path;
 use mutrends_ingest::matching::{
@@ -271,13 +273,16 @@ impl History {
         let Some((_, state)) = state else {
             return;
         };
-        for version in state.versions(engine, &file.path) {
+        let versions = state.versions(engine, &file.path);
+        let functions = Functions::of(
+            versions.iter().flat_map(|v| v.fingerprints.iter()),
+            file.fingerprints.iter(),
+        );
+        for version in versions {
             let pairs = if version.source == file.source {
                 match_same_source(&version.fingerprints, &file.fingerprints)
             } else {
-                // All mutants of the file: `match_mutants` takes a function with none on one
-                // side for one that is gone.
-                match_mutants(&version.fingerprints, &file.fingerprints)
+                match_some_mutants(&version.fingerprints, &file.fingerprints, &functions)
             };
             for (mutant, pair) in file.mutants.iter_mut().zip(pairs) {
                 if let Some(position) = pair {

@@ -13,6 +13,10 @@
 //! 2. the report's `projectRoot`, if that is a directory inside the work tree,
 //! 3. [`Request::current_dir`]. That is the case for a report made on another machine.
 //!
+//! Without [`Request::run_dir`], a report whose `projectRoot` is in another work tree on this
+//! machine is refused: the commit and the branch would be those of the wrong one. That includes
+//! a linked work tree or a submodule nested inside this one.
+//!
 //! # What is checked
 //!
 //! An archived run can't be removed, so a report that doesn't belong to the work tree is
@@ -24,15 +28,22 @@
 //!   has. A byte order mark and the kind of line endings don't count. This catches a wrong run
 //!   directory and a report of other code, such as one that was made before the last commit.
 //!   Test files are left out if the report has no source for them, if they are outside the work
-//!   tree, or if git ignores them (compiled tests): no commit has those.
+//!   tree, or if git ignores them (compiled tests): no commit has those. Their paths may be
+//!   absolute.
 //! - The report wasn't stored for another commit already. It is most likely left over from
 //!   then, because the engine didn't run or failed.
 //!
 //! The run is ephemeral (see the roadmap) if tracked files differ from `HEAD`, or if git doesn't
 //! track one of the files that were compared: either way, what ran belongs to no commit.
 //!
-//! The same report is stored once per commit, so a repeated CI step adds nothing. An ephemeral
-//! run doesn't count as an earlier one of a clean run, for the same or another commit: the
+//! If the report doesn't have the source of all its tests, untracked files may have been among
+//! them. [`Stored::maybe_used`] lists those, but they don't make the run ephemeral: most often they
+//! have nothing to do with it.
+//!
+//! The same report is stored once per commit, so a repeated CI step adds nothing. A run of another
+//! engine or in another run directory doesn't count: two packages with the same files can have the
+//! same report. An ephemeral
+//! run doesn't count as an earlier one of a clean run either, for the same or another commit: the
 //! report may be ingested on a dirty tree first and after the commit again.
 //!
 //! [`Request::again`] stores a report that was stored before. That is needed if the engine did
@@ -47,10 +58,17 @@
 //!   [`crate::git`]): the run counts as clean.
 //! - The archive belongs to one work tree. `git worktree remove` deletes the archive of a linked
 //!   work tree without a warning, since git ignores it.
-//! - Without [`Request::run_dir`], the commit and the branch are those of the work tree that
-//!   contains [`Request::current_dir`], even if `projectRoot` is in another work tree or a submodule
-//!   nested inside it. Such a run is always ephemeral, since the outer tree doesn't track the files.
-//!   Giving the run directory records the right commit.
+//! - A report from another work tree is only noticed by its `projectRoot`. If it has none, or if
+//!   that no longer exists, it is taken for one of this work tree.
+//! - An untracked file that is no test file of the report (a helper, a configuration) doesn't make
+//!   the run ephemeral, even if the run used it.
+//! - Absolute paths of test files are only recognized on the machine the engine ran on. Elsewhere,
+//!   those files count as outside the work tree.
+//! - The keys of test files are taken for paths, but the format also allows class names. A report
+//!   that has a source for such a key is refused, since there is no file of that name. No option
+//!   gets around that.
+//! - If `core.worktree` puts the work tree in a directory without a `.git`, every ingest fails:
+//!   the repository is opened again from the top of the work tree.
 //! - A file the report reaches through a symlink, and a file in a submodule, count as untracked.
 //! - Absolute paths of mutated files are refused.
 //! - `\` in a report's path is taken for a separator, on every system.
@@ -86,18 +104,27 @@ pub struct Request {
     /// The branch, instead of the one `HEAD` points to.
     pub branch: Option<String>,
     /// The branch if `HEAD` points to none and `branch` is `None`.
-    pub detached_branch: Option<String>,
+    pub detached_branch: Option<DetachedBranch>,
     pub started_at_ms: Option<u64>,
     pub duration_ms: Option<u64>,
     /// Store the report even if it already is in the archive.
     pub again: bool,
 }
 
+/// A branch that a detached `HEAD` is on, according to CI.
+#[derive(Debug, Clone)]
+pub struct DetachedBranch {
+    pub name: String,
+    /// The commits this is known for, as full ids. If `HEAD` is another one, it was checked out by
+    /// the CI job itself and may be on any branch, so none is recorded.
+    pub commits: Vec<String>,
+}
+
 /// What [`ingest`] did.
 #[derive(Debug, Clone)]
 pub enum Outcome {
     Stored(Box<Stored>),
-    /// The archive already has this report for this commit, as this run. Nothing was stored.
+    /// The archive already has this report for this commit, engine and run directory, as this run. Nothing was stored.
     AlreadyArchived(RunId),
 }
 
@@ -114,6 +141,10 @@ pub struct Stored {
     /// The report's mutated and test files that git doesn't track, relative to the top of the work
     /// tree. Test files that git ignores are not listed.
     pub untracked: Vec<String>,
+    /// Untracked files that the run may have used as tests, for a clean run whose report doesn't
+    /// have the source of all its tests. Relative to the top of the work tree, and without files
+    /// that git ignores. A directory without tracked files stands for its files.
+    pub maybe_used: Vec<String>,
 }
 
 /// Why a report was not ingested.
@@ -133,6 +164,15 @@ pub enum IngestError {
         root.display()
     )]
     RunDirOutside { run_dir: PathBuf, root: PathBuf },
+    #[error(
+        "the report was made in {}, which belongs to another work tree than {}",
+        project_root.display(),
+        root.display()
+    )]
+    OtherWorkTree {
+        project_root: PathBuf,
+        root: PathBuf,
+    },
     #[error("the run directory {} is not valid UTF-8", .0.display())]
     RunDirNotUtf8(PathBuf),
     #[error("the report's path {0:?} is absolute or leads out of the work tree")]
@@ -195,7 +235,7 @@ pub fn ingest(json: &[u8], request: &Request) -> Result<Outcome, IngestError> {
     let root = canonicalize(&context.root)?;
     let run_dir = match explicit {
         Some(dir) => dir,
-        None => match project_root(&report, &root) {
+        None => match project_root(&report, &root)? {
             Some(dir) => dir,
             None => canonicalize(&request.current_dir)?,
         },
@@ -211,7 +251,14 @@ pub fn ingest(json: &[u8], request: &Request) -> Result<Outcome, IngestError> {
         sources.push((key, &file.source));
     }
     for (key, file) in report.test_files.iter().flatten() {
-        if let (Some(path), Some(source)) = (repo_path(&relative, key), &file.source) {
+        let Some(source) = &file.source else {
+            continue;
+        };
+        let path = match absolute_in_root(Path::new(key), &root) {
+            Some(path) => repo_path("", &path),
+            None => repo_path(&relative, key),
+        };
+        if let Some(path) = path {
             paths.push(path);
             sources.push((key, source));
         }
@@ -235,7 +282,11 @@ pub fn ingest(json: &[u8], request: &Request) -> Result<Outcome, IngestError> {
     let archive = Archive::in_work_tree(&context.root);
     if !request.again {
         let mut earlier = archive.with_report(json)?;
-        earlier.retain(|(_, run)| dirty || !run.is_ephemeral());
+        earlier.retain(|(_, run)| {
+            run.run_dir == relative
+                && run.engine.name == request.engine
+                && (dirty || !run.is_ephemeral())
+        });
         if let Some((id, _)) = earlier.iter().find(|(_, run)| run.commit == context.commit) {
             return Ok(Outcome::AlreadyArchived(id.clone()));
         }
@@ -246,6 +297,12 @@ pub fn ingest(json: &[u8], request: &Request) -> Result<Outcome, IngestError> {
             });
         }
     }
+
+    let maybe_used = if !dirty && lacks_test_sources(&report) {
+        git::untracked(&context.root)?
+    } else {
+        Vec::new()
+    };
 
     let incremental = report
         .config
@@ -258,6 +315,11 @@ pub fn ingest(json: &[u8], request: &Request) -> Result<Outcome, IngestError> {
     } else {
         Mode::Full
     };
+    let detached_branch = request
+        .detached_branch
+        .as_ref()
+        .filter(|branch| branch.commits.contains(&context.commit))
+        .map(|branch| branch.name.clone());
     let metadata = RunMetadata {
         recorded_at_ms: now_ms(),
         commit: context.commit,
@@ -266,7 +328,7 @@ pub fn ingest(json: &[u8], request: &Request) -> Result<Outcome, IngestError> {
             .branch
             .clone()
             .or(context.branch)
-            .or_else(|| request.detached_branch.clone()),
+            .or(detached_branch),
         dirty,
         engine: Engine {
             name: request.engine.clone(),
@@ -294,7 +356,16 @@ pub fn ingest(json: &[u8], request: &Request) -> Result<Outcome, IngestError> {
         files: report.files.len(),
         statuses,
         untracked,
+        maybe_used,
     })))
+}
+
+/// Whether the run may have used tests the report has no source for.
+fn lacks_test_sources(report: &Report) -> bool {
+    match &report.test_files {
+        Some(files) => files.is_empty() || files.values().any(|file| file.source.is_none()),
+        None => true,
+    }
 }
 
 /// Checks that the file at `path`, which the report calls `key`, has the source the report has.
@@ -336,13 +407,42 @@ fn canonicalize(path: &Path) -> Result<PathBuf, IngestError> {
 
 /// The report's `projectRoot`, if it is a directory inside `root`. It is from the machine the
 /// engine ran on, which may be another one.
-fn project_root(report: &Report, root: &Path) -> Option<PathBuf> {
-    let dir = Path::new(report.project_root.as_deref()?);
-    if !dir.is_absolute() {
+///
+/// It is an error if it belongs to another work tree on this machine.
+fn project_root(report: &Report, root: &Path) -> Result<Option<PathBuf>, IngestError> {
+    let dir = report.project_root.as_deref().map(Path::new);
+    let Some(dir) = dir
+        .filter(|dir| dir.is_absolute())
+        .and_then(|dir| fs::canonicalize(dir).ok())
+        .filter(|dir| dir.is_dir())
+    else {
+        return Ok(None);
+    };
+    if git::work_tree(&dir).is_some_and(|other| other != root) {
+        return Err(IngestError::OtherWorkTree {
+            project_root: dir,
+            root: root.to_path_buf(),
+        });
+    }
+    Ok(dir.starts_with(root).then_some(dir))
+}
+
+/// The absolute path `path` relative to `root`, which is canonical. `None` if it is relative or
+/// not inside `root`. The file doesn't have to exist, and `..` may be left in the result.
+fn absolute_in_root(path: &Path, root: &Path) -> Option<String> {
+    if !path.is_absolute() {
         return None;
     }
-    let dir = fs::canonicalize(dir).ok()?;
-    (dir.is_dir() && dir.starts_with(root)).then_some(dir)
+    if let Ok(relative) = path.strip_prefix(root) {
+        return relative.to_str().map(str::to_string);
+    }
+    // `root` may be spelled in another way, e.g. through a symlink.
+    let (dir, rest) = path.ancestors().skip(1).find_map(|dir| {
+        let rest = path.strip_prefix(dir).ok()?;
+        Some((fs::canonicalize(dir).ok()?, rest))
+    })?;
+    let path = dir.join(rest);
+    path.strip_prefix(root).ok()?.to_str().map(str::to_string)
 }
 
 /// `dir` relative to `root`, with `/` as separator. Both are canonical.

@@ -10,7 +10,7 @@ use std::process::ExitCode;
 use clap::builder::NonEmptyStringValueParser;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use mutrends_archive::{Mode, Origin};
-use mutrends_ingest::ingest::{IngestError, Outcome, Request, Stored, ingest};
+use mutrends_ingest::ingest::{DetachedBranch, IngestError, Outcome, Request, Stored, ingest};
 use serde_json::Value;
 
 /// Mutation testing with memory.
@@ -48,8 +48,8 @@ struct IngestArgs {
     #[arg(long)]
     origin: Option<OriginArg>,
 
-    /// The branch of the run [default: the current one, or the one CI names, as OWNER/REPO:BRANCH
-    /// if it is in a fork]
+    /// The branch of the run [default: the current one, or the one CI names for this commit, as
+    /// OWNER/REPO:BRANCH if it is in a fork]
     #[arg(long, value_parser = NonEmptyStringValueParser::new())]
     branch: Option<String>,
 
@@ -136,6 +136,10 @@ fn run_ingest(args: IngestArgs) -> Result<(), Box<dyn Error>> {
             format!("{error}. If the engine did run again and wrote the same report, use --again.")
                 .into()
         }
+        IngestError::OtherWorkTree { .. } => format!(
+            "{error}. Ingest it there, or give the directory the engine ran in as --run-dir."
+        )
+        .into(),
         error => Box::<dyn Error>::from(error),
     })?;
 
@@ -149,6 +153,16 @@ fn run_ingest(args: IngestArgs) -> Result<(), Box<dyn Error>> {
         }
         Ok(()) => {}
     }
+    if let Outcome::Stored(stored) = &outcome
+        && !stored.maybe_used.is_empty()
+    {
+        let _ = writeln!(
+            io::stderr(),
+            "warning: git doesn't track {}, and the report doesn't have the source of all its \
+             tests. If the run used untracked tests, its results are not those of the commit.",
+            some_of(&stored.maybe_used)
+        );
+    }
     Ok(())
 }
 
@@ -160,8 +174,10 @@ fn running_in_ci() -> bool {
 /// The branch according to GitHub Actions or GitLab CI, which check out a detached `HEAD`.
 ///
 /// Only asked for a detached `HEAD`: a workflow that checks out a fork's branch by name gets that
-/// name, and has to pass `--branch`.
-fn ci_branch() -> Option<String> {
+/// name, and has to pass `--branch`. The branch only holds for the commits CI started the job for.
+/// A job may check out another one, e.g. that of a pull request in a `workflow_run` workflow, for
+/// which GitHub names the default branch.
+fn ci_branch() -> Option<DetachedBranch> {
     let var = |name| {
         env::var(name)
             .ok()
@@ -173,18 +189,39 @@ fn ci_branch() -> Option<String> {
         let event = fs::read(var("GITHUB_EVENT_PATH")?).ok()?;
         let event: Value = serde_json::from_slice(&event).ok()?;
         let repository = |side: &str| event["pull_request"][side]["repo"]["full_name"].as_str();
-        return source_branch(&branch, repository("head"), repository("base"));
+        let head = event["pull_request"]["head"]["sha"].as_str();
+        // The merge of the pull request. For `pull_request_target`, it is a commit of the target
+        // branch instead.
+        let merge = var("GITHUB_SHA")
+            .filter(|_| var("GITHUB_REF").is_some_and(|name| name.starts_with("refs/pull/")));
+        return Some(DetachedBranch {
+            name: source_branch(&branch, repository("head"), repository("base"))?,
+            commits: head.map(str::to_string).into_iter().chain(merge).collect(),
+        });
     }
     if let Some(branch) = var("CI_MERGE_REQUEST_SOURCE_BRANCH_NAME") {
-        return source_branch(
+        let name = source_branch(
             &branch,
             var("CI_MERGE_REQUEST_SOURCE_PROJECT_PATH").as_deref(),
             var("CI_MERGE_REQUEST_PROJECT_PATH").as_deref(),
-        );
+        )?;
+        // The second one is only set if the first one is the merged result.
+        let commits = ["CI_COMMIT_SHA", "CI_MERGE_REQUEST_SOURCE_BRANCH_SHA"];
+        return Some(DetachedBranch {
+            name,
+            commits: commits.into_iter().filter_map(var).collect(),
+        });
     }
-    var("GITHUB_REF_NAME")
-        .filter(|_| var("GITHUB_REF_TYPE").as_deref() == Some("branch"))
-        .or_else(|| var("CI_COMMIT_BRANCH"))
+    let (name, commit) = match var("GITHUB_REF_NAME") {
+        Some(name) if var("GITHUB_REF_TYPE").as_deref() == Some("branch") => {
+            (name, var("GITHUB_SHA"))
+        }
+        _ => (var("CI_COMMIT_BRANCH")?, var("CI_COMMIT_SHA")),
+    };
+    Some(DetachedBranch {
+        name,
+        commits: commit.into_iter().collect(),
+    })
 }
 
 /// The name for the source branch of a pull request from the repository `source` to `target`.
@@ -201,8 +238,18 @@ fn source_branch(branch: &str, source: Option<&str>, target: Option<&str>) -> Op
     })
 }
 
-/// How many untracked files the summary names.
+/// How many untracked files the output names.
 const NAMED_FILES: usize = 3;
+
+/// The first of `files`, and how many more there are.
+fn some_of(files: &[String]) -> String {
+    let mut text = files[..files.len().min(NAMED_FILES)].join(", ");
+    let more = files.len().saturating_sub(NAMED_FILES);
+    if more > 0 {
+        text += &format!(" and {more} more");
+    }
+    text
+}
 
 fn print_outcome(out: &mut impl Write, outcome: &Outcome) -> io::Result<()> {
     match outcome {
@@ -271,12 +318,7 @@ fn print_summary(out: &mut impl Write, stored: &Stored) -> io::Result<()> {
         if stored.untracked.is_empty() {
             writeln!(out, "  Tracked files differ from the commit.")?;
         } else {
-            let named = stored.untracked.iter().take(NAMED_FILES);
-            let mut files = named.cloned().collect::<Vec<_>>().join(", ");
-            let more = stored.untracked.len().saturating_sub(NAMED_FILES);
-            if more > 0 {
-                files += &format!(" and {more} more");
-            }
+            let files = some_of(&stored.untracked);
             writeln!(out, "  Git doesn't track files of the report: {files}")?;
         }
     }

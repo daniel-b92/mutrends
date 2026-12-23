@@ -35,8 +35,10 @@ repository, which git ignores.
 
 Ingest a report before you commit again: it is recorded for the current commit, and it is
 refused if its files or tests differ from those in the work tree, or if it was already ingested
-for another commit. A run with uncommitted changes is marked as ephemeral, for your local view
-only. `mutrends ingest --help` lists the options.
+for another commit. A run is marked as ephemeral, for your local view only, if tracked files have
+uncommitted changes or if git doesn't track one of the report's files or tests. Other untracked
+files don't count, even if the run used them. If the report doesn't have the source of all its
+tests, `ingest` warns you about them. `mutrends ingest --help` lists the options.
 
 Each work tree has its own archive. If you use `git worktree`, copy the files in
 `.mutrends/archive/` to the archive of another work tree before you remove one: `git worktree

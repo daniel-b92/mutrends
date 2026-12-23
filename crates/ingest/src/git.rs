@@ -37,6 +37,8 @@
 
 use std::path::{Path, PathBuf};
 
+use gix::index::entry::Mode;
+
 /// Why the git state could not be captured.
 #[derive(Debug, thiserror::Error)]
 pub enum GitError {
@@ -119,11 +121,11 @@ impl GitContext {
 /// What git knows about a path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Tracking {
-    /// It is in the index, whether or not a `.gitignore` matches it.
+    /// It is in the index as a file, whether or not a `.gitignore` matches it.
     Tracked,
     /// It is not in the index, and git is told to ignore it.
     Ignored,
-    /// Neither.
+    /// Neither, or a tracked symlink: git knows where it points to, not what is there.
     Untracked,
 }
 
@@ -142,8 +144,13 @@ pub(crate) fn tracking(root: &Path, paths: &[String]) -> Result<Vec<Tracking>, G
     paths
         .iter()
         .map(|path| {
-            if index.entry_by_path(path.as_str().into()).is_some() {
-                return Ok(Tracking::Tracked);
+            if let Some(entry) = index.entry_by_path(path.as_str().into()) {
+                let is_file = matches!(entry.mode, Mode::FILE | Mode::FILE_EXECUTABLE);
+                return Ok(if is_file {
+                    Tracking::Tracked
+                } else {
+                    Tracking::Untracked
+                });
             }
             let ignored = excludes
                 .at_path(path, None)
@@ -156,6 +163,45 @@ pub(crate) fn tracking(root: &Path, paths: &[String]) -> Result<Vec<Tracking>, G
             })
         })
         .collect()
+}
+
+/// The top directory of the work tree that contains `dir`, with symlinks resolved. `None` if there
+/// is none, or if its repository can't be opened.
+pub(crate) fn work_tree(dir: &Path) -> Option<PathBuf> {
+    let repo = gix::discover(dir).ok()?;
+    std::fs::canonicalize(repo.workdir()?).ok()
+}
+
+/// The untracked files in the work tree at `root` that git doesn't ignore, sorted and relative to
+/// `root`. A directory without tracked files is listed instead of its files.
+pub(crate) fn untracked(root: &Path) -> Result<Vec<String>, GitError> {
+    list_untracked(root).map_err(|e| GitError::Read {
+        root: root.to_path_buf(),
+        reason: e.to_string(),
+    })
+}
+
+fn list_untracked(root: &Path) -> Result<Vec<String>, Box<dyn std::error::Error + Send + Sync>> {
+    let repo = gix::open(root)?;
+    // Set here, since `status.showUntrackedFiles` may turn them off.
+    let options = repo
+        .dirwalk_options()?
+        .emit_untracked(gix::dir::walk::EmissionMode::CollapseDirectory);
+    let items = repo
+        .status(gix::progress::Discard)?
+        .index_worktree_rewrites(None)
+        .index_worktree_options_mut(|opts| opts.dirwalk_options = Some(options))
+        .into_index_worktree_iter(Vec::new())?;
+    let mut files = Vec::new();
+    for item in items {
+        if let gix::status::index_worktree::Item::DirectoryContents { entry, .. } = item?
+            && entry.status == gix::dir::entry::Status::Untracked
+        {
+            files.push(entry.rela_path.to_string());
+        }
+    }
+    files.sort();
+    Ok(files)
 }
 
 /// Whether tracked files differ from `HEAD`, in the index or in the work tree.

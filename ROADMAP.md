@@ -291,10 +291,12 @@ archive nor SQLite.
   - A report whose files or tests differ from the work tree is refused, since an archived run
     can't be removed: it was made from other code, or the run directory is wrong. So is a report
     without files. A run with a mutated or test file git doesn't track is ephemeral.
-  - The same report is stored once per commit, and refused for another commit, where it is most
-    likely left over; `--again` stores it anyway. An ephemeral run doesn't block a clean one.
+    A report whose `projectRoot` is in another work tree is refused, unless `--run-dir` is given.
+  - The same report is stored once per commit, engine and run directory, and refused for another
+    commit, where it is most likely left over; `--again` stores it anyway. An ephemeral run doesn't
+    block a clean one.
   - A pull request from a fork is recorded as `owner/repo:branch`, so that it can't pass for a
-    branch of this repository.
+    branch of this repository. The branch CI names is only recorded for the commit CI started for.
   - Each work tree has its own archive, so removing a linked one deletes its runs.
   - The scope is stored as unknown (task 10). `--mode` defaults to `incremental` if the report
     says so, else `full`, so a run limited to a diff needs `--mode diff`.

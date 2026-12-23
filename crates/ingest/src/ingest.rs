@@ -1,0 +1,354 @@
+//! Explicit ingest: checks an engine's report against the work tree and adds it to the archive in
+//! `.mutrends/archive/`.
+//!
+//! The git state is captured with [`GitContext`], and the report is stored unchanged.
+//!
+//! # Paths
+//!
+//! A report's paths are relative to the directory the engine ran in (the run directory), and
+//! fingerprints need them relative to the top of the work tree. The run directory is stored with
+//! the run, and [`repo_path`] converts a path with it. It is, in this order:
+//!
+//! 1. [`Request::run_dir`],
+//! 2. the report's `projectRoot`, if that is a directory inside the work tree,
+//! 3. [`Request::current_dir`]. That is the case for a report made on another machine.
+//!
+//! # What is checked
+//!
+//! An archived run can't be removed, so a report that doesn't belong to the work tree is
+//! refused:
+//!
+//! - Each file of the report is in the run directory, with the source the report has. A byte
+//!   order mark and the kind of line endings don't count. This catches a wrong run directory and
+//!   a report of other code, such as one that was made before the last commit.
+//!
+//! The run is ephemeral (see the roadmap) if tracked files differ from `HEAD`, or if git doesn't
+//! track a file of the report: either way, what ran belongs to no commit.
+//!
+//! The same report is stored once per commit, so a repeated CI step adds nothing
+//! ([`Request::again`] stores it anyway).
+//!
+//! # Known limitations
+//!
+//! - The git state is read at ingest, not when the engine ran. Only the report's files are
+//!   compared: a change to a test or another file that was made or undone in between is not
+//!   noticed.
+//! - A file the report reaches through a symlink, and a file in a submodule, count as untracked.
+//! - Absolute paths in a report are refused.
+//! - `\` in a report's path is taken for a separator, on every system.
+//! - Two ingests of the same report at the same time can both store it.
+//! - To find a repeated report, the earlier runs are read. A damaged one, at least one of the
+//!   same commit, stops the ingest.
+
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use mutrends_archive::{Archive, ArchiveError, Engine, Mode, Origin, RunId, RunMetadata};
+
+use crate::git::{self, GitContext, GitError};
+use crate::report::{MutantStatus, Report, ReportError};
+
+/// What to ingest, and what the report doesn't say about the run.
+#[derive(Debug, Clone)]
+pub struct Request {
+    /// Where the ingest was called from.
+    pub current_dir: PathBuf,
+    /// The directory the engine ran in, absolute or relative to `current_dir`.
+    pub run_dir: Option<PathBuf>,
+    /// The engine's name. Its version is taken from the report.
+    pub engine: String,
+    /// `None` takes [`Mode::Incremental`] if the report's options say `incremental`, and
+    /// [`Mode::Full`] otherwise.
+    pub mode: Option<Mode>,
+    pub origin: Origin,
+    /// The branch, instead of the one `HEAD` points to.
+    pub branch: Option<String>,
+    /// The branch if `HEAD` points to none and `branch` is `None`.
+    pub detached_branch: Option<String>,
+    pub started_at_ms: Option<u64>,
+    pub duration_ms: Option<u64>,
+    /// Store the report even if it already is in the archive for this commit.
+    pub again: bool,
+}
+
+/// What [`ingest`] did.
+#[derive(Debug, Clone)]
+pub enum Outcome {
+    Stored(Box<Stored>),
+    /// The archive already has this report for this commit, as this run. Nothing was stored.
+    AlreadyArchived(RunId),
+}
+
+/// The run that was added to the archive.
+#[derive(Debug, Clone)]
+pub struct Stored {
+    pub id: RunId,
+    pub metadata: RunMetadata,
+    /// How many files the report has.
+    pub files: usize,
+    /// How many of the report's mutants have each status. In a partial or incremental run these
+    /// are not the status counts of the project.
+    pub statuses: BTreeMap<MutantStatus, usize>,
+    /// The report's files that git doesn't track, relative to the top of the work tree.
+    pub untracked: Vec<String>,
+}
+
+/// Why a report was not ingested.
+#[derive(Debug, thiserror::Error)]
+pub enum IngestError {
+    #[error(transparent)]
+    Report(#[from] ReportError),
+    #[error(transparent)]
+    Git(#[from] GitError),
+    #[error(transparent)]
+    Archive(#[from] ArchiveError),
+    #[error("{}: {source}", path.display())]
+    Io { path: PathBuf, source: io::Error },
+    #[error(
+        "the run directory {} is not inside the work tree {}",
+        run_dir.display(),
+        root.display()
+    )]
+    RunDirOutside { run_dir: PathBuf, root: PathBuf },
+    #[error("the run directory {} is not valid UTF-8", .0.display())]
+    RunDirNotUtf8(PathBuf),
+    #[error("the report's path {0:?} is absolute or leads out of the work tree")]
+    UnusablePath(String),
+    #[error(
+        "the report's file {path:?} is not in the run directory {}: is the run directory right?",
+        run_dir.display()
+    )]
+    MissingFile { path: String, run_dir: PathBuf },
+    #[error(
+        "{path} differs from the source in the report: the report was made from other code, \
+         or the run directory is wrong"
+    )]
+    SourceDiffers { path: String },
+}
+
+/// The path relative to the top of the work tree for the path `key` of a report that was made in
+/// `run_dir`, which is relative to the top ([`RunMetadata::run_dir`]).
+///
+/// `None` if `key` is absolute or leads out of the work tree.
+pub fn repo_path(run_dir: &str, key: &str) -> Option<String> {
+    let key = key.replace('\\', "/");
+    let drive = key.as_bytes().get(1) == Some(&b':') && key.as_bytes()[0].is_ascii_alphabetic();
+    if key.starts_with('/') || drive {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for part in run_dir.split('/').chain(key.split('/')) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            part => parts.push(part),
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+/// Checks the report and adds it to the archive of the work tree.
+pub fn ingest(json: &[u8], request: &Request) -> Result<Outcome, IngestError> {
+    let report = Report::from_json(json)?;
+
+    let explicit = match &request.run_dir {
+        Some(dir) => Some(canonicalize(&request.current_dir.join(dir))?),
+        None => None,
+    };
+    let context = GitContext::capture(explicit.as_deref().unwrap_or(&request.current_dir))?;
+    // Canonicalized like the run directory, so that the two can be compared.
+    let root = canonicalize(&context.root)?;
+    let run_dir = match explicit {
+        Some(dir) => dir,
+        None => match project_root(&report, &root) {
+            Some(dir) => dir,
+            None => canonicalize(&request.current_dir)?,
+        },
+    };
+    let relative = relative_dir(&run_dir, &root)?;
+
+    let mut paths = Vec::with_capacity(report.files.len());
+    for (key, file) in &report.files {
+        let path =
+            repo_path(&relative, key).ok_or_else(|| IngestError::UnusablePath(key.clone()))?;
+        let on_disk = root.join(&path);
+        let source = match fs::read(&on_disk) {
+            Ok(source) => source,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(IngestError::MissingFile {
+                    path: key.clone(),
+                    run_dir,
+                });
+            }
+            Err(source) => {
+                return Err(IngestError::Io {
+                    path: on_disk,
+                    source,
+                });
+            }
+        };
+        if normalized(&String::from_utf8_lossy(&source)) != normalized(&file.source) {
+            return Err(IngestError::SourceDiffers { path });
+        }
+        paths.push(path);
+    }
+    let untracked = git::untracked(&context.root, &paths)?;
+
+    let archive = Archive::in_work_tree(&context.root);
+    if !request.again
+        && let Some(id) = find(&archive, &context.commit, json)?
+    {
+        return Ok(Outcome::AlreadyArchived(id));
+    }
+
+    let incremental = report
+        .config
+        .as_ref()
+        .and_then(|config| config.get("incremental"))
+        .and_then(|value| value.as_bool())
+        == Some(true);
+    let default_mode = if incremental {
+        Mode::Incremental
+    } else {
+        Mode::Full
+    };
+    let metadata = RunMetadata {
+        recorded_at_ms: now_ms(),
+        commit: context.commit,
+        parents: context.parents,
+        branch: request
+            .branch
+            .clone()
+            .or(context.branch)
+            .or_else(|| request.detached_branch.clone()),
+        dirty: context.dirty || !untracked.is_empty(),
+        engine: Engine {
+            name: request.engine.clone(),
+            version: report
+                .framework
+                .as_ref()
+                .and_then(|framework| framework.version.clone()),
+        },
+        mode: request.mode.unwrap_or(default_mode),
+        origin: request.origin,
+        started_at_ms: request.started_at_ms,
+        duration_ms: request.duration_ms,
+        run_dir: relative,
+        scope: None,
+    };
+    let id = archive.append(&metadata, json)?;
+
+    let mut statuses = BTreeMap::new();
+    for mutant in report.files.values().flat_map(|file| &file.mutants) {
+        *statuses.entry(mutant.status).or_insert(0) += 1;
+    }
+    Ok(Outcome::Stored(Box::new(Stored {
+        id,
+        metadata,
+        files: report.files.len(),
+        statuses,
+        untracked,
+    })))
+}
+
+fn canonicalize(path: &Path) -> Result<PathBuf, IngestError> {
+    fs::canonicalize(path).map_err(|source| IngestError::Io {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+/// The report's `projectRoot`, if it is a directory inside `root`. It is from the machine the
+/// engine ran on, which may be another one.
+fn project_root(report: &Report, root: &Path) -> Option<PathBuf> {
+    let dir = Path::new(report.project_root.as_deref()?);
+    if !dir.is_absolute() {
+        return None;
+    }
+    let dir = fs::canonicalize(dir).ok()?;
+    (dir.is_dir() && dir.starts_with(root)).then_some(dir)
+}
+
+/// `dir` relative to `root`, with `/` as separator. Both are canonical.
+fn relative_dir(dir: &Path, root: &Path) -> Result<String, IngestError> {
+    let relative = dir
+        .strip_prefix(root)
+        .map_err(|_| IngestError::RunDirOutside {
+            run_dir: dir.to_path_buf(),
+            root: root.to_path_buf(),
+        })?;
+    let parts = relative
+        .iter()
+        .map(|part| part.to_str())
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| IngestError::RunDirNotUtf8(dir.to_path_buf()))?;
+    Ok(parts.join("/"))
+}
+
+/// A source without what a checkout or an engine may change: a byte order mark and `\r\n`.
+fn normalized(source: &str) -> Cow<'_, str> {
+    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
+    if source.contains("\r\n") {
+        source.replace("\r\n", "\n").into()
+    } else {
+        source.into()
+    }
+}
+
+/// The run that has `report` for `commit`, if there is one.
+fn find(archive: &Archive, commit: &str, report: &[u8]) -> Result<Option<RunId>, ArchiveError> {
+    for id in archive.runs()? {
+        // The metadata first: only the few runs of this commit need their report unpacked.
+        if archive.metadata(&id)?.commit == commit && archive.read(&id)?.report == report {
+            return Ok(Some(id));
+        }
+    }
+    Ok(None)
+}
+
+fn now_ms() -> u64 {
+    // A clock before 1970 is not worth failing for.
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repo_paths_are_relative_to_the_top_of_the_work_tree() {
+        for (run_dir, key, expected) in [
+            ("", "src/a.ts", Some("src/a.ts")),
+            ("packages/a", "src/a.ts", Some("packages/a/src/a.ts")),
+            ("packages/a", "./src//a.ts", Some("packages/a/src/a.ts")),
+            ("packages/a", "../b/a.ts", Some("packages/b/a.ts")),
+            ("packages/a", r"src\a.ts", Some("packages/a/src/a.ts")),
+            ("packages/a", "../../a.ts", Some("a.ts")),
+            ("packages/a", "../../../a.ts", None),
+            ("", "../a.ts", None),
+            ("", "/src/a.ts", None),
+            ("", r"C:\src\a.ts", None),
+            ("", "", None),
+        ] {
+            assert_eq!(
+                repo_path(run_dir, key).as_deref(),
+                expected,
+                "{run_dir:?} {key:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_byte_order_marks_and_crlf_are_ignored_in_sources() {
+        assert_eq!(normalized("\u{feff}a\r\nb\n"), "a\nb\n");
+        assert_eq!(normalized("a\rb "), "a\rb ");
+    }
+}

@@ -27,8 +27,8 @@
 //!
 //! - **Untracked files don't make a tree dirty.** A run that mutated a file git doesn't know
 //!   still counts as clean. Counting them would turn every run dirty that leaves its own output
-//!   (`.mutrends/`, `.stryker-tmp/`) outside `.gitignore`. Whoever has the report can check its
-//!   file paths against the index instead.
+//!   (`.mutrends/`, `.stryker-tmp/`) outside `.gitignore`. [`crate::ingest`] checks the report's
+//!   files against the index instead.
 //! - Submodules are checked as configured (`submodule.<name>.ignore`), like `git status` does.
 //! - Bare repositories and repositories without a commit are errors: such a run belongs to no
 //!   commit.
@@ -112,6 +112,23 @@ impl GitContext {
             dirty,
         })
     }
+}
+
+/// Those of `paths` that the index of the work tree at `root` doesn't have, in their order.
+///
+/// The paths are relative to `root` and use `/`.
+pub(crate) fn untracked(root: &Path, paths: &[String]) -> Result<Vec<String>, GitError> {
+    let read = |e: &dyn std::fmt::Display| GitError::Read {
+        root: root.to_path_buf(),
+        reason: e.to_string(),
+    };
+    let repo = gix::open(root).map_err(|e| read(&e))?;
+    let index = repo.index_or_empty().map_err(|e| read(&e))?;
+    Ok(paths
+        .iter()
+        .filter(|path| index.entry_by_path(path.as_str().into()).is_none())
+        .cloned()
+        .collect())
 }
 
 /// Whether tracked files differ from `HEAD`, in the index or in the work tree.

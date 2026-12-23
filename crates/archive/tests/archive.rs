@@ -383,3 +383,23 @@ fn a_file_that_cannot_be_read_is_not_reported_as_damaged() {
 
     assert!(matches!(error, ArchiveError::Io { .. }), "{error}");
 }
+
+#[test]
+fn the_metadata_is_read_without_the_report() {
+    let dir = TempDir::new().unwrap();
+    let archive = Archive::new(dir.path());
+    let id = archive.append(&metadata(1), b"report\n").unwrap();
+    assert_eq!(archive.metadata(&id).unwrap(), metadata(1));
+
+    let newer = plant(&archive, b"{\"format\":2}\n");
+    let error = archive.metadata(&newer).unwrap_err();
+    assert!(
+        matches!(error, ArchiveError::UnsupportedFormat { format: 2, .. }),
+        "{error}"
+    );
+    for content in [&b"{\"format\":1}"[..], b"not json\n", b""] {
+        let damaged = plant(&archive, content);
+        let error = archive.metadata(&damaged).unwrap_err();
+        assert!(matches!(error, ArchiveError::Corrupt { .. }), "{error}");
+    }
+}

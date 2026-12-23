@@ -47,7 +47,7 @@
 use std::fs;
 #[cfg(unix)]
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 
 use flate2::Compression;
@@ -75,7 +75,8 @@ pub struct RunMetadata {
     pub parents: Vec<String>,
     /// The short name of the branch, if known.
     pub branch: Option<String>,
-    /// Whether tracked files differed from the commit. See [`RunMetadata::is_ephemeral`].
+    /// Whether what ran was not what the commit has: tracked files differed from it, or the
+    /// run mutated files git doesn't track. See [`RunMetadata::is_ephemeral`].
     pub dirty: bool,
     pub engine: Engine,
     pub mode: Mode,
@@ -285,38 +286,34 @@ impl Archive {
 
     /// Reads a run.
     pub fn read(&self, id: &RunId) -> Result<Run, ArchiveError> {
-        #[derive(Deserialize)]
-        struct Format {
-            format: u32,
-        }
-
         let path = self.path(id);
-        // Read before decoding, to tell a file that can't be read from one that is damaged.
-        let compressed = fs::read(&path).map_err(|source| ArchiveError::Io {
-            path: path.clone(),
-            source,
-        })?;
-        let corrupt = |reason: String| ArchiveError::Corrupt {
-            path: path.clone(),
-            reason,
-        };
+        let compressed = read_file(&path)?;
         let mut content = Vec::new();
         GzDecoder::new(compressed.as_slice())
             .read_to_end(&mut content)
-            .map_err(|e| corrupt(e.to_string()))?;
+            .map_err(|e| corrupt(&path, e))?;
         let end = content
             .iter()
             .position(|&byte| byte == b'\n')
-            .ok_or_else(|| corrupt("no metadata line".to_string()))?;
+            .ok_or_else(|| corrupt(&path, "no metadata line"))?;
         let report = content.split_off(end + 1);
-        // The format first: a newer one should be reported as such, not as a broken field.
-        let Format { format } =
-            serde_json::from_slice(&content).map_err(|e| corrupt(e.to_string()))?;
-        if format > FORMAT {
-            return Err(ArchiveError::UnsupportedFormat { path, format });
-        }
-        let metadata = serde_json::from_slice(&content).map_err(|e| corrupt(e.to_string()))?;
+        let metadata = parse_header(&path, &content)?;
         Ok(Run { metadata, report })
+    }
+
+    /// Reads the metadata of a run, without unpacking its report. So unlike [`Archive::read`],
+    /// it doesn't notice damage after the metadata.
+    pub fn metadata(&self, id: &RunId) -> Result<RunMetadata, ArchiveError> {
+        let path = self.path(id);
+        let compressed = read_file(&path)?;
+        let mut line = Vec::new();
+        BufReader::new(GzDecoder::new(compressed.as_slice()))
+            .read_until(b'\n', &mut line)
+            .map_err(|e| corrupt(&path, e))?;
+        if !line.ends_with(b"\n") {
+            return Err(corrupt(&path, "no metadata line"));
+        }
+        parse_header(&path, &line)
     }
 
     fn path(&self, id: &RunId) -> PathBuf {
@@ -350,6 +347,40 @@ impl Archive {
             source,
         })
     }
+}
+
+/// A run file as it is on disk. Read before decoding, to tell a file that can't be read from
+/// one that is damaged.
+fn read_file(path: &Path) -> Result<Vec<u8>, ArchiveError> {
+    fs::read(path).map_err(|source| ArchiveError::Io {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+fn corrupt(path: &Path, reason: impl ToString) -> ArchiveError {
+    ArchiveError::Corrupt {
+        path: path.to_path_buf(),
+        reason: reason.to_string(),
+    }
+}
+
+/// The metadata in the first line of the run file at `path`.
+fn parse_header(path: &Path, line: &[u8]) -> Result<RunMetadata, ArchiveError> {
+    #[derive(Deserialize)]
+    struct Format {
+        format: u32,
+    }
+
+    // The format first: a newer one should be reported as such, not as a broken field.
+    let Format { format } = serde_json::from_slice(line).map_err(|e| corrupt(path, e))?;
+    if format > FORMAT {
+        return Err(ArchiveError::UnsupportedFormat {
+            path: path.to_path_buf(),
+            format,
+        });
+    }
+    serde_json::from_slice(line).map_err(|e| corrupt(path, e))
 }
 
 /// A temporary file in `dir`, where it will get its final name: that way, naming it doesn't copy

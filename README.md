@@ -2,7 +2,8 @@
 
 **Mutation testing with memory.** History and analytics for mutation testing, for any engine.
 
-> **Status:** early development (phase 1 of the [roadmap](ROADMAP.md)). Not usable yet.
+> **Status:** early development (phase 1 of the [roadmap](ROADMAP.md)). It can collect reports,
+> but it can't show their history yet.
 
 ## Why
 
@@ -18,20 +19,33 @@ from run to run, and keeps the history. That makes it possible to answer questio
 - **Flaky mutants:** which mutants change their result without a code change?
 - **Hotspots:** where does frequently changed code meet weak tests?
 
-## How it will work
+## How to use it
+
+Run your engine as usual, then add its report to the history:
 
 ```sh
-# Run your engine as usual
 npx stryker run
+cargo run --release -p mutrends -- ingest reports/mutation/mutation.json --engine stryker
+```
 
-# Add its report to the history
+To run it in another repository, install the command with
+`cargo install --path crates/cli` and call it as `mutrends ingest …` there. It needs the `json`
+reporter of StrykerJS, and it stores each run in `.mutrends/archive/` at the top of the
+repository, which git ignores.
+
+Ingest a report before you commit again: it is recorded for the current commit, and it is
+refused if its files differ from those in the work tree. A run with uncommitted changes is
+marked as ephemeral, for your local view only. `mutrends ingest --help` lists the options.
+
+Planned, not implemented yet:
+
+```sh
+# Say which diff the run covered
 mutrends ingest reports/mutation/mutation.json --engine stryker --base main
 
 # See which mutants have survived the longest
 mutrends show survivors --age
 ```
-
-These commands are planned, not implemented yet.
 
 ## How well mutants are recognized
 
@@ -70,7 +84,7 @@ JSON format, which several engines can write.
 
 | Language | Engine | Status |
 |---|---|---|
-| JavaScript / TypeScript | [StrykerJS](https://stryker-mutator.io/) | Planned (phase 1) |
+| JavaScript / TypeScript | [StrykerJS](https://stryker-mutator.io/) | Reports can be ingested (phase 1) |
 | Python | [irradiate](https://github.com/nwyin/irradiate) | Planned (phase 2) |
 
 ## Development

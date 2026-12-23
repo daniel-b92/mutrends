@@ -288,10 +288,14 @@ archive nor SQLite.
     archive: if it is not recorded at ingest, it may not be recoverable later.
   - `ingest` in `crates/ingest/src/ingest.rs`, called by the CLI. The module docs list how the
     run directory is found, what is checked and the limits.
-  - A report whose files differ from the work tree is refused, since an archived run can't be
-    removed: it was made from other code, or the run directory is wrong. A run that mutated a
-    file git doesn't track is ephemeral.
-  - The same report is stored once per commit; `--again` stores it anyway.
+  - A report whose files or tests differ from the work tree is refused, since an archived run
+    can't be removed: it was made from other code, or the run directory is wrong. So is a report
+    without files. A run with a mutated or test file git doesn't track is ephemeral.
+  - The same report is stored once per commit, and refused for another commit, where it is most
+    likely left over; `--again` stores it anyway. An ephemeral run doesn't block a clean one.
+  - A pull request from a fork is recorded as `owner/repo:branch`, so that it can't pass for a
+    branch of this repository.
+  - Each work tree has its own archive, so removing a linked one deletes its runs.
   - The scope is stored as unknown (task 10). `--mode` defaults to `incremental` if the report
     says so, else `full`, so a run limited to a diff needs `--mode diff`.
   - The git state is read at ingest, not when the engine ran. Wrapper mode (phase 2) closes
@@ -358,8 +362,8 @@ stability test reports a match rate you trust.
 - [ ] Wrapper mode `mutrends run -- <engine cmd>` with engine presets
       (StrykerJS, irradiate: report path, scope from arguments)
   - Close a gap of explicit ingest (task 8): it reads the git state after the engine ran, so a
-    change to a test or another file that is made or undone in between goes unnoticed, and the
-    dirty flag or even the commit can be wrong. The wrapper has to capture the state before the
+    change to a file the report has no source for (a helper, a configuration) that is made or
+    undone in between goes unnoticed, and the dirty flag or even the commit can be wrong. The wrapper has to capture the state before the
     run and hand it to `ingest`, which captures it itself today. Decide what to do if the state
     has changed by the end of the run (e.g. mark the run ephemeral).
 - [ ] Fallback if irradiate doesn't work out: cosmic-ray via its Stryker-report adapter

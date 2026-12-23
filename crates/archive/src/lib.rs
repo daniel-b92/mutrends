@@ -76,7 +76,7 @@ pub struct RunMetadata {
     /// The short name of the branch, if known.
     pub branch: Option<String>,
     /// Whether what ran was not what the commit has: tracked files differed from it, or the
-    /// run mutated files git doesn't track. See [`RunMetadata::is_ephemeral`].
+    /// report has files git doesn't track. See [`RunMetadata::is_ephemeral`].
     pub dirty: bool,
     pub engine: Engine,
     pub mode: Mode,
@@ -305,15 +305,28 @@ impl Archive {
     /// it doesn't notice damage after the metadata.
     pub fn metadata(&self, id: &RunId) -> Result<RunMetadata, ArchiveError> {
         let path = self.path(id);
-        let compressed = read_file(&path)?;
-        let mut line = Vec::new();
-        BufReader::new(GzDecoder::new(compressed.as_slice()))
-            .read_until(b'\n', &mut line)
-            .map_err(|e| corrupt(&path, e))?;
-        if !line.ends_with(b"\n") {
-            return Err(corrupt(&path, "no metadata line"));
-        }
+        let line = unpack_header(&path, &read_file(&path)?)?;
         parse_header(&path, &line)
+    }
+
+    /// The runs that have exactly this report, oldest first.
+    ///
+    /// The metadata of every run is read, so a run whose metadata is damaged is an error. Other
+    /// reports are only unpacked if they have the same length.
+    pub fn with_report(&self, report: &[u8]) -> Result<Vec<(RunId, RunMetadata)>, ArchiveError> {
+        let mut found = Vec::new();
+        for id in self.runs()? {
+            let path = self.path(&id);
+            let compressed = read_file(&path)?;
+            let line = unpack_header(&path, &compressed)?;
+            let metadata = parse_header(&path, &line)?;
+            // A gzip file ends with the length of its content, modulo 2^32.
+            let length = ((line.len() + report.len()) as u32).to_le_bytes();
+            if compressed.ends_with(&length) && self.read(&id)?.report == report {
+                found.push((id, metadata));
+            }
+        }
+        Ok(found)
     }
 
     fn path(&self, id: &RunId) -> PathBuf {
@@ -363,6 +376,18 @@ fn corrupt(path: &Path, reason: impl ToString) -> ArchiveError {
         path: path.to_path_buf(),
         reason: reason.to_string(),
     }
+}
+
+/// The first line of the run file at `path`, with its `\n`. The rest isn't unpacked.
+fn unpack_header(path: &Path, compressed: &[u8]) -> Result<Vec<u8>, ArchiveError> {
+    let mut line = Vec::new();
+    BufReader::new(GzDecoder::new(compressed))
+        .read_until(b'\n', &mut line)
+        .map_err(|e| corrupt(path, e))?;
+    if !line.ends_with(b"\n") {
+        return Err(corrupt(path, "no metadata line"));
+    }
+    Ok(line)
 }
 
 /// The metadata in the first line of the run file at `path`.

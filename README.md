@@ -34,8 +34,13 @@ reporter of StrykerJS, and it stores each run in `.mutrends/archive/` at the top
 repository, which git ignores.
 
 Ingest a report before you commit again: it is recorded for the current commit, and it is
-refused if its files differ from those in the work tree. A run with uncommitted changes is
-marked as ephemeral, for your local view only. `mutrends ingest --help` lists the options.
+refused if its files or tests differ from those in the work tree, or if it was already ingested
+for another commit. A run with uncommitted changes is marked as ephemeral, for your local view
+only. `mutrends ingest --help` lists the options.
+
+Each work tree has its own archive. If you use `git worktree`, copy the files in
+`.mutrends/archive/` to the archive of another work tree before you remove one: `git worktree
+remove` deletes them without a warning.
 
 Planned, not implemented yet:
 

@@ -3,13 +3,15 @@
 use std::env;
 use std::error::Error;
 use std::fs;
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::builder::NonEmptyStringValueParser;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use mutrends_archive::{Mode, Origin};
-use mutrends_ingest::ingest::{Outcome, Request, Stored, ingest};
+use mutrends_ingest::ingest::{IngestError, Outcome, Request, Stored, ingest};
+use serde_json::Value;
 
 /// Mutation testing with memory.
 #[derive(Parser)]
@@ -46,7 +48,8 @@ struct IngestArgs {
     #[arg(long)]
     origin: Option<OriginArg>,
 
-    /// The branch of the run [default: the current one, or the one CI names]
+    /// The branch of the run [default: the current one, or the one CI names, as OWNER/REPO:BRANCH
+    /// if it is in a fork]
     #[arg(long, value_parser = NonEmptyStringValueParser::new())]
     branch: Option<String>,
 
@@ -63,7 +66,8 @@ struct IngestArgs {
     #[arg(long, value_name = "SECONDS", value_parser = parse_seconds)]
     duration: Option<u64>,
 
-    /// Store the report even if it was already ingested for this commit.
+    /// Store the report even if it was already ingested. Only for an engine that ran again and
+    /// wrote the same report.
     #[arg(long)]
     again: bool,
 }
@@ -127,12 +131,23 @@ fn run_ingest(args: IngestArgs) -> Result<(), Box<dyn Error>> {
         again: args.again,
     };
 
-    match ingest(&report, &request)? {
-        Outcome::Stored(stored) => print_summary(&stored),
-        Outcome::AlreadyArchived(id) => println!(
-            "Already ingested for this commit as run {id}, nothing stored. \
-             Use --again to store it as another run."
-        ),
+    let outcome = ingest(&report, &request).map_err(|error| match error {
+        IngestError::StoredForOtherCommit { .. } => {
+            format!("{error}. If the engine did run again and wrote the same report, use --again.")
+                .into()
+        }
+        error => Box::<dyn Error>::from(error),
+    })?;
+
+    // The archive is done. If the output fails now, that must not look like a failed ingest: the
+    // caller would store the run again.
+    match print_outcome(&mut io::stdout().lock(), &outcome) {
+        // Whoever read the output has seen enough, e.g. `head`.
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {}
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "warning: printing the summary failed: {e}");
+        }
+        Ok(()) => {}
     }
     Ok(())
 }
@@ -143,25 +158,65 @@ fn running_in_ci() -> bool {
 }
 
 /// The branch according to GitHub Actions or GitLab CI, which check out a detached `HEAD`.
+///
+/// Only asked for a detached `HEAD`: a workflow that checks out a fork's branch by name gets that
+/// name, and has to pass `--branch`.
 fn ci_branch() -> Option<String> {
     let var = |name| {
         env::var(name)
             .ok()
             .filter(|value: &String| !value.is_empty())
     };
-    // The source branch of a pull request first: the ref of such a run is not a branch.
-    var("GITHUB_HEAD_REF")
-        .or_else(|| {
-            var("GITHUB_REF_NAME").filter(|_| var("GITHUB_REF_TYPE").as_deref() == Some("branch"))
-        })
-        .or_else(|| var("CI_MERGE_REQUEST_SOURCE_BRANCH_NAME"))
+    // The source branch of a pull request first, and nothing else if there is one: the ref of
+    // such a run is not a branch, although GitHub says so.
+    if let Some(branch) = var("GITHUB_HEAD_REF") {
+        let event = fs::read(var("GITHUB_EVENT_PATH")?).ok()?;
+        let event: Value = serde_json::from_slice(&event).ok()?;
+        let repository = |side: &str| event["pull_request"][side]["repo"]["full_name"].as_str();
+        return source_branch(&branch, repository("head"), repository("base"));
+    }
+    if let Some(branch) = var("CI_MERGE_REQUEST_SOURCE_BRANCH_NAME") {
+        return source_branch(
+            &branch,
+            var("CI_MERGE_REQUEST_SOURCE_PROJECT_PATH").as_deref(),
+            var("CI_MERGE_REQUEST_PROJECT_PATH").as_deref(),
+        );
+    }
+    var("GITHUB_REF_NAME")
+        .filter(|_| var("GITHUB_REF_TYPE").as_deref() == Some("branch"))
         .or_else(|| var("CI_COMMIT_BRANCH"))
+}
+
+/// The name for the source branch of a pull request from the repository `source` to `target`.
+///
+/// A fork's branch must not pass for the branch of the same name in this repository. Its name
+/// here can't be one of a branch, since git allows no `:` in them. If one of the repositories
+/// isn't known (the fork may have been deleted), neither is the branch.
+fn source_branch(branch: &str, source: Option<&str>, target: Option<&str>) -> Option<String> {
+    let source = source?;
+    Some(if source == target? {
+        branch.to_string()
+    } else {
+        format!("{source}:{branch}")
+    })
 }
 
 /// How many untracked files the summary names.
 const NAMED_FILES: usize = 3;
 
-fn print_summary(stored: &Stored) {
+fn print_outcome(out: &mut impl Write, outcome: &Outcome) -> io::Result<()> {
+    match outcome {
+        Outcome::Stored(stored) => print_summary(out, stored)?,
+        Outcome::AlreadyArchived(id) => writeln!(
+            out,
+            "Already ingested for this commit as run {id}, nothing stored. \
+             Use --again to store it as another run."
+        )?,
+    }
+    out.flush()
+}
+
+fn print_summary(out: &mut impl Write, stored: &Stored) -> io::Result<()> {
     let metadata = &stored.metadata;
     let commit = metadata.commit.get(..12).unwrap_or(&metadata.commit);
     let branch = match &metadata.branch {
@@ -182,14 +237,15 @@ fn print_summary(stored: &Stored) {
         Origin::Local => "local",
     };
 
-    println!("Ingested run {}", stored.id);
-    println!("  commit:   {commit} {branch}");
-    println!(
+    writeln!(out, "Ingested run {}", stored.id)?;
+    writeln!(out, "  commit:   {commit} {branch}")?;
+    writeln!(
+        out,
         "  engine:   {}{version}, {mode} run, {origin}",
         metadata.engine.name
-    );
+    )?;
     if !metadata.run_dir.is_empty() {
-        println!("  run dir:  {}", metadata.run_dir);
+        writeln!(out, "  run dir:  {}", metadata.run_dir)?;
     }
     let mutants: usize = stored.statuses.values().sum();
     let statuses: Vec<String> = stored
@@ -197,19 +253,23 @@ fn print_summary(stored: &Stored) {
         .iter()
         .map(|(status, count)| format!("{count} {status:?}"))
         .collect();
-    println!(
+    writeln!(
+        out,
         "  report:   {} in {}",
         count(mutants, "mutant"),
         count(stored.files, "file")
-    );
+    )?;
     if !statuses.is_empty() {
-        println!("  statuses: {}", statuses.join(", "));
+        writeln!(out, "  statuses: {}", statuses.join(", "))?;
     }
 
     if metadata.is_ephemeral() {
-        println!("Ephemeral: this run belongs to no commit and is for the local view only.");
+        writeln!(
+            out,
+            "Ephemeral: this run belongs to no commit and is for the local view only."
+        )?;
         if stored.untracked.is_empty() {
-            println!("  Tracked files differ from the commit.");
+            writeln!(out, "  Tracked files differ from the commit.")?;
         } else {
             let named = stored.untracked.iter().take(NAMED_FILES);
             let mut files = named.cloned().collect::<Vec<_>>().join(", ");
@@ -217,9 +277,10 @@ fn print_summary(stored: &Stored) {
             if more > 0 {
                 files += &format!(" and {more} more");
             }
-            println!("  Git doesn't track mutated files: {files}");
+            writeln!(out, "  Git doesn't track files of the report: {files}")?;
         }
     }
+    Ok(())
 }
 
 fn count(n: usize, noun: &str) -> String {

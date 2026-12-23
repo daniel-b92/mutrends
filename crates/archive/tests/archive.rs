@@ -403,3 +403,22 @@ fn the_metadata_is_read_without_the_report() {
         assert!(matches!(error, ArchiveError::Corrupt { .. }), "{error}");
     }
 }
+
+#[test]
+fn finds_the_runs_that_have_a_report() {
+    let dir = TempDir::new().unwrap();
+    let archive = Archive::new(dir.path());
+    assert_eq!(archive.with_report(b"report").unwrap(), []);
+
+    let first = archive.append(&metadata(1), b"report").unwrap();
+    // As long as the first one, but not the same.
+    archive.append(&metadata(2), b"REPORT").unwrap();
+    archive.append(&metadata(3), b"longer report").unwrap();
+    let last = archive.append(&metadata(4), b"report").unwrap();
+
+    assert_eq!(
+        archive.with_report(b"report").unwrap(),
+        [(first, metadata(1)), (last, metadata(4))]
+    );
+    assert_eq!(archive.with_report(b"other").unwrap(), []);
+}

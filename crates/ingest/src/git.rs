@@ -29,6 +29,8 @@
 //!   still counts as clean. Counting them would turn every run dirty that leaves its own output
 //!   (`.mutrends/`, `.stryker-tmp/`) outside `.gitignore`. [`crate::ingest`] checks the report's
 //!   files against the index instead.
+//! - **Files git is told not to look at count as unchanged:** local changes to a tracked file marked
+//!   `assume-unchanged` or `skip-worktree` don't make the tree dirty, like in `git status`.
 //! - Submodules are checked as configured (`submodule.<name>.ignore`), like `git status` does.
 //! - Bare repositories and repositories without a commit are errors: such a run belongs to no
 //!   commit.
@@ -114,21 +116,46 @@ impl GitContext {
     }
 }
 
-/// Those of `paths` that the index of the work tree at `root` doesn't have, in their order.
+/// What git knows about a path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Tracking {
+    /// It is in the index, whether or not a `.gitignore` matches it.
+    Tracked,
+    /// It is not in the index, and git is told to ignore it.
+    Ignored,
+    /// Neither.
+    Untracked,
+}
+
+/// What git knows about each of `paths` in the work tree at `root`, in their order.
 ///
-/// The paths are relative to `root` and use `/`.
-pub(crate) fn untracked(root: &Path, paths: &[String]) -> Result<Vec<String>, GitError> {
+/// The paths are relative to `root`, use `/` and don't have to exist.
+pub(crate) fn tracking(root: &Path, paths: &[String]) -> Result<Vec<Tracking>, GitError> {
     let read = |e: &dyn std::fmt::Display| GitError::Read {
         root: root.to_path_buf(),
         reason: e.to_string(),
     };
     let repo = gix::open(root).map_err(|e| read(&e))?;
     let index = repo.index_or_empty().map_err(|e| read(&e))?;
-    Ok(paths
+    let source = gix::worktree::stack::state::ignore::Source::WorktreeThenIdMappingIfNotSkipped;
+    let mut excludes = repo.excludes(&index, None, source).map_err(|e| read(&e))?;
+    paths
         .iter()
-        .filter(|path| index.entry_by_path(path.as_str().into()).is_none())
-        .cloned()
-        .collect())
+        .map(|path| {
+            if index.entry_by_path(path.as_str().into()).is_some() {
+                return Ok(Tracking::Tracked);
+            }
+            let ignored = excludes
+                .at_path(path, None)
+                .map_err(|e| read(&e))?
+                .is_excluded();
+            Ok(if ignored {
+                Tracking::Ignored
+            } else {
+                Tracking::Untracked
+            })
+        })
+        .collect()
 }
 
 /// Whether tracked files differ from `HEAD`, in the index or in the work tree.

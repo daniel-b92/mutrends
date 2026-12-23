@@ -18,27 +18,45 @@
 //! An archived run can't be removed, so a report that doesn't belong to the work tree is
 //! refused:
 //!
-//! - Each file of the report is in the run directory, with the source the report has. A byte
-//!   order mark and the kind of line endings don't count. This catches a wrong run directory and
-//!   a report of other code, such as one that was made before the last commit.
+//! - The report has mutated files. A run without any says nothing, and its run directory can't be
+//!   checked.
+//! - Each file of the report, mutated or test, is in the run directory, with the source the report
+//!   has. A byte order mark and the kind of line endings don't count. This catches a wrong run
+//!   directory and a report of other code, such as one that was made before the last commit.
+//!   Test files are left out if the report has no source for them, if they are outside the work
+//!   tree, or if git ignores them (compiled tests): no commit has those.
+//! - The report wasn't stored for another commit already. It is most likely left over from
+//!   then, because the engine didn't run or failed.
 //!
 //! The run is ephemeral (see the roadmap) if tracked files differ from `HEAD`, or if git doesn't
-//! track a file of the report: either way, what ran belongs to no commit.
+//! track one of the files that were compared: either way, what ran belongs to no commit.
 //!
-//! The same report is stored once per commit, so a repeated CI step adds nothing
-//! ([`Request::again`] stores it anyway).
+//! The same report is stored once per commit, so a repeated CI step adds nothing. An ephemeral
+//! run doesn't count as an earlier one of a clean run, for the same or another commit: the
+//! report may be ingested on a dirty tree first and after the commit again.
+//!
+//! [`Request::again`] stores a report that was stored before. That is needed if the engine did
+//! run again and wrote the very same report, e.g. an incremental run that had nothing to do.
 //!
 //! # Known limitations
 //!
 //! - The git state is read at ingest, not when the engine ran. Only the report's files are
-//!   compared: a change to a test or another file that was made or undone in between is not
-//!   noticed.
+//!   compared: a change to another file (a helper, a configuration, a test file the report has no
+//!   source for) that was made or undone in between is not noticed.
+//! - Local changes to a file marked `assume-unchanged` or `skip-worktree` are not noticed (see
+//!   [`crate::git`]): the run counts as clean.
+//! - The archive belongs to one work tree. `git worktree remove` deletes the archive of a linked
+//!   work tree without a warning, since git ignores it.
+//! - Without [`Request::run_dir`], the commit and the branch are those of the work tree that
+//!   contains [`Request::current_dir`], even if `projectRoot` is in another work tree or a submodule
+//!   nested inside it. Such a run is always ephemeral, since the outer tree doesn't track the files.
+//!   Giving the run directory records the right commit.
 //! - A file the report reaches through a symlink, and a file in a submodule, count as untracked.
-//! - Absolute paths in a report are refused.
+//! - Absolute paths of mutated files are refused.
 //! - `\` in a report's path is taken for a separator, on every system.
 //! - Two ingests of the same report at the same time can both store it.
-//! - To find a repeated report, the earlier runs are read. A damaged one, at least one of the
-//!   same commit, stops the ingest.
+//! - To find a repeated report, the metadata of all earlier runs is read. If one is damaged, that
+//!   stops the ingest.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -49,7 +67,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use mutrends_archive::{Archive, ArchiveError, Engine, Mode, Origin, RunId, RunMetadata};
 
-use crate::git::{self, GitContext, GitError};
+use crate::git::{self, GitContext, GitError, Tracking};
 use crate::report::{MutantStatus, Report, ReportError};
 
 /// What to ingest, and what the report doesn't say about the run.
@@ -71,7 +89,7 @@ pub struct Request {
     pub detached_branch: Option<String>,
     pub started_at_ms: Option<u64>,
     pub duration_ms: Option<u64>,
-    /// Store the report even if it already is in the archive for this commit.
+    /// Store the report even if it already is in the archive.
     pub again: bool,
 }
 
@@ -93,7 +111,8 @@ pub struct Stored {
     /// How many of the report's mutants have each status. In a partial or incremental run these
     /// are not the status counts of the project.
     pub statuses: BTreeMap<MutantStatus, usize>,
-    /// The report's files that git doesn't track, relative to the top of the work tree.
+    /// The report's mutated and test files that git doesn't track, relative to the top of the work
+    /// tree. Test files that git ignores are not listed.
     pub untracked: Vec<String>,
 }
 
@@ -128,6 +147,13 @@ pub enum IngestError {
          or the run directory is wrong"
     )]
     SourceDiffers { path: String },
+    #[error("the report has no mutated files")]
+    NoFiles,
+    #[error(
+        "this report was already ingested for commit {commit} as run {id}: \
+         it seems to be left over from an earlier run of the engine"
+    )]
+    StoredForOtherCommit { id: RunId, commit: String },
 }
 
 /// The path relative to the top of the work tree for the path `key` of a report that was made in
@@ -156,6 +182,9 @@ pub fn repo_path(run_dir: &str, key: &str) -> Option<String> {
 /// Checks the report and adds it to the archive of the work tree.
 pub fn ingest(json: &[u8], request: &Request) -> Result<Outcome, IngestError> {
     let report = Report::from_json(json)?;
+    if report.files.is_empty() {
+        return Err(IngestError::NoFiles);
+    }
 
     let explicit = match &request.run_dir {
         Some(dir) => Some(canonicalize(&request.current_dir.join(dir))?),
@@ -173,38 +202,49 @@ pub fn ingest(json: &[u8], request: &Request) -> Result<Outcome, IngestError> {
     };
     let relative = relative_dir(&run_dir, &root)?;
 
-    let mut paths = Vec::with_capacity(report.files.len());
+    let mut paths = Vec::new();
+    let mut sources = Vec::new();
     for (key, file) in &report.files {
         let path =
             repo_path(&relative, key).ok_or_else(|| IngestError::UnusablePath(key.clone()))?;
-        let on_disk = root.join(&path);
-        let source = match fs::read(&on_disk) {
-            Ok(source) => source,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                return Err(IngestError::MissingFile {
-                    path: key.clone(),
-                    run_dir,
-                });
-            }
-            Err(source) => {
-                return Err(IngestError::Io {
-                    path: on_disk,
-                    source,
-                });
-            }
-        };
-        if normalized(&String::from_utf8_lossy(&source)) != normalized(&file.source) {
-            return Err(IngestError::SourceDiffers { path });
-        }
         paths.push(path);
+        sources.push((key, &file.source));
     }
-    let untracked = git::untracked(&context.root, &paths)?;
+    for (key, file) in report.test_files.iter().flatten() {
+        if let (Some(path), Some(source)) = (repo_path(&relative, key), &file.source) {
+            paths.push(path);
+            sources.push((key, source));
+        }
+    }
+    let tracking = git::tracking(&context.root, &paths)?;
+    let mut untracked = Vec::new();
+    for (i, (path, tracking)) in paths.into_iter().zip(tracking).enumerate() {
+        let is_test = i >= report.files.len();
+        if is_test && tracking == Tracking::Ignored {
+            continue;
+        }
+        let (key, source) = sources[i];
+        check_source(&root, &path, source, key, &run_dir)?;
+        // A file with tests in it can be both mutated and a test file.
+        if tracking != Tracking::Tracked && !untracked.contains(&path) {
+            untracked.push(path);
+        }
+    }
+    let dirty = context.dirty || !untracked.is_empty();
 
     let archive = Archive::in_work_tree(&context.root);
-    if !request.again
-        && let Some(id) = find(&archive, &context.commit, json)?
-    {
-        return Ok(Outcome::AlreadyArchived(id));
+    if !request.again {
+        let mut earlier = archive.with_report(json)?;
+        earlier.retain(|(_, run)| dirty || !run.is_ephemeral());
+        if let Some((id, _)) = earlier.iter().find(|(_, run)| run.commit == context.commit) {
+            return Ok(Outcome::AlreadyArchived(id.clone()));
+        }
+        if let Some((id, run)) = earlier.pop() {
+            return Err(IngestError::StoredForOtherCommit {
+                id,
+                commit: run.commit,
+            });
+        }
     }
 
     let incremental = report
@@ -227,7 +267,7 @@ pub fn ingest(json: &[u8], request: &Request) -> Result<Outcome, IngestError> {
             .clone()
             .or(context.branch)
             .or_else(|| request.detached_branch.clone()),
-        dirty: context.dirty || !untracked.is_empty(),
+        dirty,
         engine: Engine {
             name: request.engine.clone(),
             version: report
@@ -255,6 +295,36 @@ pub fn ingest(json: &[u8], request: &Request) -> Result<Outcome, IngestError> {
         statuses,
         untracked,
     })))
+}
+
+/// Checks that the file at `path`, which the report calls `key`, has the source the report has.
+fn check_source(
+    root: &Path,
+    path: &str,
+    source: &str,
+    key: &str,
+    run_dir: &Path,
+) -> Result<(), IngestError> {
+    let on_disk = root.join(path);
+    let current = fs::read(&on_disk).map_err(|e| {
+        if e.kind() == io::ErrorKind::NotFound {
+            IngestError::MissingFile {
+                path: key.to_string(),
+                run_dir: run_dir.to_path_buf(),
+            }
+        } else {
+            IngestError::Io {
+                path: on_disk,
+                source: e,
+            }
+        }
+    })?;
+    if normalized(&String::from_utf8_lossy(&current)) != normalized(source) {
+        return Err(IngestError::SourceDiffers {
+            path: path.to_string(),
+        });
+    }
+    Ok(())
 }
 
 fn canonicalize(path: &Path) -> Result<PathBuf, IngestError> {
@@ -299,17 +369,6 @@ fn normalized(source: &str) -> Cow<'_, str> {
     } else {
         source.into()
     }
-}
-
-/// The run that has `report` for `commit`, if there is one.
-fn find(archive: &Archive, commit: &str, report: &[u8]) -> Result<Option<RunId>, ArchiveError> {
-    for id in archive.runs()? {
-        // The metadata first: only the few runs of this commit need their report unpacked.
-        if archive.metadata(&id)?.commit == commit && archive.read(&id)?.report == report {
-            return Ok(Some(id));
-        }
-    }
-    Ok(None)
 }
 
 fn now_ms() -> u64 {

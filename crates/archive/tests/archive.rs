@@ -317,3 +317,69 @@ fn the_work_tree_archive_keeps_itself_out_of_git() {
 
     assert_eq!(fs::read_to_string(&gitignore).unwrap(), "mine\n");
 }
+
+/// Kills the first append at its first write, by running this test again in a process that may
+/// not write to files.
+#[cfg(unix)]
+#[test]
+fn an_interrupted_first_append_does_not_leave_the_archive_visible_to_git() {
+    use std::process::Command;
+
+    const ROOT: &str = "MUTRENDS_TEST_INTERRUPTED_ROOT";
+    if let Some(root) = std::env::var_os(ROOT) {
+        let _ = Archive::in_work_tree(Path::new(&root)).append(&metadata(1), b"report");
+        return;
+    }
+
+    let dir = TempDir::new().unwrap();
+    let interrupted = Command::new("sh")
+        .args(["-c", "ulimit -c 0; ulimit -f 0; exec \"$0\" \"$@\""])
+        .arg(std::env::current_exe().unwrap())
+        .arg("--exact")
+        .arg("an_interrupted_first_append_does_not_leave_the_archive_visible_to_git")
+        .env(ROOT, dir.path())
+        .output()
+        .unwrap();
+    assert!(!interrupted.status.success(), "{interrupted:?}");
+    assert!(dir.path().join(".mutrends").exists(), "{interrupted:?}");
+    let archive = Archive::in_work_tree(dir.path());
+    assert_eq!(archive.runs().unwrap(), []);
+
+    archive.append(&metadata(2), b"report").unwrap();
+
+    let gitignore = dir.path().join(".mutrends/.gitignore");
+    assert_eq!(fs::read_to_string(&gitignore).unwrap(), "*\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_append_has_not_stored_the_run() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new().unwrap();
+    let archive = Archive::new(dir.path().join("archive"));
+    fs::create_dir(archive.dir()).unwrap();
+    let set_mode =
+        |mode| fs::set_permissions(archive.dir(), fs::Permissions::from_mode(mode)).unwrap();
+    // Files can be created in it, but it can't be opened, except by root.
+    set_mode(0o300);
+
+    let result = archive.append(&metadata(1), b"report");
+
+    set_mode(0o700);
+    let stored: Vec<_> = result.into_iter().collect();
+    assert_eq!(archive.runs().unwrap(), stored);
+}
+
+#[test]
+fn a_file_that_cannot_be_read_is_not_reported_as_damaged() {
+    let dir = TempDir::new().unwrap();
+    let archive = Archive::new(dir.path());
+    // Opening a directory works on Unix, only reading it fails.
+    fs::create_dir(dir.path().join("planted.run.gz")).unwrap();
+    let id = archive.runs().unwrap().pop().unwrap();
+
+    let error = archive.read(&id).unwrap_err();
+
+    assert!(matches!(error, ArchiveError::Io { .. }), "{error}");
+}

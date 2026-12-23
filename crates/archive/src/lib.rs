@@ -23,7 +23,8 @@
 //!   replaces a file. Appending the same metadata and report again is
 //!   [`ArchiveError::AlreadyArchived`].
 //! - **All or nothing:** a run is written to a temporary file (`.tmp-*`, ignored by readers) and
-//!   only then given its name, so an interrupted append leaves no half-written run.
+//!   only then given its name, so an interrupted append leaves no half-written run. An append
+//!   that fails, other than with [`ArchiveError::AlreadyArchived`], has not stored the run.
 //! - A damaged or cut-off file is an error when it is read, never a shorter report: gzip
 //!   carries the length and checksum of its content.
 //! - Since names depend only on content, two archives are merged by copying the files of one
@@ -39,9 +40,13 @@
 //!
 //! - The same report recorded at two different times is two runs: the archive doesn't know
 //!   whether the engine ran twice.
+//! - Where a directory can't be synced (on Windows and some network file systems), a power failure
+//!   right after an append can lose the new run. This is not reported.
 //! - The content isn't checked: whether the report parses is up to whoever appends it.
 
-use std::fs::{self, File};
+use std::fs;
+#[cfg(unix)]
+use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -228,13 +233,14 @@ impl Archive {
             path: path.clone(),
             source,
         };
-        // In the same directory, so that giving it its name doesn't copy it. Removed on drop.
-        let mut builder = tempfile::Builder::new();
-        builder.prefix(".tmp-");
-        // Like any new file, limited by the umask. Temporary files are private by default.
+        // Opened up front: once the run has its name, nothing may fail any more. Only Unix can
+        // open a directory.
         #[cfg(unix)]
-        builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666));
-        let mut file = builder.tempfile_in(&self.dir).map_err(io)?;
+        let dir = File::open(&self.dir).map_err(|source| ArchiveError::Io {
+            path: self.dir.clone(),
+            source,
+        })?;
+        let mut file = temp_file(&self.dir).map_err(io)?;
         let mut gzip = GzEncoder::new(file.as_file_mut(), Compression::default());
         gzip.write_all(&header).map_err(io)?;
         gzip.write_all(report).map_err(io)?;
@@ -247,11 +253,10 @@ impl Archive {
                 io(e.error)
             }
         })?;
-        // Makes the new name survive a power failure. Only Unix can open a directory.
+        // Makes the new name survive a power failure. The run is stored even if this fails, and an
+        // error would invite the caller to store it again.
         #[cfg(unix)]
-        File::open(&self.dir)
-            .and_then(|dir| dir.sync_all())
-            .map_err(io)?;
+        let _ = dir.sync_all();
         Ok(id)
     }
 
@@ -286,7 +291,8 @@ impl Archive {
         }
 
         let path = self.path(id);
-        let file = File::open(&path).map_err(|source| ArchiveError::Io {
+        // Read before decoding, to tell a file that can't be read from one that is damaged.
+        let compressed = fs::read(&path).map_err(|source| ArchiveError::Io {
             path: path.clone(),
             source,
         })?;
@@ -295,7 +301,7 @@ impl Archive {
             reason,
         };
         let mut content = Vec::new();
-        GzDecoder::new(file)
+        GzDecoder::new(compressed.as_slice())
             .read_to_end(&mut content)
             .map_err(|e| corrupt(e.to_string()))?;
         let end = content
@@ -326,13 +332,35 @@ impl Archive {
             return Ok(());
         };
         let path = ignored.join(".gitignore");
-        match File::create_new(&path).and_then(|mut file| file.write_all(b"*\n")) {
-            Err(source) if source.kind() != io::ErrorKind::AlreadyExists => {
-                Err(ArchiveError::Io { path, source })
-            }
-            _ => Ok(()),
+        if path.exists() {
+            return Ok(());
         }
+        // Complete or not there at all: a file that is there is never written again.
+        let write = || {
+            let mut file = temp_file(ignored)?;
+            file.write_all(b"*\n")?;
+            file.as_file().sync_all()?;
+            match file.persist_noclobber(&path) {
+                Err(e) if e.error.kind() != io::ErrorKind::AlreadyExists => Err(e.error),
+                _ => Ok(()),
+            }
+        };
+        write().map_err(|source| ArchiveError::Io {
+            path: path.clone(),
+            source,
+        })
     }
+}
+
+/// A temporary file in `dir`, where it will get its final name: that way, naming it doesn't copy
+/// it. Removed on drop.
+fn temp_file(dir: &Path) -> io::Result<tempfile::NamedTempFile> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".tmp-");
+    // Like any new file, limited by the umask. Temporary files are private by default.
+    #[cfg(unix)]
+    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666));
+    builder.tempfile_in(dir)
 }
 
 /// The first line of a run file, with its `\n`.

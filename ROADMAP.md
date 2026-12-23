@@ -294,9 +294,12 @@ archive nor SQLite.
     A report whose `projectRoot` is in another work tree is refused, unless `--run-dir` is given.
   - The same report is stored once per commit, engine and run directory, and refused for another
     commit, where it is most likely left over; `--again` stores it anyway. An ephemeral run only
-    blocks another ephemeral one of the same commit.
-  - A pull request from a fork is recorded as `owner/repo:branch`, so that it can't pass for a
-    branch of this repository. The branch CI names is only recorded for the commit CI started for.
+    blocks another ephemeral one of the same commit. A clean run of that commit is stored with a
+    warning, since the changes were undone, not committed.
+  - A pull request from a fork is recorded as `owner/repo:branch`, so that it doesn't pass
+    for a branch of this repository, even if the workflow checked it out by name. The branch CI
+    names is only recorded for the commit CI started for, so a workflow that may check out a newer
+    commit by name has to pass `--branch`.
   - Each work tree has its own archive, so removing a linked one deletes its runs.
   - The scope is stored as unknown (task 10). `--mode` defaults to `incremental` if the report
     says so, else `full`, so a run limited to a diff needs `--mode diff`.
@@ -365,9 +368,10 @@ stability test reports a match rate you trust.
       (StrykerJS, irradiate: report path, scope from arguments)
   - Close a gap of explicit ingest (task 8): it reads the git state after the engine ran, so a
     change to a file the report has no source for (a helper, a configuration) that is made or
-    undone in between goes unnoticed, and the dirty flag or even the commit can be wrong. The wrapper has to capture the state before the
-    run and hand it to `ingest`, which captures it itself today. Decide what to do if the state
-    has changed by the end of the run (e.g. mark the run ephemeral).
+    undone in between goes unnoticed, and the dirty flag or even the commit can be wrong. The
+    wrapper has to capture the state before the run and hand it to `ingest`, which captures it
+    itself today. Decide what to do if the state has changed by the end of the run (e.g. mark the
+    run ephemeral).
 - [ ] Fallback if irradiate doesn't work out: cosmic-ray via its Stryker-report adapter
 - [ ] Review the abstraction and refactor where needed
 

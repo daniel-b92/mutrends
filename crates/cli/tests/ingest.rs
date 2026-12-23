@@ -335,21 +335,94 @@ fn branch_of_pull_request(
     sha: &str,
     head_sha: &str,
 ) -> Option<String> {
+    let vars = [("GITHUB_HEAD_REF", "topic")];
+    branch_of_pull_request_event(repo, head_repo, ref_name, sha, head_sha, &vars)
+}
+
+/// Like [`branch_of_pull_request`], but with `GITHUB_HEAD_REF` only if it is in `vars`.
+#[track_caller]
+fn branch_of_pull_request_event(
+    repo: &Repo,
+    head_repo: Value,
+    ref_name: &str,
+    sha: &str,
+    head_sha: &str,
+    vars: &[(&str, &str)],
+) -> Option<String> {
     let path = repo.reports.path().join("event.json");
     let event = json!({ "pull_request": {
         "head": { "ref": "topic", "sha": head_sha, "repo": head_repo },
         "base": { "ref": "main", "repo": { "full_name": "owner/project" } }
     }});
     fs::write(&path, bytes(&event)).unwrap();
-    let vars = [
-        ("GITHUB_HEAD_REF", "topic"),
+    let mut all = vec![
         ("GITHUB_EVENT_PATH", path.to_str().unwrap()),
         ("GITHUB_REF", ref_name),
-        ("GITHUB_REF_NAME", ref_name.split_once('/').unwrap().1),
+        ("GITHUB_REF_NAME", ref_name.splitn(3, '/').nth(2).unwrap()),
         ("GITHUB_REF_TYPE", "branch"),
         ("GITHUB_SHA", sha),
     ];
-    branch_in_ci(repo, &vars)
+    all.extend(vars);
+    branch_in_ci(repo, &all)
+}
+
+/// GitHub sets no `GITHUB_HEAD_REF` for `pull_request_review`, and calls `7/merge` a branch.
+#[test]
+fn a_github_pull_request_event_without_a_head_ref_is_on_the_source_branch() {
+    let merge = "refs/pull/7/merge";
+    let branch = |name: &str| {
+        let (repo, commit) = detached();
+        let head_repo = json!({ "full_name": name });
+        branch_of_pull_request_event(&repo, head_repo, merge, &commit, OTHER_COMMIT, &[])
+    };
+    assert_eq!(branch("owner/project").as_deref(), Some("topic"));
+    let fork = branch("someone/project");
+    assert_eq!(fork.as_deref(), Some("someone/project:topic"));
+
+    // Without the event, the branch isn't known.
+    let (repo, commit) = detached();
+    let vars = [
+        ("GITHUB_REF", merge),
+        ("GITHUB_REF_NAME", "7/merge"),
+        ("GITHUB_REF_TYPE", "branch"),
+        ("GITHUB_SHA", &commit),
+    ];
+    assert_eq!(branch_in_ci(&repo, &vars), None);
+}
+
+/// A workflow can check out the branch of a pull request by name, so that `HEAD` is attached.
+#[test]
+fn a_fork_s_branch_that_is_checked_out_by_name_is_not_one_of_this_repository() {
+    let attached = || {
+        let repo = Repo::new(&["a.js"]);
+        git(repo.path(), &["checkout", "-q", "-b", "topic"]);
+        let commit = git(repo.path(), &["rev-parse", "HEAD"]);
+        (repo, commit)
+    };
+    let github = |name: &str, on_head: bool| {
+        let (repo, commit) = attached();
+        let head = if on_head { &commit } else { OTHER_COMMIT };
+        let head_repo = json!({ "full_name": name });
+        branch_of_pull_request(&repo, head_repo, "refs/pull/7/merge", OTHER_COMMIT, head)
+    };
+    let fork = github("someone/project", true);
+    assert_eq!(fork.as_deref(), Some("someone/project:topic"));
+    assert_eq!(github("owner/project", true).as_deref(), Some("topic"));
+    // CI says nothing about this commit, which may be one of this repository.
+    assert_eq!(github("someone/project", false).as_deref(), Some("topic"));
+
+    let (repo, commit) = attached();
+    let vars = [
+        ("CI_MERGE_REQUEST_PROJECT_PATH", "group/project"),
+        ("CI_MERGE_REQUEST_SOURCE_PROJECT_PATH", "someone/project"),
+        ("CI_MERGE_REQUEST_SOURCE_BRANCH_NAME", "topic"),
+        ("CI_COMMIT_SHA", &commit),
+    ];
+    let args = ["--again", "--branch", "mine"];
+    let fork = branch_in_ci(&repo, &vars);
+    assert_eq!(fork.as_deref(), Some("someone/project:topic"));
+    succeeded(&repo.ingest_in("", &bytes(&report(&["a.js"])), &args, &vars));
+    assert_eq!(repo.runs()[1].metadata.branch.as_deref(), Some("mine"));
 }
 
 #[test]
@@ -619,7 +692,15 @@ fn an_ephemeral_run_does_not_stand_in_for_a_clean_one() {
     assert!(repeated.contains("nothing stored"), "{repeated}");
 
     git(repo.path(), &["checkout", "-q", "lock"]);
-    succeeded(&repo.ingest(&report, &[]));
+    let out = repo.ingest(&report, &[]);
+    succeeded(&out);
+    // The engine may have used the change, and no commit has it.
+    let warning = String::from_utf8(out.stderr).unwrap();
+    let ephemeral = Archive::in_work_tree(repo.path()).runs().unwrap()[0].to_string();
+    assert!(
+        warning.starts_with("warning:") && warning.contains(&ephemeral),
+        "{warning}"
+    );
 
     let dirty: Vec<bool> = repo.runs().iter().map(|run| run.metadata.dirty).collect();
     assert_eq!(dirty, [true, false]);
@@ -638,12 +719,29 @@ fn a_report_ingested_before_the_commit_can_be_ingested_after_it() {
     succeeded(&repo.ingest(&report, &[]));
     let commit = commit_all(repo.path());
 
-    succeeded(&repo.ingest(&report, &[]));
+    let out = repo.ingest(&report, &[]);
+    succeeded(&out);
+    assert_eq!(String::from_utf8(out.stderr).unwrap(), "");
 
     let runs = repo.runs();
     assert_eq!(runs.len(), 2);
     assert!(!runs[1].metadata.dirty);
     assert_eq!(runs[1].metadata.commit, commit);
+}
+
+/// `--again` says that the engine ran again, so the changes that were undone don't matter.
+#[test]
+fn a_run_after_undoing_changes_is_stored_without_a_warning_if_the_engine_ran_again() {
+    let repo = Repo::new(&["a.js", "helper.js"]);
+    let report = bytes(&report(&["a.js"]));
+    write(repo.path(), "helper.js", "changed\n");
+    succeeded(&repo.ingest(&report, &[]));
+    git(repo.path(), &["checkout", "-q", "helper.js"]);
+
+    let out = repo.ingest(&report, &["--again"]);
+
+    succeeded(&out);
+    assert_eq!(String::from_utf8(out.stderr).unwrap(), "");
 }
 
 #[test]

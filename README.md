@@ -41,6 +41,10 @@ files don't count, even if the run used them. If `ingest` can't compare all test
 tree (the report has no source for them, or they are compiled to a directory git ignores), it
 warns you about them. `mutrends ingest --help` lists the options.
 
+In CI, a pull request from a fork is recorded as `owner/repo:branch`. If your workflow checks out
+the fork's branch by name, pass that as `--branch`: the branch may have got a newer commit since
+the workflow was started, and the run would then be recorded for your own branch of that name.
+
 Don't commit files the engine writes, such as its report or the incremental file of StrykerJS:
 each run that changes one is marked as ephemeral.
 

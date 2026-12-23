@@ -44,7 +44,9 @@
 //! engine or in another run directory doesn't count: two packages with the same files can have the
 //! same report. An ephemeral run belongs to no commit, so it only counts for another ephemeral run
 //! on top of the same commit: the report may be ingested on a dirty tree first and after the commit
-//! again.
+//! again. If the changes were undone instead, the report is stored as a clean run, since they may
+//! have had nothing to do with it (a file the engine writes), and [`Stored::ephemeral_before`] names
+//! the ephemeral one.
 //!
 //! [`Request::again`] stores a report that was stored before. That is needed if the engine did
 //! run again and wrote the very same report, e.g. an incremental run that had nothing to do.
@@ -54,6 +56,11 @@
 //! - The git state is read at ingest, not when the engine ran. Only the report's files are
 //!   compared: a change to another file (a helper, a configuration, a test file the report has no
 //!   source for) that was made or undone in between is not noticed.
+//! - A report that was ingested on a dirty tree can be stored as a clean run of a later commit that
+//!   doesn't have the changes: whether they were committed or undone is not checked.
+//! - A fork's branch that is checked out by name is only told from the branch of that name in this
+//!   repository if CI says so for the commit. It doesn't if the branch got another commit after the
+//!   CI job was started, or if the fork was deleted.
 //! - If git tracks a file the engine writes, such as the report or StrykerJS's incremental file, the
 //!   run is ephemeral whenever the engine changed it. [`Stored::changed`] names it.
 //! - Local changes to a file marked `assume-unchanged` or `skip-worktree` are not noticed (see
@@ -103,22 +110,26 @@ pub struct Request {
     /// [`Mode::Full`] otherwise.
     pub mode: Option<Mode>,
     pub origin: Origin,
-    /// The branch, instead of the one `HEAD` points to.
+    /// The branch, instead of the one `HEAD` points to or CI names.
     pub branch: Option<String>,
-    /// The branch if `HEAD` points to none and `branch` is `None`.
-    pub detached_branch: Option<DetachedBranch>,
+    /// The branch according to CI. If it is in a fork, it wins over the one `HEAD` points to, which
+    /// only has the same name as one of this repository. Else it is for a detached `HEAD`.
+    pub ci_branch: Option<CiBranch>,
     pub started_at_ms: Option<u64>,
     pub duration_ms: Option<u64>,
     /// Store the report even if it already is in the archive.
     pub again: bool,
 }
 
-/// A branch that a detached `HEAD` is on, according to CI.
+/// The branch that `HEAD` is on, according to CI.
 #[derive(Debug, Clone)]
-pub struct DetachedBranch {
+pub struct CiBranch {
+    /// If the branch is in a fork, this has to tell it from those of this repository.
     pub name: String,
+    /// Whether the branch is in a fork.
+    pub fork: bool,
     /// The commits this is known for, as full ids. If `HEAD` is another one, it was checked out by
-    /// the CI job itself and may be on any branch, so none is recorded.
+    /// the CI job itself and may be on any branch, so this one is not recorded.
     pub commits: Vec<String>,
 }
 
@@ -126,7 +137,8 @@ pub struct DetachedBranch {
 #[derive(Debug, Clone)]
 pub enum Outcome {
     Stored(Box<Stored>),
-    /// The archive already has this report for this commit, engine and run directory, as this run. Nothing was stored.
+    /// The archive already has this report for this commit, engine and run directory, as this run.
+    /// Nothing was stored.
     AlreadyArchived(RunId),
 }
 
@@ -149,6 +161,10 @@ pub struct Stored {
     /// all compared with the work tree. Relative to the top of the work tree, and without files
     /// that git ignores. A directory without tracked files stands for its files.
     pub maybe_used: Vec<String>,
+    /// For a clean run: the latest ephemeral run on top of the same commit with this report. What
+    /// made it ephemeral was undone since, not committed, but the engine may have used it. `None`
+    /// with [`Request::again`], which says that the engine ran again.
+    pub ephemeral_before: Option<RunId>,
 }
 
 /// Why a report was not ingested.
@@ -294,13 +310,20 @@ pub fn ingest(json: &[u8], request: &Request) -> Result<Outcome, IngestError> {
     let dirty = context.dirty || !untracked.is_empty();
 
     let archive = Archive::in_work_tree(&context.root);
+    let mut ephemeral_before = None;
     if !request.again {
         let mut earlier = archive.with_report(json)?;
         earlier.retain(|(_, run)| {
             run.run_dir == relative
                 && run.engine.name == request.engine
-                && (!run.is_ephemeral() || (dirty && run.commit == context.commit))
+                && (!run.is_ephemeral() || run.commit == context.commit)
         });
+        if !dirty {
+            // They don't count for a clean run, but `HEAD` is still the same: the changes can't have
+            // been committed.
+            let ephemeral = earlier.extract_if(.., |(_, run)| run.is_ephemeral());
+            ephemeral_before = ephemeral.last().map(|(id, _)| id);
+        }
         if let Some((id, _)) = earlier.iter().find(|(_, run)| run.commit == context.commit) {
             return Ok(Outcome::AlreadyArchived(id.clone()));
         }
@@ -329,20 +352,21 @@ pub fn ingest(json: &[u8], request: &Request) -> Result<Outcome, IngestError> {
     } else {
         Mode::Full
     };
-    let detached_branch = request
-        .detached_branch
+    let ci_branch = request
+        .ci_branch
         .as_ref()
-        .filter(|branch| branch.commits.contains(&context.commit))
-        .map(|branch| branch.name.clone());
+        .filter(|branch| branch.commits.contains(&context.commit));
+    let current_branch = match ci_branch {
+        Some(branch) if branch.fork => Some(branch.name.clone()),
+        _ => context
+            .branch
+            .or_else(|| ci_branch.map(|branch| branch.name.clone())),
+    };
     let metadata = RunMetadata {
         recorded_at_ms: now_ms(),
         commit: context.commit,
         parents: context.parents,
-        branch: request
-            .branch
-            .clone()
-            .or(context.branch)
-            .or(detached_branch),
+        branch: request.branch.clone().or(current_branch),
         dirty,
         engine: Engine {
             name: request.engine.clone(),
@@ -372,6 +396,7 @@ pub fn ingest(json: &[u8], request: &Request) -> Result<Outcome, IngestError> {
         changed: context.changed,
         untracked,
         maybe_used,
+        ephemeral_before,
     })))
 }
 

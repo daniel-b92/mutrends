@@ -10,7 +10,7 @@ use std::process::ExitCode;
 use clap::builder::NonEmptyStringValueParser;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use mutrends_archive::{Mode, Origin};
-use mutrends_ingest::ingest::{DetachedBranch, IngestError, Outcome, Request, Stored, ingest};
+use mutrends_ingest::ingest::{CiBranch, IngestError, Outcome, Request, Stored, ingest};
 use serde_json::Value;
 
 /// Mutation testing with memory.
@@ -48,8 +48,11 @@ struct IngestArgs {
     #[arg(long)]
     origin: Option<OriginArg>,
 
-    /// The branch of the run [default: the current one, or the one CI names for this commit, as
-    /// OWNER/REPO:BRANCH if it is in a fork]
+    /// The branch of the run [default: the current one, or the one CI names for this commit if
+    /// there is none or it is in a fork, then as OWNER/REPO:BRANCH]
+    ///
+    /// Give it if a CI job checks out a fork's branch by name and may get a newer commit than the
+    /// one it was started for: the run would be recorded for the branch of that name here.
     #[arg(long, value_parser = NonEmptyStringValueParser::new())]
     branch: Option<String>,
 
@@ -125,7 +128,7 @@ fn run_ingest(args: IngestArgs) -> Result<(), Box<dyn Error>> {
         }),
         origin,
         branch: args.branch,
-        detached_branch: ci_branch(),
+        ci_branch: ci_branch(),
         started_at_ms: args.started_at.map(|seconds| seconds.saturating_mul(1000)),
         duration_ms: args.duration,
         again: args.again,
@@ -154,6 +157,16 @@ fn run_ingest(args: IngestArgs) -> Result<(), Box<dyn Error>> {
         Ok(()) => {}
     }
     if let Outcome::Stored(stored) = &outcome
+        && let Some(id) = &stored.ephemeral_before
+    {
+        let _ = writeln!(
+            io::stderr(),
+            "warning: this report was already ingested for this commit as the ephemeral run {id}, \
+             and the changes of that time were not committed but undone. If the engine used them, \
+             the results are not those of the commit."
+        );
+    }
+    if let Outcome::Stored(stored) = &outcome
         && !stored.maybe_used.is_empty()
     {
         let _ = writeln!(
@@ -172,70 +185,92 @@ fn running_in_ci() -> bool {
     env::var("CI").is_ok_and(|value| !matches!(value.as_str(), "" | "0" | "false"))
 }
 
-/// The branch according to GitHub Actions or GitLab CI, which check out a detached `HEAD`.
+/// The branch according to GitHub Actions or GitLab CI, which mostly check out a detached `HEAD`.
 ///
-/// Only asked for a detached `HEAD`: a workflow that checks out a fork's branch by name gets that
-/// name, and has to pass `--branch`. The branch only holds for the commits CI started the job for.
-/// A job may check out another one, e.g. that of a pull request in a `workflow_run` workflow, for
-/// which GitHub names the default branch.
-fn ci_branch() -> Option<DetachedBranch> {
+/// It only holds for the commits CI started the job for. A job may check out another one, e.g. that
+/// of a pull request in a `workflow_run` workflow, for which GitHub names the default branch.
+fn ci_branch() -> Option<CiBranch> {
     let var = |name| {
         env::var(name)
             .ok()
             .filter(|value: &String| !value.is_empty())
     };
-    // The source branch of a pull request first, and nothing else if there is one: the ref of
-    // such a run is not a branch, although GitHub says so.
-    if let Some(branch) = var("GITHUB_HEAD_REF") {
-        let event = fs::read(var("GITHUB_EVENT_PATH")?).ok()?;
-        let event: Value = serde_json::from_slice(&event).ok()?;
-        let repository = |side: &str| event["pull_request"][side]["repo"]["full_name"].as_str();
-        let head = event["pull_request"]["head"]["sha"].as_str();
+    // The source branch of a pull request first, and nothing else if there is one. It is taken
+    // from the event, since GitHub sets `GITHUB_HEAD_REF` for some of the pull request events only.
+    let event: Option<Value> = var("GITHUB_EVENT_PATH")
+        .and_then(|path| fs::read(path).ok())
+        .and_then(|event| serde_json::from_slice(&event).ok());
+    let pull_request = event
+        .as_ref()
+        .map(|event| &event["pull_request"])
+        .filter(|pull_request| pull_request.is_object());
+    if let Some(pull_request) = pull_request {
+        let repository = |side: &str| pull_request[side]["repo"]["full_name"].as_str();
+        let head = &pull_request["head"];
         // The merge of the pull request. For `pull_request_target`, it is a commit of the target
         // branch instead.
         let merge = var("GITHUB_SHA")
             .filter(|_| var("GITHUB_REF").is_some_and(|name| name.starts_with("refs/pull/")));
-        return Some(DetachedBranch {
-            name: source_branch(&branch, repository("head"), repository("base"))?,
-            commits: head.map(str::to_string).into_iter().chain(merge).collect(),
-        });
+        let commits = head["sha"].as_str().map(str::to_string);
+        return source_branch(
+            head["ref"].as_str()?,
+            repository("head"),
+            repository("base"),
+            commits.into_iter().chain(merge).collect(),
+        );
+    }
+    if var("GITHUB_HEAD_REF").is_some() {
+        // A pull request, but without the event nothing says whether it is from a fork.
+        return None;
     }
     if let Some(branch) = var("CI_MERGE_REQUEST_SOURCE_BRANCH_NAME") {
-        let name = source_branch(
+        // The second one is only set if the first one is the merged result.
+        let commits = ["CI_COMMIT_SHA", "CI_MERGE_REQUEST_SOURCE_BRANCH_SHA"];
+        return source_branch(
             &branch,
             var("CI_MERGE_REQUEST_SOURCE_PROJECT_PATH").as_deref(),
             var("CI_MERGE_REQUEST_PROJECT_PATH").as_deref(),
-        )?;
-        // The second one is only set if the first one is the merged result.
-        let commits = ["CI_COMMIT_SHA", "CI_MERGE_REQUEST_SOURCE_BRANCH_SHA"];
-        return Some(DetachedBranch {
-            name,
-            commits: commits.into_iter().filter_map(var).collect(),
-        });
+            commits.into_iter().filter_map(var).collect(),
+        );
     }
-    let (name, commit) = match var("GITHUB_REF_NAME") {
-        Some(name) if var("GITHUB_REF_TYPE").as_deref() == Some("branch") => {
-            (name, var("GITHUB_SHA"))
-        }
-        _ => (var("CI_COMMIT_BRANCH")?, var("CI_COMMIT_SHA")),
+    // Not `GITHUB_REF_NAME` and `GITHUB_REF_TYPE`: they call `refs/pull/7/merge` the branch
+    // `7/merge`.
+    let github_ref = var("GITHUB_REF");
+    let github_branch = github_ref
+        .as_deref()
+        .and_then(|name| name.strip_prefix("refs/heads/"));
+    let (name, commit) = match github_branch {
+        Some(name) => (name.to_string(), var("GITHUB_SHA")),
+        None => (var("CI_COMMIT_BRANCH")?, var("CI_COMMIT_SHA")),
     };
-    Some(DetachedBranch {
+    Some(CiBranch {
         name,
+        fork: false,
         commits: commit.into_iter().collect(),
     })
 }
 
-/// The name for the source branch of a pull request from the repository `source` to `target`.
+/// The source branch of a pull request from the repository `source` to `target`.
 ///
 /// A fork's branch must not pass for the branch of the same name in this repository. Its name
 /// here can't be one of a branch, since git allows no `:` in them. If one of the repositories
 /// isn't known (the fork may have been deleted), neither is the branch.
-fn source_branch(branch: &str, source: Option<&str>, target: Option<&str>) -> Option<String> {
+fn source_branch(
+    branch: &str,
+    source: Option<&str>,
+    target: Option<&str>,
+    commits: Vec<String>,
+) -> Option<CiBranch> {
     let source = source?;
-    Some(if source == target? {
-        branch.to_string()
-    } else {
-        format!("{source}:{branch}")
+    let fork = source != target?;
+    Some(CiBranch {
+        name: if fork {
+            format!("{source}:{branch}")
+        } else {
+            branch.to_string()
+        },
+        fork,
+        commits,
     })
 }
 

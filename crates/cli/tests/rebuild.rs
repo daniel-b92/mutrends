@@ -1,0 +1,96 @@
+//! `mutrends rebuild`, run as a process in real repositories.
+
+mod common;
+
+use std::fs;
+
+use common::*;
+use rusqlite::Connection;
+use tempfile::TempDir;
+
+#[test]
+fn rebuilds_the_database_from_the_runs_of_several_commits() {
+    let repo = Repo::new(&["src/a.js"]);
+    succeeded(&repo.ingest(&bytes(&report(&["src/a.js"])), &[]));
+    // A commit without a run, which the history passes over.
+    write(repo.path(), "README.md", "read me\n");
+    commit_all(repo.path());
+    write(repo.path(), "README.md", "read me again\n");
+    commit_all(repo.path());
+    // On another branch, so that only the repository leads back to the first run.
+    git(repo.path(), &["checkout", "-q", "-b", "side"]);
+    succeeded(&repo.ingest(&bytes(&report(&["src/a.js"])), &["--again"]));
+
+    let out = repo.mutrends("src", &["rebuild"]);
+
+    assert_eq!(
+        succeeded(&out),
+        "Rebuilt .mutrends/history.db from 2 runs of 2 commits\n  \
+         mutants:  1\n  \
+         results:  2, 1 of them of a mutant seen before\n"
+    );
+    let db = Connection::open(repo.path().join(".mutrends/history.db")).unwrap();
+    let base: i64 = db
+        .query_row("SELECT base_run_id FROM runs WHERE id = 2", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(base, 1);
+    // The database stays out of git.
+    assert_eq!(git(repo.path(), &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn names_ephemeral_runs_and_skipped_files() {
+    let repo = Repo::new(&["a.vue", "b.vue", "c.vue", "d.vue", "e.js"]);
+    let files = ["a.vue", "b.vue", "c.vue", "d.vue", "e.js"];
+    write(repo.path(), "e.js", &format!("{SOURCE}\n"));
+    let mut report = report(&files);
+    report["files"]["e.js"]["source"] = format!("{SOURCE}\n").into();
+    succeeded(&repo.ingest(&bytes(&report), &[]));
+
+    let out = repo.mutrends("", &["rebuild"]);
+
+    let out = succeeded(&out);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines[3], "  ephemeral: 1 run");
+    assert_eq!(lines[4], "Skipped files:");
+    assert!(
+        lines[5].starts_with("  a.vue in 1 run: unsupported file type"),
+        "{out}"
+    );
+    assert!(lines[7].starts_with("  c.vue in 1 run: "), "{out}");
+    assert_eq!(lines[8], "  and 1 more");
+    assert_eq!(lines.len(), 9);
+}
+
+#[test]
+fn an_archive_without_runs_is_an_error() {
+    let repo = Repo::new(&["src/a.js"]);
+
+    let out = repo.mutrends("", &["rebuild"]);
+
+    let error = failed(&out);
+    let archive = repo
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join(".mutrends/archive");
+    assert!(error.contains(archive.to_str().unwrap()), "{error}");
+    assert!(!repo.path().join(".mutrends").exists());
+}
+
+#[test]
+fn outside_a_repository_is_an_error() {
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("a.js"), SOURCE).unwrap();
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_mutrends"))
+        .arg("rebuild")
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+
+    let error = failed(&out);
+    assert!(error.contains("no git repository"), "{error}");
+}

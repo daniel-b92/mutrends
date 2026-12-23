@@ -333,7 +333,8 @@ impl Archive {
         Ok(found)
     }
 
-    fn path(&self, id: &RunId) -> PathBuf {
+    /// The file that holds the run `id`.
+    pub fn path(&self, id: &RunId) -> PathBuf {
         self.dir.join(format!("{id}{EXTENSION}"))
     }
 

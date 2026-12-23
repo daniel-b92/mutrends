@@ -305,7 +305,7 @@ archive nor SQLite.
     says so, else `full`, so a run limited to a diff needs `--mode diff`.
   - The git state is read at ingest, not when the engine ran. Wrapper mode (phase 2) closes
     this gap.
-- [ ] **9. SQLite schema and `mutrends rebuild`:** runs, commits, mutants (by fingerprint) and
+- [x] **9. SQLite schema and `mutrends rebuild`:** runs, commits, mutants (by fingerprint) and
       results per run, recreated entirely from the archive; print a short summary – *needs 4, 8*
   - Key a mutant's history by its own identity, carried from commit to commit by
     `match_mutants`, not by its `id`: the same `id` can belong to another mutant at the next
@@ -320,18 +320,41 @@ archive nor SQLite.
     rejects: a file type without a grammar (such as `.vue`), or a mutant location outside the
     source. One such file must not stop the rebuild. Recommended: skip that file and name it in
     the summary.
+  - `rebuild` in `crates/store/src/lib.rs`, whose module docs list how identities are carried,
+    what is guaranteed and the limits. `lineage.rs` decides which run a run continues (the
+    nearest earlier commit with a clean run), `history.rs` gives each result a mutant, and the
+    matching step is `match_files` in `crates/ingest/src/matching.rs`.
+  - Checked on the 14 reports of task 5: 321,881 results, 296,009 of them of a mutant seen
+    before, and 25,872 mutants, as the measured pairs predict. It took 3 s and 64 MB of memory,
+    and the database has 17 MB (about 1.2 MB per run).
+  - Also checked with `diff` runs in between, which had the mutants on changed lines (10 runs,
+    2,878 results) or a random 5% of all mutants (13 runs, 14,861 results). 17 and 3 of their
+    results went to another mutant than without them, and 32 and 6 of the about 300,000 links
+    between full runs changed.
 
 **C: Handle partial runs**
 - [ ] **10. Run scope:** `--base <ref>` → changed files and line ranges; tell fresh results from
       reused ones – *needs 1, 8*
+  - The `results` table of task 9 has every status as reported. Until reused ones are told
+    apart, it must not be used to find regressions or flaky mutants.
 - [ ] **11. Current-state merge** for partial (diff/incremental) runs: last known status and last
       tested commit per mutant – *needs 9, 10*
+  - Fix first: a new mutant in a `diff` report takes the history of an identical one of its
+    function that the report leaves out, and keeps it (see the limits in
+    `crates/store/src/lib.rs`). `match_mutants` can't know that the old one is still there. The
+    scope and the git diff could tell.
 - [ ] **12. Retire mutants** whose code is gone or changed according to git – *needs 11*
+  - A retired mutant can come back: if a revert restores the exact source of a file, `rebuild`
+    finds its mutants again.
 
 **D: Follow mutants across files**
 - [ ] **13. Match across files:** pair the mutants left unmatched in files that were renamed,
       shrunk or deleted with those in files that are new or grew at the same commit –
       *needs 6, 9*
+  - `match_files` already gets all files of both commits and the changed files between them
+    (`Changes`, renames listed as deleted and added). `History` in `crates/store` still assumes
+    that a mutant stays at its path: also drop a moved mutant from the versions of its old path,
+    and don't find it elsewhere while another path has it.
   - Renamed files: use git rename detection. In task 5, #564 renamed 20 files: 640 mutants
     only before, 782 only after.
   - Code moved into new files with other content, which git doesn't take for a rename: in

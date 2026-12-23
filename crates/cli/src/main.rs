@@ -9,8 +9,10 @@ use std::process::ExitCode;
 
 use clap::builder::NonEmptyStringValueParser;
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use mutrends_archive::{Mode, Origin};
+use mutrends_archive::{Archive, Mode, Origin};
+use mutrends_ingest::git::Commits;
 use mutrends_ingest::ingest::{CiBranch, IngestError, Outcome, Request, Stored, ingest};
+use mutrends_store::{Summary, rebuild};
 use serde_json::Value;
 
 /// Mutation testing with memory.
@@ -28,6 +30,10 @@ enum Command {
     /// The run is recorded for the current commit, so ingest it before committing again. The
     /// report's files must be the same as in the work tree.
     Ingest(IngestArgs),
+
+    /// Create the database .mutrends/history.db from the archived runs, replacing the one that
+    /// is there.
+    Rebuild,
 }
 
 #[derive(Args)]
@@ -98,8 +104,11 @@ fn parse_seconds(text: &str) -> Result<u64, String> {
 }
 
 fn main() -> ExitCode {
-    let Command::Ingest(args) = Cli::parse().command;
-    match run_ingest(args) {
+    let result = match Cli::parse().command {
+        Command::Ingest(args) => run_ingest(args),
+        Command::Rebuild => run_rebuild(),
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("error: {error}");
@@ -148,14 +157,7 @@ fn run_ingest(args: IngestArgs) -> Result<(), Box<dyn Error>> {
 
     // The archive is done. If the output fails now, that must not look like a failed ingest: the
     // caller would store the run again.
-    match print_outcome(&mut io::stdout().lock(), &outcome) {
-        // Whoever read the output has seen enough, e.g. `head`.
-        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {}
-        Err(e) => {
-            let _ = writeln!(io::stderr(), "warning: printing the summary failed: {e}");
-        }
-        Ok(()) => {}
-    }
+    check_printed(print_outcome(&mut io::stdout().lock(), &outcome));
     if let Outcome::Stored(stored) = &outcome
         && let Some(id) = &stored.ephemeral_before
     {
@@ -178,6 +180,67 @@ fn run_ingest(args: IngestArgs) -> Result<(), Box<dyn Error>> {
         );
     }
     Ok(())
+}
+
+/// Warns if printing a summary failed. The work it is about is done, so that is no error.
+fn check_printed(printed: io::Result<()>) {
+    match printed {
+        // Whoever read the output has seen enough, e.g. `head`.
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {}
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "warning: printing the summary failed: {e}");
+        }
+        Ok(()) => {}
+    }
+}
+
+/// The database, relative to the top of the work tree.
+const DATABASE: &str = ".mutrends/history.db";
+
+fn run_rebuild() -> Result<(), Box<dyn Error>> {
+    let current_dir = env::current_dir()?;
+    let commits = Commits::open(&current_dir)?;
+    let root = commits.root().ok_or_else(|| {
+        format!(
+            "{} is in a bare repository, which has no archive",
+            current_dir.display()
+        )
+    })?;
+    let archive = Archive::in_work_tree(root);
+    let summary = rebuild(&archive, Some(&commits), &root.join(DATABASE))?;
+    check_printed(print_rebuilt(&mut io::stdout().lock(), &summary));
+    Ok(())
+}
+
+fn print_rebuilt(out: &mut impl Write, summary: &Summary) -> io::Result<()> {
+    writeln!(
+        out,
+        "Rebuilt {DATABASE} from {} of {}",
+        count(summary.runs, "run"),
+        count(summary.commits, "commit")
+    )?;
+    writeln!(out, "  mutants:  {}", summary.mutants)?;
+    writeln!(
+        out,
+        "  results:  {}, {} of them of a mutant seen before",
+        summary.results,
+        summary.seen_before()
+    )?;
+    if summary.ephemeral > 0 {
+        writeln!(out, "  ephemeral: {}", count(summary.ephemeral, "run"))?;
+    }
+    if !summary.skipped.is_empty() {
+        writeln!(out, "Skipped files:")?;
+        for file in summary.skipped.iter().take(NAMED_FILES) {
+            let runs = count(file.runs, "run");
+            writeln!(out, "  {} in {runs}: {}", file.path, file.reason)?;
+        }
+        let more = summary.skipped.len().saturating_sub(NAMED_FILES);
+        if more > 0 {
+            writeln!(out, "  and {more} more")?;
+        }
+    }
+    out.flush()
 }
 
 /// Whether the `CI` environment variable is set, as most CI services do.

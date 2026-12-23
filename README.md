@@ -2,8 +2,8 @@
 
 **Mutation testing with memory.** History and analytics for mutation testing, for any engine.
 
-> **Status:** early development (phase 1 of the [roadmap](ROADMAP.md)). It can collect reports,
-> but it can't show their history yet.
+> **Status:** early development (phase 1 of the [roadmap](ROADMAP.md)). It can collect reports
+> and build a history database from them, but it has no commands to query that history yet.
 
 ## Why
 
@@ -52,6 +52,20 @@ Each work tree has its own archive. If you use `git worktree`, copy the files in
 `.mutrends/archive/` to the archive of another work tree before you remove one: `git worktree
 remove` deletes them without a warning.
 
+Then build the database from all runs so far:
+
+```sh
+mutrends rebuild
+```
+
+It creates `.mutrends/history.db`, an SQLite database with the runs, commits, mutants and one
+result per mutant and run. The database is only a cache: run `rebuild` again after new runs, and
+delete it whenever you like. A run continues the history of the nearest earlier commit that has
+one, so runs of pull requests don't disturb the history of `main`.
+[`crates/store/src/lib.rs`](crates/store/src/lib.rs) describes the rules and their limits. An
+incremental run's reused results are stored like fresh ones for now, so don't read regressions or
+flaky mutants from the database yet.
+
 Planned, not implemented yet:
 
 ```sh
@@ -70,7 +84,9 @@ Between two commits, a mutant usually keeps its history when:
 
 - lines are added or removed above it, or its file changes somewhere else,
 - its function is renamed,
-- the commit doesn't change any source code, like a dependency update.
+- the commit doesn't change any source code, like a dependency update,
+- its pull request is squashed or rebased, unless `main` changed the same file after the pull
+  request's last run.
 
 It loses its history and shows up as a new mutant when:
 
@@ -79,7 +95,8 @@ It loses its history and shows up as a new mutant when:
 - its code moves into another function and the code around it changes.
 
 Rarely, a mutant's history goes to the wrong mutant: when a function has identical mutants,
-such as two copies of `items?.map(...) ?? []`, and the code next to them changes.
+such as two copies of `items?.map(...) ?? []`, and the code next to them changes, or when a
+`--mode diff` run tests a new one of them but not the old one.
 
 **Measured** on 14 consecutive commits of one TypeScript project, with about 23,000 mutants
 each and several large refactorings: in files that kept their path, 97–100% of the mutants
@@ -104,7 +121,8 @@ JSON format, which several engines can write.
 
 ## Development
 
-You need a stable [Rust toolchain](https://rustup.rs/).
+You need a stable [Rust toolchain](https://rustup.rs/) and a C compiler, which builds SQLite and
+the tree-sitter grammars.
 
 ```sh
 cargo test --workspace

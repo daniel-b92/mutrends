@@ -33,12 +33,15 @@
 //!
 //! - The scope is what `--base` says the engine was limited to. That is not checked against the
 //!   engine's options.
-//! - A renamed file is in scope as a whole, and so is one the run reaches through a symlink. So is
-//!   a file that a git filter changes on checkout, such as one in LFS.
+//! - A renamed file is in scope as a whole, and so is one the run reaches through a symlink or one
+//!   in a submodule. So is a file that a git filter changes on checkout, such as one in LFS.
 //! - StrykerJS reports no `duration` for a mutant without coverage, fresh or not, so a reused
 //!   `NoCoverage` counts as fresh. So do reused `CompileError`, `RuntimeError` and `Ignored`
-//!   results inside the scope. None of these can pass for a change of a mutant's status, since a
-//!   reused result has the status the engine saw last.
+//!   results inside the scope. Such a result can pass for a change of the mutant's status if
+//!   another run tested the mutant since, but didn't update the incremental file it comes from.
+//! - StrykerJS lets a test runner leave out the `duration`. All fresh `Killed` and `Survived`
+//!   results of one that does count as reused. The result helper of StrykerJS's runner API always
+//!   sets it.
 //! - StrykerJS's side effects were checked with version 10.2.0. Another one may mark reused results
 //!   in another way, or not at all.
 //! - For other engines, a mutant outside the scope that was tested again counts as reused. Without

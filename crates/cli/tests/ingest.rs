@@ -1143,3 +1143,76 @@ fn a_shallow_clone_needs_the_history_back_to_the_base() {
     assert!(error.contains("shallow"), "{error}");
     assert!(!clone.path().join("shallow/.mutrends").exists());
 }
+
+/// Clones `origin` into the directory `clone` of `outer`, on `branch` and without the objects that
+/// `filter` leaves out.
+fn partial_clone(origin: &Repo, outer: &Repo, filter: &str, branch: &str) {
+    git(origin.path(), &["config", "uploadpack.allowFilter", "true"]);
+    let url = format!("file://{}", origin.path().display());
+    let filter = format!("--filter={filter}");
+    git(
+        outer.path(),
+        &["clone", "-q", &filter, "-b", branch, &url, "clone"],
+    );
+}
+
+#[test]
+fn a_partial_clone_needs_the_files_of_the_base() {
+    let origin = Repo::new(&["src/a.js"]);
+    git(origin.path(), &["checkout", "-q", "-b", "topic"]);
+    let mut report = report(&["src/a.js"]);
+    let source = format!("{SOURCE}// more\n");
+    change(&origin, &mut report, "src/a.js", &source);
+    commit_all(origin.path());
+    let report = bytes(&report);
+    let args = ["--base", "origin/main"];
+
+    // Without the old files, and without the old directories either.
+    for filter in ["blob:none", "tree:0"] {
+        let outer = Repo::new(&["outer.js"]);
+        partial_clone(&origin, &outer, filter, "topic");
+
+        let error = failed(&outer.ingest_in("clone", &report, &args, &[]));
+
+        assert!(error.contains("\"src/a.js\""), "{filter}: {error}");
+        assert!(error.contains("partial clone"), "{filter}: {error}");
+        let clone = outer.path().join("clone");
+        assert!(!clone.join(".mutrends").exists(), "{filter}");
+
+        // What the error says to do.
+        let fetch = "git diff origin/main...HEAD";
+        assert!(error.contains(fetch), "{filter}: {error}");
+        git(&clone, &["diff", "origin/main...HEAD"]);
+
+        succeeded(&outer.ingest_in("clone", &report, &args, &[]));
+
+        let archive = Archive::in_work_tree(&clone);
+        let run = archive.read(&archive.runs().unwrap()[0]).unwrap();
+        let expected = [scoped("src/a.js", Some(&[(2, 2)]))];
+        assert_eq!(run.metadata.scope.unwrap(), expected, "{filter}");
+    }
+}
+
+#[test]
+fn a_file_in_a_submodule_is_in_scope_as_a_whole() {
+    let library = Repo::new(&["src/a.js"]);
+    let repo = Repo::new(&["b.js"]);
+    let url = format!("file://{}", library.path().display());
+    let allow = "protocol.file.allow=always";
+    git(
+        repo.path(),
+        &["-c", allow, "submodule", "--quiet", "add", &url, "lib"],
+    );
+    commit_all(repo.path());
+    git(repo.path(), &["checkout", "-q", "-b", "topic"]);
+    write(repo.path(), "README.md", "read me\n");
+    commit_all(repo.path());
+    let report = bytes(&report(&["b.js", "lib/src/a.js"]));
+
+    let summary = succeeded(&repo.ingest(&report, &["--base", "main"]));
+
+    // As without a base.
+    assert!(summary.contains("Ephemeral"), "{summary}");
+    let scope = repo.only_run().metadata.scope.unwrap();
+    assert_eq!(scope, [scoped("lib/src/a.js", None)]);
+}

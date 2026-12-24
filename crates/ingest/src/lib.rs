@@ -1,8 +1,9 @@
 //! Turns an engine's report into mutants with a stable identity.
 //!
 //! Parses mutation-testing-elements JSON, captures run metadata (see [`git`]), records what the
-//! run tested (see [`scope`]), archives the run (see [`ingest`]), re-parses the source with tree-sitter, computes fingerprints and pairs the
-//! mutants of two commits (see [`matching`]). Never runs tests.
+//! run tested (see [`scope`]), archives the run (see [`ingest`]), re-parses the source with
+//! tree-sitter, computes fingerprints and pairs the mutants of two commits (see [`matching`]).
+//! Never runs tests.
 
 pub mod fingerprint;
 pub mod git;

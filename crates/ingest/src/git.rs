@@ -42,6 +42,10 @@
 //! `HEAD`, so commits that only the named one has don't count as changes. If there are several best
 //! ones, only one is used.
 //!
+//! A file in a submodule was in another repository, so it counts as one that wasn't there. A partial
+//! clone may not have the files of the base. Unlike `git`, `gix` doesn't fetch them, so that is a
+//! [`GitError::MissingObject`].
+//!
 //! # Reading the history
 //!
 //! [`Commits`] gives the parents of a commit and the files that differ between two commits, for
@@ -77,6 +81,17 @@ pub enum GitError {
     NoMergeBase {
         name: String,
         reason: Option<String>,
+    },
+    #[error(
+        "the repository doesn't have {path:?} as it was in commit {commit}, where HEAD branched off \
+         {name:?}. A partial clone (`git clone --filter`) leaves out such files: run \
+         `git diff {name}...HEAD` once, which fetches them"
+    )]
+    MissingObject {
+        /// The base as the user named it.
+        name: String,
+        commit: String,
+        path: String,
     },
 }
 
@@ -337,20 +352,36 @@ pub(crate) fn base(
     let tree = repo
         .find_commit(commit)
         .map_err(|e| read(&e))?
-        .tree()
-        .map_err(|e| read(&e))?;
-    let sources = paths
-        .iter()
-        .map(|path| {
-            let entry = tree.lookup_entry_by_path(path).map_err(|e| read(&e))?;
-            // Of a symlink, git only knows where it points to.
-            let Some(entry) = entry.filter(|entry| entry.mode().is_blob()) else {
+        .tree_id()
+        .map_err(|e| read(&e))?
+        .detach();
+    let source = |path: &String| {
+        let find = |id: gix::ObjectId| {
+            let object = repo.try_find_object(id).map_err(|e| read(&e))?;
+            object.ok_or_else(|| GitError::MissingObject {
+                name: name.to_string(),
+                commit: commit.to_string(),
+                path: path.clone(),
+            })
+        };
+        let (directories, file) = path.rsplit_once('/').unwrap_or(("", path));
+        let mut tree = find(tree)?.try_into_tree().map_err(|e| read(&e))?;
+        for directory in directories.split('/').filter(|name| !name.is_empty()) {
+            let entry = tree.find_entry(directory);
+            // A submodule is an entry too, but this repository doesn't have what it stands for.
+            let Some(entry) = entry.filter(|entry| entry.mode().is_tree()) else {
                 return Ok(None);
             };
-            let object = entry.object().map_err(|e| read(&e))?;
-            Ok(Some(object.data.clone()))
-        })
-        .collect::<Result<_, GitError>>()?;
+            let id = entry.object_id();
+            tree = find(id)?.try_into_tree().map_err(|e| read(&e))?;
+        }
+        // Of a symlink, git only knows where it points to.
+        let Some(entry) = tree.find_entry(file).filter(|entry| entry.mode().is_blob()) else {
+            return Ok(None);
+        };
+        Ok(Some(find(entry.object_id())?.data.clone()))
+    };
+    let sources = paths.iter().map(source).collect::<Result<_, GitError>>()?;
     Ok(Base {
         commit: commit.to_string(),
         sources,

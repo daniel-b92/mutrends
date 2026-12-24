@@ -50,7 +50,13 @@ mutrends ingest reports/mutation/mutation.json --engine stryker --base origin/ma
 mutrends then stores which lines of the report's files changed since your branch left that one, as
 `git diff origin/main...HEAD` shows them, plus your uncommitted changes. The run counts as
 `--mode diff` unless the report says it was incremental. In CI, this needs enough of the history
-to reach that commit (with `actions/checkout`: `fetch-depth: 0`).
+to reach that commit (with `actions/checkout`: `fetch-depth: 0`). A partial clone
+(`git clone --filter`) also needs the old versions of the changed files: run
+`git diff origin/main...HEAD` before `ingest`, which fetches them.
+
+On your main branch, pass `--mode diff` as well if StrykerJS runs with `--incremental` but may have
+no incremental file from an earlier run. Its report then only has the mutants of the diff, and
+without `--mode diff`, the others in those files would lose their history.
 
 In CI, a pull request from a fork is recorded as `owner/repo:branch`. If your workflow checks out
 the fork's branch by name, pass that as `--branch`: the branch may have got a newer commit since

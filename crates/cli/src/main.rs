@@ -55,9 +55,18 @@ struct IngestArgs {
     engine: String,
 
     /// How much of the code the engine was asked to mutate [default: incremental if the report
-    /// says so, else full]
+    /// says so, else diff with --base, else full]
     #[arg(long)]
     mode: Option<ModeArg>,
+
+    /// The commit the diff of the run started from, e.g. origin/main: the engine was limited to
+    /// what changed since HEAD branched off it
+    ///
+    /// Stores the changed lines of the report's files as the scope of the run. If the run reused
+    /// earlier results but its report has no `incremental` option (only StrykerJS is known to
+    /// write one), pass `--mode incremental` as well, or they count as results of this run.
+    #[arg(long, value_name = "REF", value_parser = NonEmptyStringValueParser::new())]
+    base: Option<String>,
 
     /// Where the engine ran [default: ci if the CI environment variable is set, else local]
     #[arg(long)]
@@ -144,6 +153,7 @@ fn run_ingest(args: IngestArgs) -> Result<(), Box<dyn Error>> {
             ModeArg::Diff => Mode::Diff,
             ModeArg::Incremental => Mode::Incremental,
         }),
+        base: args.base.clone(),
         origin,
         branch: args.branch,
         ci_branch: ci_branch(),
@@ -167,6 +177,33 @@ fn run_ingest(args: IngestArgs) -> Result<(), Box<dyn Error>> {
     // The archive is done. If the output fails now, that must not look like a failed ingest: the
     // caller would store the run again.
     check_printed(print_outcome(&mut io::stdout().lock(), &outcome));
+    if let Outcome::Stored(stored) = &outcome
+        && stored.metadata.scope.as_ref().is_some_and(Vec::is_empty)
+        && let Some(base) = &args.base
+    {
+        let _ = writeln!(
+            io::stderr(),
+            "warning: none of the report's mutated files differs from where HEAD branched off \
+             {base}, so the scope of the run is empty. That is right if the diff only has other \
+             files, such as tests. Else --base names the wrong commit."
+        );
+    }
+    if let Outcome::AlreadyArchived(archived) = &outcome
+        && !archived.as_asked
+    {
+        let scope = match &archived.metadata.scope {
+            Some(scope) => format!("a scope of {}", count(scope.len(), "file")),
+            None => "no scope".to_string(),
+        };
+        let _ = writeln!(
+            io::stderr(),
+            "warning: --mode and --base were not applied: run {} was stored as a {} run with \
+             {scope}, and a stored run can't be changed. --again would add another run, but this \
+             one stays.",
+            archived.id,
+            mode_name(archived.metadata.mode)
+        );
+    }
     if let Outcome::Stored(stored) = &outcome
         && let Some(id) = &stored.ephemeral_before
     {
@@ -254,6 +291,10 @@ fn print_rebuilt(out: &mut impl Write, summary: &Summary) -> io::Result<()> {
         summary.results,
         summary.seen_before()
     )?;
+    if summary.reused > 0 {
+        let results = count(summary.reused, "result");
+        writeln!(out, "  reused:   {results} of an earlier run")?;
+    }
     if summary.ephemeral > 0 {
         writeln!(out, "  ephemeral: {}", count(summary.ephemeral, "run"))?;
     }
@@ -381,10 +422,11 @@ fn some_of(files: &[String]) -> String {
 fn print_outcome(out: &mut impl Write, outcome: &Outcome) -> io::Result<()> {
     match outcome {
         Outcome::Stored(stored) => print_summary(out, stored)?,
-        Outcome::AlreadyArchived(id) => writeln!(
+        Outcome::AlreadyArchived(archived) => writeln!(
             out,
-            "Already ingested for this commit as run {id}, nothing stored. \
-             Use --again to store it as another run."
+            "Already ingested for this commit as run {}, nothing stored. \
+             Use --again to store it as another run.",
+            archived.id
         )?,
     }
     out.flush()
@@ -401,11 +443,7 @@ fn print_summary(out: &mut impl Write, stored: &Stored) -> io::Result<()> {
         Some(version) => format!(" {version}"),
         None => String::new(),
     };
-    let mode = match metadata.mode {
-        Mode::Full => "full",
-        Mode::Diff => "diff",
-        Mode::Incremental => "incremental",
-    };
+    let mode = mode_name(metadata.mode);
     let origin = match metadata.origin {
         Origin::Ci => "CI",
         Origin::Local => "local",
@@ -436,6 +474,15 @@ fn print_summary(out: &mut impl Write, stored: &Stored) -> io::Result<()> {
     if !statuses.is_empty() {
         writeln!(out, "  statuses: {}", statuses.join(", "))?;
     }
+    if stored.reused > 0 {
+        let results = count(stored.reused, "result");
+        writeln!(out, "  reused:   {results} of an earlier run")?;
+    }
+    if let (Some(base), Some(scope)) = (&stored.base, &metadata.scope) {
+        let base = base.get(..12).unwrap_or(base);
+        let files = count(scope.len(), "file");
+        writeln!(out, "  scope:    {files} changed since {base}")?;
+    }
 
     if metadata.is_ephemeral() {
         writeln!(
@@ -452,6 +499,14 @@ fn print_summary(out: &mut impl Write, stored: &Stored) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+fn mode_name(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Full => "full",
+        Mode::Diff => "diff",
+        Mode::Incremental => "incremental",
+    }
 }
 
 fn count(n: usize, noun: &str) -> String {

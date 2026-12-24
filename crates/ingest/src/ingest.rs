@@ -1,7 +1,9 @@
 //! Explicit ingest: checks an engine's report against the work tree and adds it to the archive in
 //! `.mutrends/archive/`.
 //!
-//! The git state is captured with [`GitContext`], and the report is stored unchanged.
+//! The git state is captured with [`GitContext`], and the report is stored unchanged. With
+//! [`Request::base`], the lines of the report's files that the diff changed are stored as the run's
+//! scope, see [`crate::scope`].
 //!
 //! # Paths
 //!
@@ -48,8 +50,15 @@
 //! have had nothing to do with it (a file the engine writes), and [`Stored::ephemeral_before`] names
 //! the ephemeral one.
 //!
+//! A stored run never changes, so a repeated ingest can't add a base or another mode to it.
+//! [`Archived::as_asked`] is false if it asked for one.
+//!
 //! [`Request::again`] stores a report that was stored before. That is needed if the engine did
 //! run again and wrote the very same report, e.g. an incremental run that had nothing to do.
+//!
+//! The mode of a run that isn't given is [`Mode::Incremental`] if the report's options say
+//! `incremental`. Else a run with a base is a [`Mode::Diff`] one, and one without it is a
+//! [`Mode::Full`] one.
 //!
 //! # Known limitations
 //!
@@ -96,6 +105,7 @@ use mutrends_archive::{Archive, ArchiveError, Engine, Mode, Origin, RunId, RunMe
 
 use crate::git::{self, GitContext, GitError, Tracking};
 use crate::report::{MutantStatus, Report, ReportError};
+use crate::scope::{Reuse, scope};
 
 /// What to ingest, and what the report doesn't say about the run.
 #[derive(Debug, Clone)]
@@ -106,9 +116,10 @@ pub struct Request {
     pub run_dir: Option<PathBuf>,
     /// The engine's name. Its version is taken from the report.
     pub engine: String,
-    /// `None` takes [`Mode::Incremental`] if the report's options say `incremental`, and
-    /// [`Mode::Full`] otherwise.
+    /// `None` takes one as the module docs say.
     pub mode: Option<Mode>,
+    /// The commit the run's diff started from, as anything `git rev-parse` takes.
+    pub base: Option<String>,
     pub origin: Origin,
     /// The branch, instead of the one `HEAD` points to or CI names.
     pub branch: Option<String>,
@@ -139,7 +150,17 @@ pub enum Outcome {
     Stored(Box<Stored>),
     /// The archive already has this report for this commit, engine and run directory, as this run.
     /// Nothing was stored.
-    AlreadyArchived(RunId),
+    AlreadyArchived(Box<Archived>),
+}
+
+/// The run that already has the report.
+#[derive(Debug, Clone)]
+pub struct Archived {
+    pub id: RunId,
+    pub metadata: RunMetadata,
+    /// Whether it has the mode and the scope of the request, as far as that names them. If not, the
+    /// request was not met: a stored run doesn't change.
+    pub as_asked: bool,
 }
 
 /// The run that was added to the archive.
@@ -152,6 +173,10 @@ pub struct Stored {
     /// How many of the report's mutants have each status. In a partial or incremental run these
     /// are not the status counts of the project.
     pub statuses: BTreeMap<MutantStatus, usize>,
+    /// How many of those the run took over from an earlier one, see [`crate::scope`].
+    pub reused: usize,
+    /// With [`Request::base`]: the commit the diff was taken from, where `HEAD` branched off it.
+    pub base: Option<String>,
     /// The tracked files that differ from the commit, relative to the top of the work tree.
     pub changed: Vec<String>,
     /// The report's mutated and test files that git doesn't track, relative to the top of the work
@@ -209,6 +234,8 @@ pub enum IngestError {
     SourceDiffers { path: String },
     #[error("the report has no mutated files")]
     NoFiles,
+    #[error("a full run has no base: it mutated all of the code, not only what a diff changed")]
+    FullRunWithBase,
     #[error(
         "this report was already ingested for commit {commit} as run {id}: \
          it seems to be left over from an earlier run of the engine"
@@ -245,6 +272,9 @@ pub fn ingest(json: &[u8], request: &Request) -> Result<Outcome, IngestError> {
     if report.files.is_empty() {
         return Err(IngestError::NoFiles);
     }
+    if request.base.is_some() && request.mode == Some(Mode::Full) {
+        return Err(IngestError::FullRunWithBase);
+    }
 
     let explicit = match &request.run_dir {
         Some(dir) => Some(canonicalize(&request.current_dir.join(dir))?),
@@ -270,6 +300,8 @@ pub fn ingest(json: &[u8], request: &Request) -> Result<Outcome, IngestError> {
         paths.push(path);
         sources.push((key, &file.source));
     }
+    // The paths of the mutated files, in the order of the report.
+    let mutated = paths.clone();
     // Whether the run may have used tests that are not compared below.
     let mut unchecked_tests = report
         .test_files
@@ -309,6 +341,18 @@ pub fn ingest(json: &[u8], request: &Request) -> Result<Outcome, IngestError> {
     }
     let dirty = context.dirty || !untracked.is_empty();
 
+    // Before the archive is searched: a base that can't be used is an error in any case.
+    let (base, scope) = match &request.base {
+        Some(name) => {
+            let base = git::base(&context.root, name, &context.commit, &mutated)?;
+            let sources = report.files.values().map(|file| file.source.as_str());
+            let files = mutated.iter().cloned().zip(base.sources).zip(sources);
+            let scope = scope(files.map(|((path, before), after)| (path, before, after)));
+            (Some(base.commit), Some(scope))
+        }
+        None => (None, None),
+    };
+
     let archive = Archive::in_work_tree(&context.root);
     let mut ephemeral_before = None;
     if !request.again {
@@ -324,8 +368,22 @@ pub fn ingest(json: &[u8], request: &Request) -> Result<Outcome, IngestError> {
             let ephemeral = earlier.extract_if(.., |(_, run)| run.is_ephemeral());
             ephemeral_before = ephemeral.last().map(|(id, _)| id);
         }
-        if let Some((id, _)) = earlier.iter().find(|(_, run)| run.commit == context.commit) {
-            return Ok(Outcome::AlreadyArchived(id.clone()));
+        let as_asked = |run: &RunMetadata| {
+            request.mode.is_none_or(|mode| mode == run.mode)
+                && (request.base.is_none() || run.scope == scope)
+        };
+        let same_commit = || {
+            earlier
+                .iter()
+                .filter(|(_, run)| run.commit == context.commit)
+        };
+        let found = same_commit().find(|(_, run)| as_asked(run));
+        if let Some((id, run)) = found.or_else(|| same_commit().next()) {
+            return Ok(Outcome::AlreadyArchived(Box::new(Archived {
+                id: id.clone(),
+                as_asked: as_asked(run),
+                metadata: run.clone(),
+            })));
         }
         if let Some((id, run)) = earlier.pop() {
             return Err(IngestError::StoredForOtherCommit {
@@ -341,14 +399,10 @@ pub fn ingest(json: &[u8], request: &Request) -> Result<Outcome, IngestError> {
         Vec::new()
     };
 
-    let incremental = report
-        .config
-        .as_ref()
-        .and_then(|config| config.get("incremental"))
-        .and_then(|value| value.as_bool())
-        == Some(true);
-    let default_mode = if incremental {
+    let default_mode = if report.says_incremental() {
         Mode::Incremental
+    } else if base.is_some() {
+        Mode::Diff
     } else {
         Mode::Full
     };
@@ -380,19 +434,26 @@ pub fn ingest(json: &[u8], request: &Request) -> Result<Outcome, IngestError> {
         started_at_ms: request.started_at_ms,
         duration_ms: request.duration_ms,
         run_dir: relative,
-        scope: None,
+        scope,
     };
     let id = archive.append(&metadata, json)?;
 
+    let reuse = Reuse::of(&report, metadata.mode, metadata.scope.as_deref());
     let mut statuses = BTreeMap::new();
-    for mutant in report.files.values().flat_map(|file| &file.mutants) {
-        *statuses.entry(mutant.status).or_insert(0) += 1;
+    let mut reused = 0;
+    for (file, path) in report.files.values().zip(&mutated) {
+        for mutant in &file.mutants {
+            *statuses.entry(mutant.status).or_insert(0) += 1;
+            reused += usize::from(reuse.is_reused(path, mutant));
+        }
     }
     Ok(Outcome::Stored(Box::new(Stored {
         id,
         metadata,
         files: report.files.len(),
         statuses,
+        reused,
+        base,
         changed: context.changed,
         untracked,
         maybe_used,

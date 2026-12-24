@@ -35,6 +35,17 @@
 //! - Bare repositories and repositories without a commit are errors: such a run belongs to no
 //!   commit.
 //!
+//! # The base of a diff
+//!
+//! For the scope of a run (see [`crate::scope`]), a commit named by the user is taken the way
+//! `git diff name...HEAD` takes it: the files are read from the best common ancestor of it and
+//! `HEAD`, so commits that only the named one has don't count as changes. If there are several best
+//! ones, only one is used.
+//!
+//! A file in a submodule was in another repository, so it counts as one that wasn't there. A partial
+//! clone may not have the files of the base. Unlike `git`, `gix` doesn't fetch them, so that is a
+//! [`GitError::MissingObject`].
+//!
 //! # Reading the history
 //!
 //! [`Commits`] gives the parents of a commit and the files that differ between two commits, for
@@ -57,6 +68,27 @@ pub enum GitError {
     NoCommits(PathBuf),
     #[error("reading the git repository at {} failed: {reason}", root.display())]
     Read { root: PathBuf, reason: String },
+    #[error(
+        "{name:?} doesn't name a commit of the repository ({reason}). CI jobs often have no local \
+         branches and not the whole history: fetch it, and name it e.g. origin/main"
+    )]
+    UnknownBase { name: String, reason: String },
+    #[error(
+        "the repository has no common ancestor of HEAD and {name:?}. A shallow clone needs more of \
+         the history"
+    )]
+    NoMergeBase { name: String },
+    #[error(
+        "the repository doesn't have {path:?} as it was in commit {commit}, where HEAD branched off \
+         {name:?}. A partial clone (`git clone --filter`) leaves out such files: run \
+         `git diff {name}...HEAD` once, which fetches them"
+    )]
+    MissingObject {
+        /// The base as the user named it.
+        name: String,
+        commit: String,
+        path: String,
+    },
 }
 
 /// The git state of a run.
@@ -265,6 +297,89 @@ impl Commits {
             reason: error.to_string(),
         }
     }
+}
+
+/// Where `HEAD` branched off a commit, and what files were there.
+#[derive(Debug)]
+pub(crate) struct Base {
+    /// The best common ancestor of `HEAD` and the named commit, in lowercase hex.
+    pub commit: String,
+    /// The content of each file there, in the order of the paths. `None` if it had no file of
+    /// that path.
+    pub sources: Vec<Option<Vec<u8>>>,
+}
+
+/// The files at `paths` as they were where `head` branched off the commit that `name` stands for,
+/// in the work tree at `root`. `name` is anything `git rev-parse` takes, such as `origin/main`.
+///
+/// The paths are relative to `root` and use `/`.
+pub(crate) fn base(
+    root: &Path,
+    name: &str,
+    head: &str,
+    paths: &[String],
+) -> Result<Base, GitError> {
+    let read = |e: &dyn std::fmt::Display| GitError::Read {
+        root: root.to_path_buf(),
+        reason: e.to_string(),
+    };
+    let unknown = |e: &dyn std::fmt::Display| GitError::UnknownBase {
+        name: name.to_string(),
+        reason: e.to_string(),
+    };
+    let repo = gix::open(root).map_err(|e| read(&e))?;
+    let named = repo
+        .rev_parse_single(name)
+        .map_err(|e| unknown(&e))?
+        .object()
+        .map_err(|e| unknown(&e))?
+        .peel_to_commit()
+        .map_err(|e| unknown(&e))?;
+    let head = gix::ObjectId::from_hex(head.as_bytes()).map_err(|e| read(&e))?;
+    let commit = repo
+        .merge_base(named.id, head)
+        .map_err(|e| read(&e))?
+        .ok_or_else(|| GitError::NoMergeBase {
+            name: name.to_string(),
+        })?
+        .detach();
+    let tree = repo
+        .find_commit(commit)
+        .map_err(|e| read(&e))?
+        .tree_id()
+        .map_err(|e| read(&e))?
+        .detach();
+    let source = |path: &String| {
+        let find = |id: gix::ObjectId| {
+            let object = repo.try_find_object(id).map_err(|e| read(&e))?;
+            object.ok_or_else(|| GitError::MissingObject {
+                name: name.to_string(),
+                commit: commit.to_string(),
+                path: path.clone(),
+            })
+        };
+        let (directories, file) = path.rsplit_once('/').unwrap_or(("", path));
+        let mut tree = find(tree)?.try_into_tree().map_err(|e| read(&e))?;
+        for directory in directories.split('/').filter(|name| !name.is_empty()) {
+            let entry = tree.find_entry(directory);
+            // A submodule is an entry too, but this repository doesn't have what it stands for.
+            let Some(entry) = entry.filter(|entry| entry.mode().is_tree()) else {
+                return Ok(None);
+            };
+            let id = entry.object_id();
+            tree = find(id)?.try_into_tree().map_err(|e| read(&e))?;
+        }
+        // Of a symlink, git only knows where it points to.
+        let Some(entry) = tree.find_entry(file).filter(|entry| entry.mode().is_blob()) else {
+            return Ok(None);
+        };
+        Ok(Some(find(entry.object_id())?.data.clone()))
+    };
+    let sources = paths.iter().map(source).collect::<Result<_, GitError>>()?;
+    Ok(Base {
+        commit: commit.to_string(),
+        sources,
+    })
 }
 
 /// What git knows about a path.

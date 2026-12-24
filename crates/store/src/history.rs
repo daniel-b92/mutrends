@@ -12,6 +12,7 @@ use mutrends_ingest::git::Changes;
 use mutrends_ingest::ingest::repo_path;
 use mutrends_ingest::matching::{self, Mutants, Source, SourceHash, match_files};
 use mutrends_ingest::report::{FileResult, Location, Mutant, MutantStatus, Report};
+use mutrends_ingest::scope::Reuse;
 
 /// What a run adds to the history.
 pub(crate) struct Placed {
@@ -39,6 +40,8 @@ pub(crate) struct PlacedResult {
     /// The number of the mutant, from 0.
     pub mutant: usize,
     pub status: MutantStatus,
+    /// Whether the run took the result over from an earlier one.
+    pub reused: bool,
     pub location: Location,
 }
 
@@ -147,6 +150,7 @@ impl History {
         let no_files = Files::new();
         let known = inherited.get(engine).unwrap_or(&no_files);
 
+        let reuse = Reuse::of(&report, metadata.mode, metadata.scope.as_deref());
         let mut skipped = Vec::new();
         let mut current = read_files(&metadata.run_dir, report, known, &mut skipped);
         let mut taken = find_in_base(&mut current, known, changes);
@@ -181,6 +185,7 @@ impl History {
                 results.push(PlacedResult {
                     mutant: number,
                     status: mutant.status,
+                    reused: reuse.is_reused(&file.path, mutant),
                     location: mutant.location,
                 });
             }

@@ -31,6 +31,8 @@
 //! # Guarantees
 //!
 //! - The same archive, repository and main branch give the same rows.
+//! - A result that the engine took over from an earlier run is marked as `reused`, as far as
+//!   [`mutrends_ingest::scope`] can tell.
 //! - Every mutant of every report is in `results`, or counted in `skipped_files`.
 //! - No run has a mutant twice.
 //! - Runs outside the history don't change which mutants of the history are the same.
@@ -68,9 +70,9 @@
 //!   source.
 //! - A run on `main` that is limited to some files or lines but ingested without `--mode diff`
 //!   counts as full. The mutants it leaves out in its files lose their history if they come back.
-//! - `results` has every status as reported, including those an incremental run reused. Don't use
-//!   it to find regressions or flaky mutants until the two are told apart (task 10 of the
-//!   roadmap).
+//! - `results` has every status as reported, including reused ones, which can be out of date. Only
+//!   those that aren't `reused` say something about their run. The limitations of
+//!   [`mutrends_ingest::scope`] apply.
 //! - Ingesting a run doesn't update the database. Rebuild it again.
 //!
 //! Which mutant is which:
@@ -111,7 +113,7 @@ use crate::lineage::{Cycle, Lineage, Node, lineage};
 
 /// The version of the database. Raise it whenever the schema, the matching or the fingerprints
 /// change, so that readers can ask for a rebuild.
-pub const DB_VERSION: u32 = 1;
+pub const DB_VERSION: u32 = 2;
 
 // New fingerprints give other mutants: raise `DB_VERSION` along with them.
 const _: () = assert!(mutrends_ingest::fingerprint::VERSION == 1);
@@ -161,6 +163,8 @@ pub struct Summary {
     pub ephemeral: usize,
     pub mutants: usize,
     pub results: usize,
+    /// How many of the results were reused.
+    pub reused: usize,
     /// The files that runs have but the database doesn't, by path.
     pub skipped: Vec<Skipped>,
     /// The commits whose parents were needed but that the repository can't read, by id. The
@@ -476,9 +480,9 @@ impl<'a> Writer<'a> {
         }
 
         let mut insert = self.transaction.prepare_cached(
-            "INSERT INTO results (run_id, mutant_id, file_id, status, start_line, start_column,
-               end_line, end_column)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO results (run_id, mutant_id, file_id, status, reused, start_line,
+               start_column, end_line, end_column)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         )?;
         for file in placed.files {
             let file_id = self.file(file.path)?;
@@ -489,12 +493,14 @@ impl<'a> Writer<'a> {
                     row(result.mutant),
                     file_id,
                     status_name(result.status),
+                    result.reused,
                     location.start.line.get(),
                     location.start.column.get(),
                     location.end.line.get(),
                     location.end.column.get(),
                 ])?;
                 self.summary.results += 1;
+                self.summary.reused += usize::from(result.reused);
             }
         }
 

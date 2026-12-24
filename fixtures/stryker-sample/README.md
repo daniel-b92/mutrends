@@ -45,6 +45,9 @@ A result with status `Killed`, `Survived` or `Timeout` and no `duration` was the
 In `incremental.json` the results without `duration` are exactly the 53 that StrykerJS logged as
 reused (7 of them `NoCoverage`).
 
+The check only works for reports of StrykerJS 10.1 or newer. The published packages before 10.1.1
+(10.0.0 and 9.6.1 were checked) never write a `duration`, so there every result would look reused.
+
 The check says nothing about other statuses: a freshly determined `NoCoverage` has no `duration`
 either.
 
@@ -90,8 +93,8 @@ The last one is outside the scoped run's range, so the new test was not consider
 - Regressions caused by changed helpers only show up once the mutant is really tested again, so a
   regular full run (or `--force`) is needed.
 - Both markers are undocumented side effects and may change with any StrykerJS release. Recheck
-  them with these fixtures when upgrading. The recorded scope (roadmap task 10) covers carried-over
-  results independently of the marker, but not reuse inside the scope.
+  them with these fixtures when upgrading. For StrykerJS, only the markers tell reused results
+  apart, not the run's recorded scope, see `crates/ingest/src/scope.rs`.
 - The report records the run's options in `config.incremental`, `config.force` and
   `config.mutate`.
 - The parser must accept unknown fields and arbitrary strings as mutant IDs.

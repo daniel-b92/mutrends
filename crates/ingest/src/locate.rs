@@ -331,7 +331,7 @@ fn language(path: &str) -> Option<Language> {
     Some(language.into())
 }
 
-fn is_line_terminator(c: char) -> bool {
+pub(crate) fn is_line_terminator(c: char) -> bool {
     matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
 }
 
@@ -358,7 +358,7 @@ fn matched_len(source: &str, text: &str) -> Option<usize> {
     Some(i)
 }
 
-fn line_starts(source: &str) -> Vec<usize> {
+pub(crate) fn line_starts(source: &str) -> Vec<usize> {
     let ends = source.char_indices().filter_map(|(i, c)| {
         let end = i + c.len_utf8();
         // `\r\n` is one terminator, which ends after the `\n`.

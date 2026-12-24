@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::Path;
 
-use mutrends_archive::{Archive, Mode, Origin};
+use mutrends_archive::{Archive, LineRange, Mode, Origin, ScopedFile};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -972,4 +972,308 @@ fn ingests_the_stryker_fixtures() {
         assert_eq!(run.metadata.mode, mode, "{name}");
         assert!(!run.metadata.dirty, "{name}");
     }
+}
+
+/// Sets the source of `file` in the report, and writes it to the work tree.
+fn change(repo: &Repo, report: &mut Value, file: &str, source: &str) {
+    write(repo.path(), file, source);
+    report["files"][file]["source"] = source.into();
+}
+
+fn scoped(path: &str, lines: Option<&[(u32, u32)]>) -> ScopedFile {
+    let lines = lines.map(|lines| {
+        let lines = lines.iter();
+        lines
+            .map(|&(start, end)| LineRange { start, end })
+            .collect()
+    });
+    ScopedFile {
+        path: path.to_string(),
+        lines,
+    }
+}
+
+#[test]
+fn a_base_gives_the_scope_of_the_run() {
+    let repo = Repo::new(&["changed.js", "shorter.js", "same.js", "main-only.js"]);
+    write(repo.path(), "shorter.js", &format!("{SOURCE}// gone\n"));
+    commit_all(repo.path());
+    git(repo.path(), &["checkout", "-q", "-b", "topic"]);
+    let mut report = report(&["changed.js", "shorter.js", "same.js", "main-only.js"]);
+    change(&repo, &mut report, "shorter.js", SOURCE);
+    write(repo.path(), "added.js", SOURCE);
+    report["files"]["added.js"] = report["files"]["same.js"].clone();
+    commit_all(repo.path());
+    // What only the base has is not part of the diff.
+    git(repo.path(), &["checkout", "-q", "main"]);
+    write(repo.path(), "main-only.js", &format!("{SOURCE}// main\n"));
+    let main = commit_all(repo.path());
+    git(repo.path(), &["checkout", "-q", "topic"]);
+    // Uncommitted changes are.
+    let source = format!("// new\n{SOURCE}// more\n// lines\n");
+    change(&repo, &mut report, "changed.js", &source);
+
+    let summary = succeeded(&repo.ingest(&bytes(&report), &["--base", "main"]));
+
+    let metadata = repo.only_run().metadata;
+    assert_eq!(metadata.mode, Mode::Diff);
+    assert_eq!(
+        metadata.scope.unwrap(),
+        [
+            scoped("added.js", None),
+            scoped("changed.js", Some(&[(1, 1), (3, 4)])),
+            scoped("shorter.js", Some(&[])),
+        ]
+    );
+    let base = git(repo.path(), &["merge-base", "main", "topic"]);
+    assert_ne!(base, main);
+    let expected = format!("scope:    3 files changed since {}", &base[..12]);
+    assert!(summary.contains(&expected), "{summary}");
+    assert!(!summary.contains("reused"), "{summary}");
+}
+
+#[test]
+fn the_scope_has_paths_from_the_top_of_the_work_tree() {
+    let repo = Repo::new(&["packages/a/src/a.js"]);
+    git(repo.path(), &["tag", "-a", "-m", "release", "v1"]);
+    let mut report = report(&["src/a.js"]);
+    let source = format!("{SOURCE}// more\n");
+    write(repo.path(), "packages/a/src/a.js", &source);
+    report["files"]["src/a.js"]["source"] = source.into();
+    commit_all(repo.path());
+    let report = bytes(&report);
+
+    succeeded(&repo.ingest_in("packages/a", &report, &["--base", "v1"], &[]));
+
+    let scope = repo.only_run().metadata.scope.unwrap();
+    assert_eq!(scope, [scoped("packages/a/src/a.js", Some(&[(2, 2)]))]);
+}
+
+#[test]
+fn a_base_with_an_incremental_report_counts_the_reused_results() {
+    let repo = Repo::new(&["a.js"]);
+    git(repo.path(), &["branch", "base"]);
+    write(repo.path(), "README.md", "read me\n");
+    commit_all(repo.path());
+    let mut report = report(&["a.js"]);
+    report["config"] = json!({ "incremental": true });
+
+    // The mutant has no duration, so StrykerJS didn't test it again.
+    let out = repo.ingest(&bytes(&report), &["--base", "base"]);
+
+    let summary = succeeded(&out);
+    assert!(summary.contains("incremental run"), "{summary}");
+    assert!(
+        summary.contains("reused:   1 result of an earlier run"),
+        "{summary}"
+    );
+    assert!(summary.contains("scope:    0 files changed"), "{summary}");
+    let metadata = repo.only_run().metadata;
+    assert_eq!(metadata.mode, Mode::Incremental);
+    assert_eq!(metadata.scope, Some(Vec::new()));
+    let warning = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        warning.contains("the scope of the run is empty"),
+        "{warning}"
+    );
+    // The base is right: the commit only has another file.
+    assert!(warning.contains("That is right if"), "{warning}");
+}
+
+#[test]
+fn a_repeated_ingest_says_if_it_could_not_apply_the_base_or_the_mode() {
+    let repo = Repo::new(&["a.js"]);
+    git(repo.path(), &["branch", "base"]);
+    let mut report = report(&["a.js"]);
+    change(&repo, &mut report, "a.js", &format!("{SOURCE}// more\n"));
+    commit_all(repo.path());
+    let report = bytes(&report);
+    let warning = |args: &[&str]| {
+        let out = repo.ingest(&report, args);
+        let summary = succeeded(&out);
+        assert!(summary.contains("nothing stored"), "{args:?}: {summary}");
+        String::from_utf8(out.stderr).unwrap()
+    };
+    succeeded(&repo.ingest(&report, &[]));
+
+    assert_eq!(warning(&[]), "");
+    assert_eq!(warning(&["--mode", "full"]), "");
+    for args in [["--base", "base"], ["--mode", "diff"]] {
+        let warning = warning(&args);
+        assert!(
+            warning.contains("a full run with no scope"),
+            "{args:?}: {warning}"
+        );
+    }
+    let error = failed(&repo.ingest(&report, &["--base", "nonsense"]));
+    assert!(error.contains("\"nonsense\""), "{error}");
+    assert_eq!(repo.runs().len(), 1);
+
+    // Once there is a run like that, it is the one that counts.
+    succeeded(&repo.ingest(&report, &["--base", "base", "--again"]));
+
+    assert_eq!(warning(&["--base", "base"]), "");
+    assert_eq!(warning(&["--mode", "diff"]), "");
+    assert_eq!(warning(&[]), "");
+    assert_eq!(repo.runs().len(), 2);
+}
+
+#[test]
+fn a_full_run_cannot_have_a_base() {
+    let repo = Repo::new(&["a.js"]);
+    let args = ["--base", "main", "--mode", "full"];
+
+    let out = repo.ingest(&bytes(&report(&["a.js"])), &args);
+
+    let error = refused(&repo, &out);
+    assert!(error.contains("a full run has no base"), "{error}");
+}
+
+#[test]
+fn a_base_that_cannot_be_used_is_refused() {
+    let repo = Repo::new(&["a.js"]);
+    let report = bytes(&report(&["a.js"]));
+
+    let out = repo.ingest(&report, &["--base", "origin/main"]);
+
+    let error = refused(&repo, &out);
+    assert!(error.contains("\"origin/main\""), "{error}");
+    assert!(error.contains("fetch"), "{error}");
+
+    // A branch without a commit in common.
+    git(repo.path(), &["checkout", "-q", "--orphan", "other"]);
+    git(repo.path(), &["commit", "-q", "-m", "other"]);
+    let out = repo.ingest(&report, &["--base", "main"]);
+
+    let error = refused(&repo, &out);
+    assert!(error.contains("no common ancestor"), "{error}");
+}
+
+#[test]
+fn a_damaged_commit_is_not_taken_for_a_missing_common_ancestor() {
+    let repo = Repo::new(&["a.js"]);
+    git(repo.path(), &["branch", "base"]);
+    write(repo.path(), "README.md", "read me\n");
+    let damaged = commit_all(repo.path());
+    write(repo.path(), "README.md", "read me again\n");
+    commit_all(repo.path());
+    let (directory, file) = damaged.split_at(2);
+    let object = repo.path().join(".git/objects").join(directory).join(file);
+    // Objects are read-only.
+    fs::remove_file(&object).unwrap();
+    fs::write(&object, "damaged").unwrap();
+
+    let out = repo.ingest(&bytes(&report(&["a.js"])), &["--base", "base"]);
+
+    let error = refused(&repo, &out);
+    assert!(error.contains("reading the git repository"), "{error}");
+    assert!(!error.contains("common ancestor"), "{error}");
+}
+
+#[test]
+fn a_shallow_clone_needs_the_history_back_to_the_base() {
+    let origin = Repo::new(&["a.js"]);
+    git(origin.path(), &["branch", "base"]);
+    write(origin.path(), "README.md", "read me\n");
+    commit_all(origin.path());
+    write(origin.path(), "README.md", "read me again\n");
+    commit_all(origin.path());
+    // A repository to clone into a directory of.
+    let clone = Repo::new(&["outer.js"]);
+    let url = format!("file://{}", origin.path().display());
+    let into = clone.path().join("shallow");
+    let into = into.to_str().unwrap();
+    git(
+        clone.path(),
+        &[
+            "clone",
+            "-q",
+            "--depth",
+            "1",
+            "--no-single-branch",
+            &url,
+            into,
+        ],
+    );
+    let report = bytes(&report(&["a.js"]));
+
+    let out = clone.ingest_in("shallow", &report, &["--base", "origin/base"], &[]);
+
+    let error = failed(&out);
+    assert!(error.contains("no common ancestor"), "{error}");
+    assert!(error.contains("shallow"), "{error}");
+    assert!(!clone.path().join("shallow/.mutrends").exists());
+}
+
+/// Clones `origin` into the directory `clone` of `outer`, on `branch` and without the objects that
+/// `filter` leaves out.
+fn partial_clone(origin: &Repo, outer: &Repo, filter: &str, branch: &str) {
+    git(origin.path(), &["config", "uploadpack.allowFilter", "true"]);
+    let url = format!("file://{}", origin.path().display());
+    let filter = format!("--filter={filter}");
+    git(
+        outer.path(),
+        &["clone", "-q", &filter, "-b", branch, &url, "clone"],
+    );
+}
+
+#[test]
+fn a_partial_clone_needs_the_files_of_the_base() {
+    let origin = Repo::new(&["src/a.js"]);
+    git(origin.path(), &["checkout", "-q", "-b", "topic"]);
+    let mut report = report(&["src/a.js"]);
+    let source = format!("{SOURCE}// more\n");
+    change(&origin, &mut report, "src/a.js", &source);
+    commit_all(origin.path());
+    let report = bytes(&report);
+    let args = ["--base", "origin/main"];
+
+    // Without the old files, and without the old directories either.
+    for filter in ["blob:none", "tree:0"] {
+        let outer = Repo::new(&["outer.js"]);
+        partial_clone(&origin, &outer, filter, "topic");
+
+        let error = failed(&outer.ingest_in("clone", &report, &args, &[]));
+
+        assert!(error.contains("\"src/a.js\""), "{filter}: {error}");
+        assert!(error.contains("partial clone"), "{filter}: {error}");
+        let clone = outer.path().join("clone");
+        assert!(!clone.join(".mutrends").exists(), "{filter}");
+
+        // What the error says to do.
+        let fetch = "git diff origin/main...HEAD";
+        assert!(error.contains(fetch), "{filter}: {error}");
+        git(&clone, &["diff", "origin/main...HEAD"]);
+
+        succeeded(&outer.ingest_in("clone", &report, &args, &[]));
+
+        let archive = Archive::in_work_tree(&clone);
+        let run = archive.read(&archive.runs().unwrap()[0]).unwrap();
+        let expected = [scoped("src/a.js", Some(&[(2, 2)]))];
+        assert_eq!(run.metadata.scope.unwrap(), expected, "{filter}");
+    }
+}
+
+#[test]
+fn a_file_in_a_submodule_is_in_scope_as_a_whole() {
+    let library = Repo::new(&["src/a.js"]);
+    let repo = Repo::new(&["b.js"]);
+    let url = format!("file://{}", library.path().display());
+    let allow = "protocol.file.allow=always";
+    git(
+        repo.path(),
+        &["-c", allow, "submodule", "--quiet", "add", &url, "lib"],
+    );
+    commit_all(repo.path());
+    git(repo.path(), &["checkout", "-q", "-b", "topic"]);
+    write(repo.path(), "README.md", "read me\n");
+    commit_all(repo.path());
+    let report = bytes(&report(&["b.js", "lib/src/a.js"]));
+
+    let summary = succeeded(&repo.ingest(&report, &["--base", "main"]));
+
+    // As without a base.
+    assert!(summary.contains("Ephemeral"), "{summary}");
+    let scope = repo.only_run().metadata.scope.unwrap();
+    assert_eq!(scope, [scoped("lib/src/a.js", None)]);
 }

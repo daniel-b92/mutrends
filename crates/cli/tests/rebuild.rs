@@ -26,6 +26,7 @@ fn rebuilds_the_database_from_the_runs_of_several_commits() {
     assert_eq!(
         succeeded(&out),
         "Rebuilt .mutrends/history.db from 2 runs of 2 commits\n  \
+         history:  1 run\n  \
          mutants:  1\n  \
          results:  2, 1 of them of a mutant seen before\n"
     );
@@ -118,15 +119,34 @@ fn names_ephemeral_runs_and_skipped_files() {
 
     let out = succeeded(&out);
     let lines: Vec<&str> = out.lines().collect();
-    assert_eq!(lines[3], "  ephemeral: 1 run");
-    assert_eq!(lines[4], "Skipped files:");
+    assert_eq!(lines[4], "  ephemeral: 1 run");
+    assert_eq!(lines[5], "Skipped files:");
     assert!(
-        lines[5].starts_with("  a.vue in 1 run: unsupported file type"),
+        lines[6].starts_with("  a.vue in 1 run: unsupported file type"),
         "{out}"
     );
-    assert!(lines[7].starts_with("  c.vue in 1 run: "), "{out}");
-    assert_eq!(lines[8], "  and 1 more");
-    assert_eq!(lines.len(), 9);
+    assert!(lines[8].starts_with("  c.vue in 1 run: "), "{out}");
+    assert_eq!(lines[9], "  and 1 more");
+    assert_eq!(lines.len(), 10);
+}
+
+#[test]
+fn warns_if_no_run_is_one_of_the_main_branch() {
+    let repo = Repo::new(&["src/a.js"]);
+    git(repo.path(), &["checkout", "-q", "-b", "trunk"]);
+    succeeded(&repo.ingest(&bytes(&report(&["src/a.js"])), &[]));
+
+    let out = repo.mutrends("", &["rebuild"]);
+
+    assert!(succeeded(&out).contains("history:  0 runs"));
+    let warning = String::from_utf8(out.stderr).unwrap();
+    assert!(warning.contains("branch main"), "{warning}");
+    assert!(warning.contains("--main-branch"), "{warning}");
+
+    let out = repo.mutrends("", &["rebuild", "--main-branch", "trunk"]);
+
+    assert!(succeeded(&out).contains("history:  1 run\n"));
+    assert_eq!(String::from_utf8(out.stderr).unwrap(), "");
 }
 
 #[test]

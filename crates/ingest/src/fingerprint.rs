@@ -10,10 +10,11 @@
 //! [`Fingerprint::same_source_key`] is only for two reports of the same source, see
 //! [`match_same_source`](crate::matching::match_same_source).
 //!
-//! To follow mutants across commits, use [`match_mutants`], not the `id`. It pairs mutants with
-//! the same `fuzzy_key` and compares the code around them, so it finds a mutant again after its
-//! `id` shifted, and a mutant does not take on the history of another one with the same
-//! `fuzzy_key` in an unrelated function.
+//! To follow mutants across commits, use [`match_files`](crate::matching::match_files), not the
+//! `id`. It pairs the mutants on unchanged lines first, and leaves those on changed lines to
+//! [`match_mutants`]. That pairs mutants with the same `fuzzy_key` and compares the code around
+//! them, so it finds a mutant again after its `id` shifted, and a mutant does not take on the
+//! history of another one with the same `fuzzy_key` in an unrelated function.
 //!
 //! # Guarantees
 //!
@@ -66,8 +67,12 @@
 //!
 //! # Known limitations
 //!
+//! Those of [`match_mutants`] only reach the history for mutants on changed lines:
+//! [`match_files`](crate::matching::match_files) settles the others before.
+//!
 //! - Inserting a place that counts for a mutant above it shifts its index, and the inserted
-//!   one gets the old one's `id`. So history has to follow [`match_mutants`], not the `id`.
+//!   one gets the old one's `id`. So history has to follow
+//!   [`match_files`](crate::matching::match_files), not the `id`.
 //! - Identical mutants in a function with the same four tokens on each side, such as those of
 //!   repeated `if (v > 0) { a(); }` blocks, cannot be told apart. If the code of one of them
 //!   changes, [`match_mutants`] can give its history to the other one. A mutant that spans a
@@ -136,6 +141,8 @@ pub struct Fingerprint {
     /// Byte offset of the mutated code in the source. It orders the mutants with the same
     /// `fuzzy_key`.
     pub offset: usize,
+    /// Where the mutated code is.
+    pub(crate) place: Place,
     /// Everything of `id` but the occurrence index: the mutants that are numbered together.
     group: u64,
     /// The enclosing function.
@@ -143,6 +150,15 @@ pub struct Fingerprint {
     /// The tokens right before and right after the mutated code, in the body of its function,
     /// each side nearest first.
     context: [[u64; CONTEXT_TOKENS]; 2],
+}
+
+/// The lines of some code, counted from 0 and ending at `\n`, and the byte it starts at in the first
+/// one. Unlike an offset, it is the same for LF and CRLF.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct Place {
+    pub first_line: usize,
+    pub last_line: usize,
+    pub column: usize,
 }
 
 /// A SHA-256 hash, shown as 64 hexadecimal digits.
@@ -251,6 +267,11 @@ pub fn fingerprint_file(path: &str, file: &FileResult) -> Result<Vec<Fingerprint
         *count += 1;
     }
 
+    let line_starts: Vec<usize> = std::iter::once(0)
+        .chain(file.source.match_indices('\n').map(|(at, _)| at + 1))
+        .collect();
+    let line_of = |offset: usize| line_starts.partition_point(|&start| start <= offset) - 1;
+
     let fingerprints: Vec<Fingerprint> = located
         .iter()
         .zip(&keys)
@@ -277,11 +298,17 @@ pub fn fingerprint_file(path: &str, file: &FileResult) -> Result<Vec<Fingerprint
             } else {
                 id
             };
+            let first_line = line_of(node.range.start);
             Fingerprint {
                 id,
                 fuzzy_key: hash("fuzzy", fuzzy_key, &[]),
                 same_source_key,
                 offset: node.range.start,
+                place: Place {
+                    first_line,
+                    last_line: line_of(node.range.end),
+                    column: node.range.start - line_starts[first_line],
+                },
                 group: short_hash("group", strict_key, &[placement]),
                 function: short_hash("function", &function, &[]),
                 context: context(&source, node.range.clone()),
@@ -334,9 +361,12 @@ fn similarity(before: &Fingerprint, after: &Fingerprint) -> u32 {
     same(0) + same(1)
 }
 
-/// Pairs the mutants of two versions of a file. For each mutant of `after`, the result has the
-/// position in `before` of the same mutant, if there is one. Mutants that stay without a
-/// partner were added or removed.
+/// Pairs the mutants of two versions of a file by the code around them. For each mutant of `after`,
+/// the result has the position in `before` of the same mutant, if there is one. Mutants that stay
+/// without a partner were added or removed.
+///
+/// This is for mutants on changed lines. [`match_files`](crate::matching::match_files) pairs those
+/// on unchanged ones first, so the history has to use that.
 ///
 /// Only mutants with the same `fuzzy_key` pair. The code around them decides which: the four
 /// tokens on each side, in the body of their function. In this order:
@@ -359,8 +389,7 @@ fn similarity(before: &Fingerprint, after: &Fingerprint) -> u32 {
 /// to go by: a deleted mutant does not pass its history to a new one in an unrelated function.
 /// If there is nothing else, such as for identical functions, mutants pair
 /// in source order. Step 5 knows functions only by their mutants, so for partial reports it
-/// takes a function that the report of `after` leaves out for one that is gone. If the caller
-/// has more mutants of the file than it wants to pair, [`match_some_mutants`] avoids that.
+/// takes a function that the report of `after` leaves out for one that is gone.
 ///
 /// Steps 1 and 3 do not know which code is new. If code inserted next to a mutant has an
 /// identical mutant whose tokens around it are as close to the old ones, the new mutant can win
@@ -371,42 +400,57 @@ fn similarity(before: &Fingerprint, after: &Fingerprint) -> u32 {
 /// The history has to follow these pairs, not the `id`: after an identical place was inserted
 /// above a mutant, the new mutant has the `id` that the old one had.
 pub fn match_mutants(before: &[Fingerprint], after: &[Fingerprint]) -> Vec<Option<usize>> {
-    match_some_mutants(before, after, &Functions::of(before, after))
+    match_the_rest(before, after, Settled::nothing(before.len(), after.len()))
 }
 
-/// The functions that have mutants before and after, for [`match_some_mutants`].
-#[derive(Debug, Clone)]
-pub struct Functions {
-    before: HashSet<u64>,
-    after: HashSet<u64>,
+/// What is known of the mutants before [`match_the_rest`] looks at the code around them.
+pub(crate) struct Settled {
+    /// For each mutant after, its partner.
+    pub pairs: Vec<Option<usize>>,
+    /// The mutants before that must not get another partner. The code of those without one is still
+    /// there.
+    pub before: Vec<bool>,
+    /// The mutants after that must not get another partner.
+    pub after: Vec<bool>,
 }
 
-impl Functions {
-    /// The functions of all mutants that are known of the file before and after.
-    pub fn of<'a>(
-        before: impl IntoIterator<Item = &'a Fingerprint>,
-        after: impl IntoIterator<Item = &'a Fingerprint>,
-    ) -> Self {
+impl Settled {
+    fn nothing(before: usize, after: usize) -> Self {
         Self {
-            before: before.into_iter().map(|f| f.function).collect(),
-            after: after.into_iter().map(|f| f.function).collect(),
+            pairs: vec![None; after],
+            before: vec![false; before],
+            after: vec![false; after],
         }
     }
 }
 
-/// [`match_mutants`] for only some of the mutants of a file. `functions` are those of all of its
-/// mutants, so that step 5 does not take a function whose mutants are left out here for one that
-/// is gone or new.
-pub fn match_some_mutants(
+/// [`match_mutants`] for the mutants that aren't settled. The pairs that are count like those of
+/// steps 1 and 2: step 3 pairs between them, and they tie functions together for step 4.
+pub(crate) fn match_the_rest(
     before: &[Fingerprint],
     after: &[Fingerprint],
-    functions: &Functions,
+    settled: Settled,
 ) -> Vec<Option<usize>> {
+    // The code of a mutant that is settled without a partner is still there, although the report of
+    // `after` leaves the mutant out. So its function isn't gone.
+    let mut functions_after: HashSet<u64> = after.iter().map(|f| f.function).collect();
+    let mut has_partner = vec![false; before.len()];
+    for &b in settled.pairs.iter().flatten() {
+        has_partner[b] = true;
+    }
+    for (b, fingerprint) in before.iter().enumerate() {
+        if settled.before[b] && !has_partner[b] {
+            functions_after.insert(fingerprint.function);
+        }
+    }
+    let functions_before: HashSet<u64> = before.iter().map(|f| f.function).collect();
+
     let mut pairs = Pairs {
         before,
         after,
-        taken: vec![false; before.len()],
-        matches: vec![None; after.len()],
+        taken: settled.before,
+        done: settled.after,
+        matches: settled.pairs,
     };
 
     // Step 1, which leaves gaps between its pairs for step 3.
@@ -417,31 +461,25 @@ pub fn match_some_mutants(
         let Some(befores) = before_groups.get(group) else {
             continue;
         };
-        let same = longest_common_subsequence(befores.len(), afters.len(), |i, j| {
-            before[befores[i]].context == after[afters[j]].context
-        });
-        let mut from = (0, 0);
-        for (i, j) in same {
-            pairs.pair(befores[i], afters[j]);
-            gaps.push((&befores[from.0..i], &afters[from.1..j]));
-            from = (i + 1, j + 1);
+        for (befores, afters) in pairs.between_settled(befores, afters) {
+            let same = longest_common_subsequence(befores.len(), afters.len(), |i, j| {
+                before[befores[i]].context == after[afters[j]].context
+            });
+            let mut from = (0, 0);
+            for (i, j) in same {
+                pairs.pair(befores[i], afters[j]);
+                gaps.push((befores[from.0..i].to_vec(), afters[from.1..j].to_vec()));
+                from = (i + 1, j + 1);
+            }
+            gaps.push((befores[from.0..].to_vec(), afters[from.1..].to_vec()));
         }
-        gaps.push((&befores[from.0..], &afters[from.1..]));
     }
 
     pairs.pair_left_overs(|b, a| b.context == a.context);
 
-    for (befores, afters) in gaps {
-        let befores: Vec<usize> = befores
-            .iter()
-            .copied()
-            .filter(|&b| !pairs.taken[b])
-            .collect();
-        let afters: Vec<usize> = afters
-            .iter()
-            .copied()
-            .filter(|&a| pairs.matches[a].is_none())
-            .collect();
+    for (mut befores, mut afters) in gaps {
+        befores.retain(|&b| !pairs.taken[b]);
+        afters.retain(|&a| !pairs.done[a]);
         let score = |i: usize, j: usize| Some(similarity(&before[befores[i]], &after[afters[j]]));
         for (i, j) in align(befores.len(), afters.len(), score) {
             pairs.pair(befores[i], afters[j]);
@@ -458,28 +496,56 @@ pub fn match_some_mutants(
     pairs.pair_left_overs(|b, a| renamed.contains(&(b.function, a.function)));
 
     pairs.pair_left_overs(|b, a| {
-        !functions.after.contains(&b.function)
-            && !functions.before.contains(&a.function)
+        !functions_after.contains(&b.function)
+            && !functions_before.contains(&a.function)
             && similarity(b, a) >= CONTEXT_TOKENS as u32
     });
 
     pairs.matches
 }
 
-/// The pairs [`match_some_mutants`] has found so far.
+/// The pairs [`match_the_rest`] has found so far.
 struct Pairs<'a> {
     before: &'a [Fingerprint],
     after: &'a [Fingerprint],
-    /// Whether each mutant of `before` has a partner.
+    /// Whether each mutant of `before` is settled or has a partner.
     taken: Vec<bool>,
+    /// The same for `after`.
+    done: Vec<bool>,
     matches: Vec<Option<usize>>,
 }
 
 impl Pairs<'_> {
     fn pair(&mut self, before: usize, after: usize) {
-        debug_assert!(!self.taken[before] && self.matches[after].is_none());
+        debug_assert!(!self.taken[before] && !self.done[after]);
         self.taken[before] = true;
+        self.done[after] = true;
         self.matches[after] = Some(before);
+    }
+
+    /// The mutants of a group that aren't settled, split up by the settled pairs of the group.
+    /// `befores` and `afters` are in source order, and so are the settled pairs.
+    fn between_settled(
+        &self,
+        befores: &[usize],
+        afters: &[usize],
+    ) -> Vec<(Vec<usize>, Vec<usize>)> {
+        let mut parts = Vec::new();
+        let mut befores = befores.iter().copied();
+        let mut part = Vec::new();
+        for &a in afters {
+            if !self.done[a] {
+                part.push(a);
+            } else if let Some(partner) = self.matches[a]
+                && befores.clone().any(|b| b == partner)
+            {
+                let above = befores.by_ref().take_while(|&b| b != partner);
+                let above = above.filter(|&b| !self.taken[b]).collect();
+                parts.push((above, std::mem::take(&mut part)));
+            }
+        }
+        parts.push((befores.filter(|&b| !self.taken[b]).collect(), part));
+        parts
     }
 
     /// Pairs each mutant without a partner, in source order, with the first one of `before`
@@ -490,7 +556,7 @@ impl Pairs<'_> {
             free.entry(self.before[b].fuzzy_key).or_default().push(b);
         }
         let unmatched: Vec<usize> = sorted_by_key(self.after, |f| f.offset)
-            .filter(|&a| self.matches[a].is_none())
+            .filter(|&a| !self.done[a])
             .collect();
         for a in unmatched {
             let Some(candidates) = free.get_mut(&self.after[a].fuzzy_key) else {

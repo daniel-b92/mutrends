@@ -130,130 +130,44 @@ fn a_partial_run_keeps_mutants_without_text_apart() {
 }
 
 #[test]
-fn mutants_without_text_are_kept_apart_outside_the_history_of_the_base() {
-    // The base has other code, so they are found in the run of the pull request.
+fn mutants_without_text_are_kept_apart_after_a_revert() {
+    // The base has other code, so they are found by the source.
     let source = function("f", &["a();", "b();"]);
     let other = function("g", &["c();"]);
     let history = History::new();
-    history.add(run("m", ""), &[file("a.js", &other)]);
-    history.add_report(run("s", "m").branch("side"), &inserts(&source, &[2, 3]));
-    history.add_report(run("n", "m").diff(), &inserts(&source, &[3]));
+    history.add_report(run("1", ""), &inserts(&source, &[2, 3]));
+    history.add(run("2", "1"), &[file("a.js", &other)]);
+    history.add_report(run("3", "2").diff(), &inserts(&source, &[3]));
 
     let db = history.rebuild();
 
     let line = |run, line| db.results(run)[&("a.js".to_string(), line)];
-    assert_eq!(line(2, 3), line(1, 3));
+    assert_eq!(line(2, 3), line(0, 3));
 }
 
 #[test]
-fn several_partial_runs_of_changed_code_add_up() {
-    // Two mutants that the code around them tells apart.
-    let (a, w) = ("a(v > 0);", "w(v > 0, 1);");
-    let source = |above: &[&str]| {
-        let g = [above, &[w]].concat();
-        function("f", &[a]) + &function("g", &g)
-    };
-    let (first, second, third) = (source(&[]), source(&["n();"]), source(&["n();", "m();"]));
-    let history = History::new();
-    history.add(run("1", ""), &[file("a.js", &first)]);
-    history.add(run("2", "1").diff(), &[some("a.js", &second, &[a])]);
-    history.add(run("3", "2").diff(), &[some("a.js", &third, &[w])]);
-    // The source of the second run again.
-    history.add(run("4", "3").diff(), &[some("a.js", &second, &[])]);
-    history.add(run("5", "4"), &[file("a.js", &third)]);
+fn a_new_mutant_does_not_take_the_history_of_an_identical_one_on_an_unchanged_line() {
+    // The tokens around the new one are as close to the old ones as those around the old one, and a
+    // partial report doesn't even have the old one.
+    let (old, new) = ("if (v > 0) a();", "if (v > 0) a(b);");
+    let before = function("f", &[old]);
+    for lines in [[old, new], [new, old]] {
+        let after = function("f", &lines);
+        let history = History::new();
+        history.add(run("1", ""), &[file("a.js", &before)]);
+        history.add(run("p", "1").diff(), &[some("a.js", &after, &[new])]);
+        history.add(run("2", "1"), &[file("a.js", &after)]);
 
-    let db = history.rebuild();
+        let db = history.rebuild();
 
-    assert_eq!(db.summary.mutants, 2);
-    assert_eq!(db.mutants(4, "a.js", &third), db.mutants(0, "a.js", &first));
-}
-
-#[test]
-fn a_function_whose_mutants_are_in_another_version_is_not_new() {
-    // `f` loses its mutant while `h` gets a new one. If the run before is a diff run that only has
-    // `h`, the base has the mutants of the two functions in different versions.
-    let first = function("f", &["p();", "if (v > 0) { a(); }"]) + &function("h", &["w(v > 0, 1);"]);
-    let second =
-        function("f", &["p();", "if (v > 0) { a(); }"]) + &function("h", &["w(v > 0, 1);", "q();"]);
-    let third = function("f", &["p();"])
-        + &function(
-            "h",
-            &["w(v > 0, 1);", "q();", "z();", "if (v > 0) { b(); }"],
+        assert!(
+            db.is_new(1, db.mutants(1, "a.js", &after)[new]),
+            "{lines:?}"
         );
-    for diff in [false, true] {
-        // The last run finds the others through its base, or through its branch.
-        for (branch, parent) in [("main", "2"), ("side", "m")] {
-            let history = History::new();
-            history.add(run("m", ""), &[file("a.js", "const x = 1;\n")]);
-            history.add(run("1", "m").branch(branch), &[file("a.js", &first)]);
-            if diff {
-                history.add(
-                    run("2", "1").branch(branch).diff(),
-                    &[some("a.js", &second, &["w(v > 0, 1);"])],
-                );
-            } else {
-                history.add(run("2", "1").branch(branch), &[file("a.js", &second)]);
-            }
-            history.add(run("3", parent).branch(branch), &[file("a.js", &third)]);
-
-            let db = history.rebuild();
-
-            let case = format!("diff: {diff}, branch: {branch}");
-            let old = db.mutants(1, "a.js", &first);
-            let new = db.mutants(3, "a.js", &third);
-            assert_eq!(new["w(v > 0, 1);"], old["w(v > 0, 1);"], "{case}");
-            assert!(db.is_new(3, new["if (v > 0) { b(); }"]), "{case}");
-            assert_eq!(db.summary.mutants, 3, "{case}");
-        }
+        let full = db.mutants(2, "a.js", &after);
+        assert_eq!(full[old], db.mutants(0, "a.js", &before)[old], "{lines:?}");
+        assert!(db.is_new(2, full[new]), "{lines:?}");
     }
-}
-
-#[test]
-fn a_new_mutant_of_a_partial_run_can_take_the_history_of_an_identical_one() {
-    // Known limitation: the diff run tests only the new call, and nothing says that the old one
-    // next to it is still there. The next full run doesn't set it right: the history stays with
-    // the new mutant, and the old one starts over.
-    let before = function("f", &["a(v > 0);"]);
-    let after = function("f", &["a(v > 0);", "c(v > 0);"]);
-    let history = History::new();
-    history.add(run("1", ""), &[file("a.js", &before)]);
-    history.add(
-        run("2", "1").diff(),
-        &[some("a.js", &after, &["c(v > 0);"])],
-    );
-    history.add(run("3", "2"), &[file("a.js", &after)]);
-
-    let db = history.rebuild();
-
-    let old = db.mutants(0, "a.js", &before)["a(v > 0);"];
-    assert_eq!(db.mutants(1, "a.js", &after)["c(v > 0);"], old);
-    let full = db.mutants(2, "a.js", &after);
-    assert_eq!(full["c(v > 0);"], old);
-    assert!(db.is_new(2, full["a(v > 0);"]));
-}
-
-#[test]
-fn partial_runs_can_swap_identical_mutants() {
-    // Known limitation: the second diff run is matched with the newest version first, which only
-    // has the other mutant.
-    let first = two();
-    let second = function("f", &["n();", "a(v > 0);", "b(v > 0);"]);
-    let third = function("f", &["n();", "m();", "a(v > 0);", "b(v > 0);"]);
-    let history = History::new();
-    history.add(run("1", ""), &[file("a.js", &first)]);
-    history.add(
-        run("2", "1").diff(),
-        &[some("a.js", &second, &["a(v > 0);"])],
-    );
-    history.add(
-        run("3", "2").diff(),
-        &[some("a.js", &third, &["b(v > 0);"])],
-    );
-
-    let db = history.rebuild();
-
-    let old = db.mutants(0, "a.js", &first);
-    assert_eq!(db.mutants(2, "a.js", &third)["b(v > 0);"], old["a(v > 0);"]);
 }
 
 #[test]
@@ -269,46 +183,6 @@ fn line_endings_do_not_matter() {
 
     assert_eq!(db.summary.mutants, 2);
     assert_eq!(db.results(2), db.results(0));
-}
-
-#[test]
-fn an_ephemeral_run_changes_no_identity_in_a_clean_one() {
-    let before = two();
-    // What the ephemeral run has would be found by its source, and by its branch.
-    let dirty = function("f", &["n(v > 0);", "a(v > 0);"]);
-    let identities = |with_ephemeral: bool| {
-        let history = History::new();
-        history.add(run("1", ""), &[file("a.js", &before)]);
-        if with_ephemeral {
-            history.add(run("1", "").dirty(), &[file("a.js", &dirty)]);
-        }
-        history.add(run("2", "1"), &[file("a.js", &dirty)]);
-        history.add(run("3", "2"), &[file("a.js", &before)]);
-        let db = history.rebuild();
-        assert_eq!(db.summary.ephemeral, usize::from(with_ephemeral));
-        let clean = if with_ephemeral { [0, 2, 3] } else { [0, 1, 2] };
-        clean.map(|run| db.identities(run))
-    };
-
-    assert_eq!(identities(true), identities(false));
-}
-
-#[test]
-fn an_ephemeral_run_does_not_link_clean_ones() {
-    // Without a repository, only the ephemeral run knows that `b` leads to `a`.
-    let source = two();
-    let identities = |with_ephemeral: bool| {
-        let history = History::new();
-        history.add(run("a", ""), &[file("a.js", &source)]);
-        if with_ephemeral {
-            history.add(run("b", "a").dirty(), &[file("a.js", &source)]);
-        }
-        let changed = function("f", &["n();", "a(v > 0);", "b(v > 0);"]);
-        let last = history.add(run("c", "b").branch("side"), &[file("a.js", &changed)]);
-        history.rebuild().identities(last)
-    };
-
-    assert_eq!(identities(true), identities(false));
 }
 
 #[test]

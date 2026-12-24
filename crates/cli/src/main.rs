@@ -33,7 +33,16 @@ enum Command {
 
     /// Create the database .mutrends/history.db from the archived runs, replacing the one that
     /// is there.
-    Rebuild,
+    Rebuild(RebuildArgs),
+}
+
+#[derive(Args)]
+struct RebuildArgs {
+    /// The branch whose full runs are the history. Runs of other branches, such as those of pull
+    /// requests, and runs with `--mode diff` are only compared with it.
+    #[arg(long, value_name = "BRANCH", default_value = "main",
+          value_parser = NonEmptyStringValueParser::new())]
+    main_branch: String,
 }
 
 #[derive(Args)]
@@ -106,7 +115,7 @@ fn parse_seconds(text: &str) -> Result<u64, String> {
 fn main() -> ExitCode {
     let result = match Cli::parse().command {
         Command::Ingest(args) => run_ingest(args),
-        Command::Rebuild => run_rebuild(),
+        Command::Rebuild(args) => run_rebuild(&args.main_branch),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -197,7 +206,7 @@ fn check_printed(printed: io::Result<()>) {
 /// The database, relative to the top of the work tree.
 const DATABASE: &str = ".mutrends/history.db";
 
-fn run_rebuild() -> Result<(), Box<dyn Error>> {
+fn run_rebuild(main: &str) -> Result<(), Box<dyn Error>> {
     let current_dir = env::current_dir()?;
     let commits = Commits::open(&current_dir)?;
     let root = commits.root().ok_or_else(|| {
@@ -207,8 +216,16 @@ fn run_rebuild() -> Result<(), Box<dyn Error>> {
         )
     })?;
     let archive = Archive::in_work_tree(root);
-    let summary = rebuild(&archive, Some(&commits), &root.join(DATABASE))?;
+    let summary = rebuild(&archive, Some(&commits), main, &root.join(DATABASE))?;
     check_printed(print_rebuilt(&mut io::stdout().lock(), &summary));
+    if summary.in_history == 0 {
+        let _ = writeln!(
+            io::stderr(),
+            "warning: none of the runs is a full one of the branch {main} without uncommitted \
+             changes, so there is no history to compare them with. If your main branch has another \
+             name, pass it as --main-branch."
+        );
+    }
     if let Some(first) = summary.unreadable.first() {
         let _ = writeln!(
             io::stderr(),
@@ -229,6 +246,7 @@ fn print_rebuilt(out: &mut impl Write, summary: &Summary) -> io::Result<()> {
         count(summary.runs, "run"),
         count(summary.commits, "commit")
     )?;
+    writeln!(out, "  history:  {}", count(summary.in_history, "run"))?;
     writeln!(out, "  mutants:  {}", summary.mutants)?;
     writeln!(
         out,

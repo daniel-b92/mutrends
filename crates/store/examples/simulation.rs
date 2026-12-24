@@ -16,22 +16,23 @@
 //!
 //! ```sh
 //! cargo run --release -p mutrends-store --example simulation -- \
-//!     show Rebase-SincePush-similar-reused 71
+//!     show Rebase-SincePush-similar 71
 //! ```
 //!
 //! # The histories
 //!
 //! `main` has two files. A pull request changes them in a few pushes, is squashed, and `main` may
-//! get a commit in between. The cases are all combinations of:
+//! get a commit in between. Then a second pull request does the same. The cases are all
+//! combinations of:
 //!
 //! - how the commits of the pull request are connected ([`Topology`]),
 //! - what its runs report ([`Reports`]),
-//! - whether every line is `unique`, or many are `similar`,
-//! - whether there is `one` pull request, or a second one with a `reused` branch name.
+//! - whether every line is `unique`, or many are `similar`.
 //!
 //! # What a result can be
 //!
-//! - *lost*: a mutant that an earlier run had counts as new,
+//! - *lost*: a mutant that an earlier run on `main` had counts as new. One that only runs of the pull
+//!   request had may count as new: they are not part of the history,
 //! - *wrong*: it has the number that another mutant had first. This counts again in every later
 //!   run.
 //!
@@ -310,8 +311,6 @@ struct Case {
     reports: Reports,
     /// Many lines read the same.
     similar: bool,
-    /// A second pull request has the same branch name.
-    reused: bool,
 }
 
 impl Case {
@@ -325,14 +324,11 @@ impl Case {
                 Reports::SincePush,
             ] {
                 for similar in [false, true] {
-                    for reused in [false, true] {
-                        cases.push(Self {
-                            topology,
-                            reports,
-                            similar,
-                            reused,
-                        });
-                    }
+                    cases.push(Self {
+                        topology,
+                        reports,
+                        similar,
+                    });
                 }
             }
         }
@@ -343,8 +339,7 @@ impl Case {
 impl Display for Case {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         let lines = if self.similar { "similar" } else { "unique" };
-        let branch = if self.reused { "reused" } else { "one" };
-        write!(f, "{:?}-{:?}-{lines}-{branch}", self.topology, self.reports)
+        write!(f, "{:?}-{:?}-{lines}", self.topology, self.reports)
     }
 }
 
@@ -550,6 +545,7 @@ impl Random {
 
 struct SimulatedRun {
     title: String,
+    on_main: bool,
     tree: Tree,
     /// How many results its report has.
     results: usize,
@@ -592,6 +588,7 @@ impl Simulated {
         }
         let metadata = &run.metadata;
         self.runs.push(SimulatedRun {
+            on_main: metadata.branch.as_deref() == Some("main"),
             title: format!(
                 "{} on {}, parents: {:?}, {:?}",
                 metadata.commit,
@@ -610,6 +607,7 @@ impl Simulated {
         let db = self.history.rebuild();
         // The mutant that had each number first.
         let mut owners: HashMap<i64, u32> = HashMap::new();
+        // Those `main` had.
         let mut seen: HashSet<u32> = HashSet::new();
         let mut judged = Vec::new();
         for (i, run) in self.runs.iter().enumerate() {
@@ -640,7 +638,9 @@ impl Simulated {
             }
             for (number, id) in new {
                 owners.entry(number).or_insert(id);
-                seen.insert(id);
+                if run.on_main {
+                    seen.insert(id);
+                }
             }
         }
         judged
@@ -659,7 +659,7 @@ fn simulated(case: Case, seed: u64) -> Simulated {
     let mut tip = "m0".to_string();
     simulated.add(run(&tip, ""), &main, &everything);
 
-    for pull_request in 0..if case.reused { 2 } else { 1 } {
+    for pull_request in 0..2 {
         let mut edits: Vec<(usize, Edit)> = Vec::new();
         // What the pull request is based on, and the parent of its next commit.
         let mut base = main.clone();
@@ -707,7 +707,7 @@ fn simulated(case: Case, seed: u64) -> Simulated {
                     Topology::MergeCommits => format!("{parent} head-of-{commit}"),
                     Topology::Linear | Topology::Rebase => parent.clone(),
                 };
-                let mut pushed = run(&commit, &parents).branch("side");
+                let mut pushed = run(&commit, &parents).branch(&format!("side{pull_request}"));
                 if matches!(case.reports, Reports::SinceMain | Reports::SincePush) {
                     pushed = pushed.diff();
                 }

@@ -6,81 +6,80 @@
 //!
 //! # How mutants keep their identity
 //!
-//! **Which run a run continues (its base).** Only clean runs can be a base. An ephemeral run has
-//! one but never is one. Several clean runs of a commit continue each other in the order they
-//! were recorded. Else the base is the last clean run of the nearest earlier commit: the first
-//! parent, or what leads there from it, before the other parents. Parents come from the
-//! repository, or from the commit's clean runs if the repository doesn't have it or can't read it
-//! ([`Summary::unreadable`] names those). What an ephemeral run recorded only counts for its own
-//! base. If there is no such run, it is the last clean run recorded earlier on the same branch.
-//! Runs are processed after their base, and otherwise in the order they were recorded.
+//! **The history** consists of the full and incremental runs of clean commits on the main branch.
+//! The other runs (of pull requests and other branches, `diff` runs, ephemeral ones) are compared
+//! with it, and nothing continues from them. Like that, which mutant is which on `main` only
+//! depends on the runs of `main`.
 //!
-//! **Against the base**, mutants are paired file by file (see [`mutrends_ingest::matching`]). A
-//! run keeps the files of its base that its report doesn't have. In a file that a partial
-//! (`diff`) run reports, the mutants it didn't test are kept too.
+//! **Which run a run is compared with (its base).** The base is always a run in the history. For
+//! a commit with several of them, each continues the one recorded before it, and the runs outside
+//! the history use the last one. Else it is the last run in the history of the nearest earlier
+//! commit that has one: the first parent, or what leads there from it, before the other parents.
+//! Parents come from the repository, or from the commit's runs in the history if the repository
+//! doesn't have it or can't read it ([`Summary::unreadable`] names those). What another run
+//! recorded only counts for its own base. If no earlier commit has such a run, it is the last run
+//! in the history recorded earlier. Runs are processed after their base, and otherwise in the
+//! order they were recorded.
 //!
-//! **Mutants the base doesn't know** are looked up in other clean runs, first in any that had the
-//! file with the same source, then in the last run of the same branch for another commit. That
-//! finds the mutants of a pull request again after it was squashed or rebased. The base always
-//! comes first, so a pull request can't change the history of a mutant that `main` has. It can
-//! change which mutant a revert brings back, see the limitations.
+//! **Against the base**, mutants are paired file by file: those on unchanged lines first, then the
+//! others by the code around them (see [`mutrends_ingest::matching`]). A run keeps the files of its
+//! base that its report doesn't have.
+//!
+//! **Mutants the base doesn't know** are looked up in the last run in the history that had the file
+//! with the same source. That finds them again after a revert. The rest are new.
 //!
 //! # Guarantees
 //!
-//! - The same archive and repository give the same rows.
+//! - The same archive, repository and main branch give the same rows.
 //! - Every mutant of every report is in `results`, or counted in `skipped_files`.
 //! - No run has a mutant twice.
-//! - Ephemeral runs don't change which mutants of the clean runs are the same.
+//! - Runs outside the history don't change which mutants of the history are the same.
+//! - Between a run and its base, a mutant on an unchanged line keeps its history, under the
+//!   conditions that [`mutrends_ingest::matching`] lists.
 //! - A rebuild that fails or is interrupted leaves the old database as it was. The one exception:
 //!   if SQLite left files next to it, such as after a crash of a tool that wrote to it, a rebuild
 //!   that is stopped while it replaces the database can leave none. Those files would damage the
 //!   new one.
 //!
 //! A run that is damaged or can't be read stops the rebuild: a history with a silent gap would be
-//! worse. So do runs whose commits are their own ancestors, according to their parents. A single source file that can't be fingerprinted is skipped.
+//! worse. So do runs whose commits are their own ancestors, according to their parents. A single
+//! source file that can't be fingerprinted is skipped.
 //!
 //! # Known limitations
 //!
+//! What the history covers:
+//!
+//! - The history of a mutant that a pull request adds starts when `main` has it. Until then, each
+//!   run of the pull request has it as another new mutant, and nothing connects those with each
+//!   other or with the one on `main`.
+//! - The history needs runs on the main branch, with its name recorded, and the name has to be
+//!   given if it isn't `main`. A run without a branch, such as one on a detached `HEAD`, is not
+//!   part of it. Without any run in the history, every result is a new mutant
+//!   ([`Summary::in_history`]).
+//! - A run on `main` that is limited to some files or lines but ingested without `--mode diff`
+//!   counts as full. The mutants it leaves out in its files lose their history if they come back.
 //! - `results` has every status as reported, including those an incremental run reused. Don't use
 //!   it to find regressions or flaky mutants until the two are told apart (task 10 of the
 //!   roadmap).
-//! - After a merge, squash merge or rebase, new mutants of a pull request start over on `main` if
-//!   `main` has a change to their file that the pull request's last run didn't have, or if its
-//!   final state has no clean run in the archive. Requiring branches to be up to date before
-//!   merging avoids the first. For a merge commit, the runs of its second parent could be matched
-//!   too, but only the base is.
-//! - After a squash merge, new mutants of a pull request also start over if its last run was a
-//!   partial one that didn't test them again, such as one limited to the changes since the
-//!   previous push. A run is only found by its source with the mutants of its own report, not with
-//!   those it carries along. Partial runs that cover all changes since `main` avoid this.
-//! - If the pushes of a pull request have only `main` as a common ancestor (GitHub's merge commits,
-//!   rebases), a new mutant starts over if the previous push has no report of its file and the
-//!   file's source changed since the last one that has. Only the last run of the branch for another
-//!   commit is searched, and it continues `main`, not the earlier pushes. That happens if CI only
-//!   tests the packages or files a push changed.
-//! - After a rebase, a new mutant can start over if the branch has several versions of its file. In
-//!   an older version, an identical mutant that the base already knows can win over it, and then
-//!   neither gets the history.
-//! - If a revert brings back the exact source of a file, its mutants are those of the last
-//!   processed clean run with that source, even if that run is not in the history of the base. So
-//!   if a pull request had the same source, but came to it in another way, identical mutants can
-//!   get each other's history.
-//! - If a branch name is used again, mutants can take over the history of similar ones in the
-//!   same file on the old branch.
-//! - A run limited to some files or lines but ingested without `--mode diff` counts as full. The
-//!   mutants it leaves out in its files lose their history if they come back.
-//! - A partial report of changed code doesn't say whether what it leaves out is still there.
-//!   [`match_mutants`](mutrends_ingest::fingerprint::match_mutants) pairs as many mutants as it
-//!   can, so a new mutant in such a report takes over the history of an identical one of its
-//!   function that was not tested. It keeps it: in the next full report, the old mutant starts
-//!   over, and after a squash merge the new one starts over too. For the same reason, it takes a
-//!   function that a partial report leaves out for one that is gone. ROADMAP.md has how
-//!   often that happened on real reports (task 9).
-//! - With several versions of a file, the fingerprints come from different sources, and each
-//!   version is matched on its own. Identical mutants can then be mixed up, even by a full report.
-//! - The known limitations of [`mutrends_ingest::fingerprint`] apply: a renamed file or moved
-//!   code loses its history.
 //! - Ingesting a run doesn't update the database. Rebuild it again.
+//!
+//! Which mutant is which:
+//!
+//! - A pull request is compared with `main` in one step, and so is its squash commit. If it changes
+//!   the same code several times, that is harder to follow than push by push would be.
+//! - Mutants on changed lines are paired by the code around them, which can be ambiguous. If a
+//!   function has identical mutants, or one is deleted and a similar one is added, a history can go
+//!   to the wrong one. The limitations of [`mutrends_ingest::fingerprint`] list the cases.
+//! - The limitations of [`mutrends_ingest::matching`] apply. A line that a deleted function and a
+//!   new one have in common passes its history on, and a renamed file or code that moves to another
+//!   file loses it.
+//! - A partial report doesn't say whether a mutant on a changed line that it leaves out is still
+//!   there. So a new mutant in a `diff` run can pass for an identical one of its function that was
+//!   not tested, or for one of a function the report leaves out. This only affects the results of
+//!   that run.
+//! - If a revert brings back the exact source of a file, its mutants are those of the last
+//!   processed run in the history with that source. If the file had it more than once, identical
+//!   mutants can get each other's history.
 
 mod history;
 mod lineage;
@@ -146,6 +145,8 @@ fn list(paths: &[PathBuf]) -> String {
 pub struct Summary {
     pub runs: usize,
     pub commits: usize,
+    /// How many of the runs are the history. If there are none, nothing connects the runs.
+    pub in_history: usize,
     /// How many of the runs are ephemeral.
     pub ephemeral: usize,
     pub mutants: usize,
@@ -183,6 +184,8 @@ pub struct Unreadable {
 
 /// Creates the database at `db` from the runs in `archive`, replacing the one that is there.
 ///
+/// `main` is the branch whose full runs are the history, see the module docs.
+///
 /// `commits` is the repository of the runs. Without it, or for commits it doesn't have or can't
 /// read, the runs' own records of their parents are used, which skip no commits without a run.
 ///
@@ -191,6 +194,7 @@ pub struct Unreadable {
 pub fn rebuild(
     archive: &Archive,
     commits: Option<&Commits>,
+    main: &str,
     db: &Path,
 ) -> Result<Summary, RebuildError> {
     let ids = archive.runs()?;
@@ -208,8 +212,7 @@ pub fn rebuild(
         .map(|run| Node {
             commit: &run.commit,
             parents: &run.parents,
-            branch: run.branch.as_deref(),
-            ephemeral: run.is_ephemeral(),
+            in_history: in_history(run, main),
         })
         .collect();
     // By commit, since the lineage can ask for one twice.
@@ -253,10 +256,12 @@ pub fn rebuild(
         .pragma_update(None, "user_version", DB_VERSION)
         .map_err(database)?;
     let mut writer = Writer::new(&transaction);
-    fill(&mut writer, archive, commits, &ids, &runs, &lineage).map_err(|error| match error {
-        FillError::Database(source) => database(source),
-        FillError::Rebuild(error) => *error,
-    })?;
+    fill(&mut writer, archive, commits, main, &ids, &runs, &lineage).map_err(
+        |error| match error {
+            FillError::Database(source) => database(source),
+            FillError::Rebuild(error) => *error,
+        },
+    )?;
     let summary = Summary {
         unreadable: unreadable
             .into_iter()
@@ -283,6 +288,15 @@ pub fn rebuild(
     #[cfg(unix)]
     let _ = File::open(dir).and_then(|dir| dir.sync_all());
     Ok(summary)
+}
+
+/// Whether later runs continue this one. The others are only compared with the history.
+fn in_history(run: &RunMetadata, main: &str) -> bool {
+    let has_all_mutants = match run.mode {
+        Mode::Full | Mode::Incremental => true,
+        Mode::Diff => false,
+    };
+    has_all_mutants && !run.is_ephemeral() && run.branch.as_deref() == Some(main)
 }
 
 /// Removes the files that SQLite left next to the old database, if there are any: it would apply
@@ -314,6 +328,7 @@ fn fill(
     writer: &mut Writer,
     archive: &Archive,
     commits: Option<&Commits>,
+    main: &str,
     ids: &[RunId],
     runs: &[RunMetadata],
     lineage: &Lineage,
@@ -335,8 +350,9 @@ fn fill(
                 .unwrap_or(None),
             _ => None,
         };
-        let placed = history.add(i, base, &run.metadata, report, changes.as_ref());
-        writer.write(i, &ids[i], base, &run.metadata, placed)?;
+        let in_history = in_history(&run.metadata, main);
+        let placed = history.add(i, in_history, base, &run.metadata, report, changes.as_ref());
+        writer.write(i, &ids[i], in_history, base, &run.metadata, placed)?;
     }
     Ok(())
 }
@@ -390,6 +406,7 @@ impl<'a> Writer<'a> {
         &mut self,
         run: usize,
         id: &RunId,
+        in_history: bool,
         base: Option<usize>,
         metadata: &RunMetadata,
         placed: Placed,
@@ -397,13 +414,14 @@ impl<'a> Writer<'a> {
         let commit = self.commit(metadata)?;
         let run_id = row(run);
         self.summary.runs += 1;
+        self.summary.in_history += usize::from(in_history);
         self.summary.ephemeral += usize::from(metadata.is_ephemeral());
         self.transaction
             .prepare_cached(
                 "INSERT INTO runs (id, archive_id, commit_id, base_run_id, recorded_at_ms,
-                   started_at_ms, duration_ms, branch, ephemeral, engine, engine_version, mode,
-                   origin, run_dir)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                   started_at_ms, duration_ms, branch, ephemeral, in_history, engine, engine_version,
+                   mode, origin, run_dir)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             )?
             .execute(params![
                 run_id,
@@ -415,6 +433,7 @@ impl<'a> Writer<'a> {
                 metadata.duration_ms.map(milliseconds),
                 metadata.branch,
                 metadata.is_ephemeral(),
+                in_history,
                 metadata.engine.name,
                 metadata.engine.version,
                 match metadata.mode {

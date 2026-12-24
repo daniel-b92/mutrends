@@ -1,21 +1,16 @@
 //! Goes through the runs and gives every result a mutant. No SQL.
 //!
-//! After each clean run, it keeps per engine and path the *versions* of the file: the mutants of
-//! one source each, newest first. A run starts from the versions of its base. See the module
-//! docs of the crate for the rules.
+//! After each run in the history, it keeps the mutants of each file, by engine and path. A run
+//! starts from those of its base. See the module docs of the crate for the rules.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
 use mutrends_archive::{Mode, RunMetadata};
-use mutrends_ingest::fingerprint::{
-    Fingerprint, Functions, MutantId, fingerprint_file, match_some_mutants,
-};
+use mutrends_ingest::fingerprint::{Fingerprint, MutantId, fingerprint_file};
 use mutrends_ingest::git::Changes;
 use mutrends_ingest::ingest::repo_path;
-use mutrends_ingest::matching::{
-    After, Before, Mutants, SourceHash, match_files, match_same_source,
-};
+use mutrends_ingest::matching::{self, Mutants, Source, SourceHash, match_files};
 use mutrends_ingest::report::{FileResult, Location, Mutant, MutantStatus, Report};
 
 /// What a run adds to the history.
@@ -54,16 +49,14 @@ pub(crate) struct SkippedFile {
     pub reason: String,
 }
 
-/// The mutants of one source of a file.
-#[derive(Clone)]
-struct Version {
-    source: SourceHash,
+/// A file as the last run in the history that has it reported it.
+struct Known {
+    source: Rc<Source>,
     fingerprints: Rc<Vec<Fingerprint>>,
+    /// What the fingerprints were computed from.
+    shapes: Rc<Vec<Shape>>,
     /// The number of each mutant, in the order of `fingerprints`.
-    mutants: Rc<Vec<usize>>,
-    /// What the fingerprints were computed from, if the version holds just the mutants of one
-    /// report, in its order.
-    shapes: Option<Rc<Vec<Shape>>>,
+    mutants: Vec<usize>,
 }
 
 /// The fields of a mutant that its fingerprint is computed from.
@@ -92,29 +85,16 @@ impl Shape {
     }
 }
 
-/// The versions of each file, by path. None is empty, and no mutant is in two.
-type Files = BTreeMap<Rc<str>, Rc<Vec<Version>>>;
+/// The files, by path.
+type Files = BTreeMap<Rc<str>, Rc<Known>>;
 
-/// What a clean run leaves to the runs that continue it.
-#[derive(Clone, Default)]
-struct State {
-    /// By engine.
-    engines: BTreeMap<Rc<str>, Files>,
-}
-
-impl State {
-    fn versions(&self, engine: &str, path: &str) -> &[Version] {
-        self.engines
-            .get(engine)
-            .and_then(|files| files.get(path))
-            .map_or(&[], |versions| versions.as_slice())
-    }
-}
+/// What a run leaves to those that continue it: the files of each engine.
+type State = BTreeMap<Rc<str>, Files>;
 
 /// A file of the run that is being added.
 struct Current {
     path: String,
-    source: SourceHash,
+    source: Rc<Source>,
     file: FileResult,
     fingerprints: Rc<Vec<Fingerprint>>,
     shapes: Rc<Vec<Shape>>,
@@ -129,10 +109,7 @@ pub(crate) struct History {
     continued_by: Vec<usize>,
     /// The state after each run that a run to come continues.
     states: HashMap<usize, Rc<State>>,
-    /// For each branch, the state after its last run and after its last run of another commit,
-    /// each with its commit, the latest first.
-    branches: HashMap<String, Vec<(String, Rc<State>)>>,
-    /// The mutants of the clean runs by engine, path and source, each with its
+    /// The mutants of the runs in the history by engine, path and source, each with its
     /// [`Fingerprint::same_source_key`].
     sources: HashMap<(String, String, SourceHash), HashMap<MutantId, usize>>,
 }
@@ -148,16 +125,18 @@ impl History {
             mutants: 0,
             continued_by,
             states: HashMap::new(),
-            branches: HashMap::new(),
             sources: HashMap::new(),
         }
     }
 
     /// Adds the run at position `run`, which continues `base`. The base must have been added.
-    /// `changes` are the files that differ between the two commits.
+    /// `changes` are the files that differ between the two commits. Only a run that is
+    /// `in_history` leaves anything to later ones, and its report must have all mutants of its
+    /// files.
     pub(crate) fn add(
         &mut self,
         run: usize,
+        in_history: bool,
         base: Option<usize>,
         metadata: &RunMetadata,
         report: Report,
@@ -166,23 +145,21 @@ impl History {
         let engine = metadata.engine.name.as_str();
         let inherited = base.map(|base| self.take_state(base)).unwrap_or_default();
         let no_files = Files::new();
-        let known = inherited.engines.get(engine).unwrap_or(&no_files);
+        let known = inherited.get(engine).unwrap_or(&no_files);
 
         let mut skipped = Vec::new();
         let mut current = read_files(&metadata.run_dir, report, known, &mut skipped);
         let mut taken = find_in_base(&mut current, known, changes);
         for file in &mut current {
-            // What stays in the versions that the run carries along is still there.
-            let carried: HashSet<usize> = match metadata.mode {
-                Mode::Diff => inherited
-                    .versions(engine, &file.path)
-                    .iter()
-                    .flat_map(|version| version.mutants.iter().copied())
-                    .filter(|mutant| !taken.contains(mutant))
-                    .collect(),
-                Mode::Full | Mode::Incremental => HashSet::new(),
+            // What a partial report leaves out may still be there.
+            let left_out: HashSet<usize> = match (metadata.mode, known.get(file.path.as_str())) {
+                (Mode::Diff, Some(known)) => {
+                    let mutants = known.mutants.iter().copied();
+                    mutants.filter(|mutant| !taken.contains(mutant)).collect()
+                }
+                _ => HashSet::new(),
             };
-            self.find_elsewhere(file, metadata, &carried, &mut taken);
+            self.find_by_source(file, engine, &left_out, &mut taken);
         }
 
         let mut new_mutants = Vec::new();
@@ -213,8 +190,8 @@ impl History {
             });
         }
 
-        if !metadata.is_ephemeral() {
-            self.remember(run, metadata, &inherited, current, &taken);
+        if in_history {
+            self.remember(run, engine, &inherited, current);
         }
         Placed {
             new_mutants,
@@ -230,125 +207,59 @@ impl History {
         } else {
             self.states.get(&base).cloned()
         };
-        state.expect("a base is a clean run that was added before")
+        state.expect("a base is a run in the history that was added before")
     }
 
-    /// Looks for the mutants the base doesn't know in runs outside its history. That finds those
-    /// of a pull request again after it was squashed or rebased.
+    /// Looks for the mutants the base doesn't know in the last run in the history that had the file
+    /// with the same source. That finds those again that a revert brings back.
     ///
-    /// No mutant is found that is in `taken` or in `carried`.
-    fn find_elsewhere(
+    /// No mutant is found that is in `taken` or in `left_out`.
+    fn find_by_source(
         &self,
         file: &mut Current,
-        metadata: &RunMetadata,
-        carried: &HashSet<usize>,
+        engine: &str,
+        left_out: &HashSet<usize>,
         taken: &mut HashSet<usize>,
     ) {
         if file.mutants.iter().all(Option::is_some) {
             return;
         }
-        let engine = &metadata.engine.name;
-        let mut take = |mutant: &mut Option<usize>, found: usize| {
-            let free = mutant.is_none() && !carried.contains(&found) && taken.insert(found);
-            if free {
-                *mutant = Some(found);
-            }
-            free
-        };
-
-        // Any clean run with the same source.
-        let key = (engine.clone(), file.path.clone(), file.source);
-        if let Some(known) = self.sources.get(&key) {
-            for (mutant, fingerprint) in file.mutants.iter_mut().zip(file.fingerprints.iter()) {
-                if let Some(&found) = known.get(&fingerprint.same_source_key) {
-                    take(mutant, found);
-                }
-            }
-        }
-
-        // The last run of the branch for another commit.
-        let state = metadata
-            .branch
-            .as_ref()
-            .and_then(|branch| self.branches.get(branch))
-            .and_then(|last| last.iter().find(|(commit, _)| *commit != metadata.commit));
-        let Some((_, state)) = state else {
+        let key = (engine.to_string(), file.path.clone(), file.source.hash());
+        let Some(known) = self.sources.get(&key) else {
             return;
         };
-        let versions = state.versions(engine, &file.path);
-        let functions = Functions::of(
-            versions.iter().flat_map(|v| v.fingerprints.iter()),
-            file.fingerprints.iter(),
-        );
-        // A mutant found in one version is left out of the older ones, where it could win over the
-        // mutant that belongs there. Those found before this loop stay in: they keep new mutants
-        // from pairing with their old selves.
-        let mut rest: Vec<usize> = (0..file.mutants.len()).collect();
-        for version in versions {
-            let fingerprints: Vec<Fingerprint> =
-                rest.iter().map(|&i| file.fingerprints[i]).collect();
-            let pairs = if version.source == file.source {
-                match_same_source(&version.fingerprints, &fingerprints)
-            } else {
-                match_some_mutants(&version.fingerprints, &fingerprints, &functions)
-            };
-            let mut pairs = pairs.into_iter();
-            rest.retain(|&i| {
-                let pair = pairs.next().flatten();
-                !pair.is_some_and(|position| take(&mut file.mutants[i], version.mutants[position]))
-            });
+        for (mutant, fingerprint) in file.mutants.iter_mut().zip(file.fingerprints.iter()) {
+            if mutant.is_none()
+                && let Some(&found) = known.get(&fingerprint.same_source_key)
+                && !left_out.contains(&found)
+                && taken.insert(found)
+            {
+                *mutant = Some(found);
+            }
         }
     }
 
-    /// Keeps what later runs need of the clean run `run`. `taken` are its mutants.
-    fn remember(
-        &mut self,
-        run: usize,
-        metadata: &RunMetadata,
-        inherited: &State,
-        current: Vec<Current>,
-        taken: &HashSet<usize>,
-    ) {
-        let engine = metadata.engine.name.as_str();
+    /// Keeps what later runs need of the run `run`.
+    fn remember(&mut self, run: usize, engine: &str, inherited: &State, current: Vec<Current>) {
         let mut state = inherited.clone();
-        let files = state.engines.entry(engine.into()).or_default();
+        let files = state.entry(engine.into()).or_default();
         for file in current {
             let mutants: Vec<usize> = file.mutants.into_iter().flatten().collect();
             let keys = file.fingerprints.iter().map(|f| f.same_source_key);
             self.sources
-                .entry((engine.to_string(), file.path.clone(), file.source))
+                .entry((engine.to_string(), file.path.clone(), file.source.hash()))
                 .or_default()
                 .extend(keys.zip(mutants.iter().copied()));
-
-            let path: Rc<str> = file.path.into();
-            let report = Version {
+            let known = Known {
                 source: file.source,
                 fingerprints: file.fingerprints,
-                mutants: Rc::new(mutants),
-                shapes: Some(file.shapes),
+                shapes: file.shapes,
+                mutants,
             };
-            let mut versions = match metadata.mode {
-                Mode::Diff => merge(files.get(&path).map_or(&[], |v| v), report, taken),
-                // The report has all mutants of the file.
-                Mode::Full | Mode::Incremental => vec![report],
-            };
-            versions.retain(|version| !version.mutants.is_empty());
-            if versions.is_empty() {
-                files.remove(&path);
-            } else {
-                files.insert(path, Rc::new(versions));
-            }
-        }
-
-        let state = Rc::new(state);
-        if let Some(branch) = &metadata.branch {
-            let last = self.branches.entry(branch.clone()).or_default();
-            last.retain(|(commit, _)| *commit != metadata.commit);
-            last.insert(0, (metadata.commit.clone(), state.clone()));
-            last.truncate(2);
+            files.insert(file.path.into(), Rc::new(known));
         }
         if self.continued_by[run] > 0 {
-            self.states.insert(run, state);
+            self.states.insert(run, Rc::new(state));
         }
     }
 }
@@ -363,7 +274,7 @@ fn read_files(
 ) -> Vec<Current> {
     let mut paths = HashSet::new();
     let mut files = Vec::with_capacity(report.files.len());
-    for (key, mut file) in report.files {
+    for (key, file) in report.files {
         let mut skip = |path: &str, reason: String| {
             skipped.push(SkippedFile {
                 path: path.to_string(),
@@ -382,26 +293,20 @@ fn read_files(
             );
             continue;
         }
-        // Locations don't depend on the kind of line endings, but the offsets in fingerprints
-        // do, and a version can hold those of several reports. Not with `\r\r\n`, which is two
-        // line endings.
-        if file.source.contains("\r\n") && !file.source.contains("\r\r") {
-            file.source = file.source.replace("\r\n", "\n");
-        }
-        let source = SourceHash::of(&file.source);
+        let source = Source::new(&file.source);
 
         // Most files don't change from commit to commit. Those are not parsed again.
-        let same = known
-            .get(path.as_str())
-            .and_then(|versions| versions.first())
-            .filter(|version| version.source == source)
-            .and_then(|version| Some((&version.fingerprints, version.shapes.as_ref()?)))
-            .filter(|(_, shapes)| {
-                shapes.len() == file.mutants.len()
-                    && shapes.iter().zip(&file.mutants).all(|(s, m)| s.fits(m))
-            });
+        let same = known.get(path.as_str()).filter(|known| {
+            known.source.hash() == source.hash()
+                && known.shapes.len() == file.mutants.len()
+                && known
+                    .shapes
+                    .iter()
+                    .zip(&file.mutants)
+                    .all(|(shape, mutant)| shape.fits(mutant))
+        });
         let (fingerprints, shapes) = match same {
-            Some((fingerprints, shapes)) => (fingerprints.clone(), shapes.clone()),
+            Some(known) => (known.fingerprints.clone(), known.shapes.clone()),
             None => match fingerprint_file(&path, &file) {
                 Ok(fingerprints) => (
                     Rc::new(fingerprints),
@@ -420,7 +325,7 @@ fn read_files(
         files.push(Current {
             mutants: vec![None; file.mutants.len()],
             path,
-            source,
+            source: Rc::new(source),
             file,
             fingerprints,
             shapes,
@@ -435,24 +340,21 @@ fn find_in_base(
     known: &Files,
     changes: Option<&Changes>,
 ) -> HashSet<usize> {
-    let before: Before = known
+    let before: matching::Files = known
         .iter()
-        .map(|(path, versions)| {
-            let versions = versions
-                .iter()
-                .map(|version| Mutants {
-                    source: version.source,
-                    fingerprints: &version.fingerprints,
-                })
-                .collect();
-            (&**path, versions)
+        .map(|(path, file)| {
+            let mutants = Mutants {
+                source: &file.source,
+                fingerprints: &file.fingerprints,
+            };
+            (&**path, mutants)
         })
         .collect();
-    let after: After = current
+    let after: matching::Files = current
         .iter()
         .map(|file| {
             let mutants = Mutants {
-                source: file.source,
+                source: &file.source,
                 fingerprints: &file.fingerprints,
             };
             (file.path.as_str(), mutants)
@@ -465,7 +367,7 @@ fn find_in_base(
             let partners = matches.remove(file.path.as_str()).unwrap_or_default();
             partners
                 .into_iter()
-                .map(|partner| partner.map(|p| known[p.path][p.version].mutants[p.position]))
+                .map(|partner| partner.map(|p| known[p.path].mutants[p.position]))
                 .collect()
         })
         .collect();
@@ -476,35 +378,4 @@ fn find_in_base(
         file.mutants = found;
     }
     taken
-}
-
-/// The versions of a file after a partial run: that of its report, and what it did not test of
-/// the `older` ones. `taken` are the mutants of the run.
-fn merge(older: &[Version], mut report: Version, taken: &HashSet<usize>) -> Vec<Version> {
-    let mut versions = Vec::with_capacity(older.len() + 1);
-    for version in older {
-        let left: Vec<usize> = (0..version.mutants.len())
-            .filter(|&i| !taken.contains(&version.mutants[i]))
-            .collect();
-        if version.source == report.source {
-            if !left.is_empty() {
-                let fingerprints = Rc::make_mut(&mut report.fingerprints);
-                fingerprints.extend(left.iter().map(|&i| version.fingerprints[i]));
-                let mutants = Rc::make_mut(&mut report.mutants);
-                mutants.extend(left.iter().map(|&i| version.mutants[i]));
-                report.shapes = None;
-            }
-        } else if left.len() == version.mutants.len() {
-            versions.push(version.clone());
-        } else {
-            versions.push(Version {
-                source: version.source,
-                fingerprints: Rc::new(left.iter().map(|&i| version.fingerprints[i]).collect()),
-                mutants: Rc::new(left.iter().map(|&i| version.mutants[i]).collect()),
-                shapes: None,
-            });
-        }
-    }
-    versions.insert(0, report);
-    versions
 }

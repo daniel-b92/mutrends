@@ -1,6 +1,6 @@
 # ID stability test (phase 1, task 5)
 
-Measures how many mutants `match_mutants` recognizes across 14 consecutive commits of a real
+Measures how many mutants `match_files` recognizes across 14 consecutive commits of a real
 TypeScript repository. The commits and their pull requests are listed in `commits.txt`. The
 results are below, and summarized under task 5 in `ROADMAP.md` at the repository root.
 
@@ -63,11 +63,12 @@ belong to a rename.
 
 Run on 2026-12-22: StrykerJS 10.2.0, TypeScript 6.0.3, concurrency 10, about 2.5 minutes per
 commit (4.5 for the first one). Every report is complete: 22,831 to 23,153 mutants in 604 to
-638 files, all `Survived`.
+638 files, all `Survived`. The matches were measured again on the same reports on 2026-12-24,
+after `match_files` got its line diff.
 
 **The checkpoint is met.** The Dependabot commits (#560–#562) don't touch the source, so
-anything below 100% there would be a bug in mutrends: they match 100%. None of the misses
-outside the diff hunks is a fingerprint bug.
+anything below 100% there would be a bug in mutrends: they match 100%. Neither of the two misses
+outside the diff hunks is a bug.
 
 | Pair    | PR    | Before | After  | Matched | Same path | Only old | Only new | Outside |
 |---------|-------|-------:|-------:|--------:|----------:|---------:|---------:|--------:|
@@ -75,45 +76,44 @@ outside the diff hunks is a fingerprint bug.
 | 01..02  | #555  | 22,833 | 22,843 | 22,830  | 99.99%    | 0        | 10       | 0       |
 | 02..03  | #556  | 22,843 | 22,850 | 22,510  | 98.54%    | 0        | 297      | 0       |
 | 03..04  | #542  | 22,850 | 22,828 | 22,764  | 99.62%    | 0        | 0        | 0       |
-| 04..05  | #557  | 22,828 | 22,853 | 22,611  | 99.05%    | 0        | 39       | 6       |
-| 05..06  | #558  | 22,853 | 23,108 | 22,595  | 99.39%    | 120      | 357      | 2       |
+| 04..05  | #557  | 22,828 | 22,853 | 22,614  | 99.06%    | 0        | 39       | 0       |
+| 05..06  | #558  | 22,853 | 23,108 | 22,595  | 99.39%    | 120      | 357      | 0       |
 | 06..07  | #560  | 23,108 | 23,108 | 23,108  | 100.00%   | 0        | 0        | 0       |
 | 07..08  | #561  | 23,108 | 23,108 | 23,108  | 100.00%   | 0        | 0        | 0       |
 | 08..09  | #562  | 23,108 | 23,108 | 23,108  | 100.00%   | 0        | 0        | 0       |
 | 09..10  | #563  | 23,108 | 23,105 | 23,072  | 99.84%    | 0        | 0        | 0       |
 | 10..11  | #564  | 23,105 | 23,073 | 22,229  | 98.95%    | 640      | 782      | 0       |
 | 11..12  | #565  | 23,073 | 23,080 | 22,898  | 99.24%    | 0        | 181      | 0       |
-| 12..13  | #567  | 23,080 | 23,153 | 23,035  | 99.81%    | 0        | 54       | 0       |
-| 00..13  | all   | 22,831 | 23,153 | 20,298  | 91.97%    | 760      | 2,396    | 8       |
+| 12..13  | #567  | 23,080 | 23,153 | 23,034  | 99.80%    | 0        | 54       | 2       |
+| 00..13  | all   | 22,831 | 23,153 | 20,300  | 91.98%    | 760      | 2,396    | 2       |
 
 - *Same path*: the share of the old report's mutants, in files that the new report still has,
   that matched.
 - *Only old* / *only new*: mutants in files that only the old or only the new report has.
-- *Outside*: unmatched mutants outside every diff hunk. Their code didn't change, so each one is
-  either a fingerprint bug or a known limitation. Unmatched mutants inside the hunks are expected.
+- *Outside*: unmatched mutants that start outside every diff hunk. Each one is explained below.
+  Unmatched mutants inside the hunks are expected.
 
 ### Same path, outside the hunks
 
-8 misses in 13 steps, in two places. The 8 misses of `00..13` are the same two places.
+2 misses in 13 steps, in one place, and the same 2 in `00..13`:
 
-1. **`client/src/testRunner/testTreeUtils/addTestItemAndAncestorsToTestTree.ts:52`, #557, 6
-   mutants** (3 removed, 3 added): the line `if (!testItem) {` is the same, so git keeps it
-   outside the hunks. But #557 deleted the function it was in (`addMissingAncestorItemsToTestTree`)
-   and wrote a new loop in `addTestItemAndAncestorsToTestTree`. The old check warns and stops,
-   the new one creates a missing test item. These are different mutants, so leaving them
-   unmatched is right. `match_mutants` has no step for code that moves into a function that
-   both sides have, with the code around it changed. That doesn't matter here.
-2. **`client/src/extension.ts:202–203`, #558, 2 mutants** (removed): `createNeededHandlers` had
-   `workspace.workspaceFolders?.map((folder) => folder.uri.fsPath) ?? []` twice. #558 deleted
-   the first copy (line 183, inside a hunk) and changed the arguments next to the second. The
-   tokens around both old copies were as close to the new one, the earlier one won the tie,
-   and the copy that stays took over the history of the deleted one. This is the counterpart,
-   for deleted code, of the known limitation for inserted code. It is now in the known
-   limitations of `fingerprint.rs`, and the test
-   `a_deleted_identical_mutant_can_pass_its_history_on` covers it.
+- **`shared/fileSystem/util/collectionRootFolderHelper.ts`, #567** (line 241 before, 199 after):
+  the block of an `if` was rewritten. Its first line, `) {`, is the same, so it starts outside the
+  hunks, but the code in it isn't. Leaving the two unmatched is right.
 
-Both misses happen only with identical mutants of one function, or code rewritten in place. A
-diff of the code would fix the second one, but 2 mutants in 13 steps don't justify that.
+Before `match_files` compared the lines, there were 8 others, which match now:
+
+1. **`client/src/testRunner/testTreeUtils/addTestItemAndAncestorsToTestTree.ts:52`, #557**, 3
+   mutants before and 3 after: the line `if (!testItem) {` is the same, but #557 deleted the
+   function it was in (`addMissingAncestorItemsToTestTree`) and wrote a new loop in
+   `addTestItemAndAncestorsToTestTree`. The old check warns and stops, the new one creates a missing
+   test item. So these are different mutants, and the new ones now take over the history, as the
+   line does in `git blame`. This is a known limitation of `matching.rs`.
+2. **`client/src/extension.ts:202–203`, #558**, 2 mutants: `createNeededHandlers` had
+   `workspace.workspaceFolders?.map((folder) => folder.uri.fsPath) ?? []` twice. #558 deleted the
+   first copy and changed the arguments next to the second. The tokens around both old copies were
+   as close to the new one, so the copy that stays took over the history of the deleted one. With
+   the line diff, it keeps its own.
 
 ### Moved functions and renames
 
@@ -143,7 +143,7 @@ in the new files of the same commit (a multiset comparison, so an upper bound fo
 | #556 | 329  | 197 (60%)                 |
 | #558 | 120  | 11 (9%)                   |
 
-Over the whole range, 91.97% of the mutants at the same path keep their history, and 88.91% of
+Over the whole range, 91.98% of the mutants at the same path keep their history, and 88.91% of
 all mutants. Most of the losses come from code that moved into new files, not from renames. To
 keep that history, matching has to follow mutants across files, not only through git's renames
 (task 13 of the roadmap). In #552 and #556 that could be worth up to about 60% of the lost

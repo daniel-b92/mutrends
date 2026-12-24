@@ -16,12 +16,13 @@ CREATE TABLE runs (
   id INTEGER PRIMARY KEY,
   archive_id TEXT NOT NULL UNIQUE,
   commit_id INTEGER NOT NULL REFERENCES commits,
-  base_run_id INTEGER REFERENCES runs,     -- the run whose history it continues
+  base_run_id INTEGER REFERENCES runs,     -- the run it was compared with, always one in_history
   recorded_at_ms INTEGER NOT NULL,
   started_at_ms INTEGER,
   duration_ms INTEGER,
   branch TEXT,
   ephemeral INTEGER NOT NULL,
+  in_history INTEGER NOT NULL,             -- a clean, full run of the main branch
   engine TEXT NOT NULL,
   engine_version TEXT,
   mode TEXT NOT NULL,                      -- full, diff or incremental
@@ -35,7 +36,8 @@ CREATE TABLE files (
 ) STRICT;
 
 -- `id` only holds within one database. To refer to a mutant from outside, use its first run and
--- its fingerprint.
+-- its fingerprint. A mutant whose first run is not in_history has no other runs: it gets a new row
+-- when the main branch has it.
 CREATE TABLE mutants (
   id INTEGER PRIMARY KEY,
   first_run_id INTEGER NOT NULL REFERENCES runs,

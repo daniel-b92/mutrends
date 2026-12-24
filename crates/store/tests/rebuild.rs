@@ -41,7 +41,7 @@ fn rebuilding_again_gives_the_same_rows() {
         fs::copy(&from, copy.join(from.file_name().unwrap())).unwrap();
     }
     let db = history.dir.path().join("copy.db");
-    rebuild(&Archive::new(copy), None, &db).unwrap();
+    rebuild(&Archive::new(copy), None, "main", &db).unwrap();
     let mut copied = history.rebuild();
     copied.connection = Connection::open(db).unwrap();
     assert_eq!(copied.dump(), first);
@@ -55,9 +55,10 @@ fn stores_the_runs_and_their_commits() {
 
     let summary = &db.summary;
     assert_eq!(
-        (summary.runs, summary.commits, summary.ephemeral),
-        (4, 3, 1)
+        (summary.runs, summary.commits, summary.in_history),
+        (4, 3, 2)
     );
+    assert_eq!(summary.ephemeral, 1);
     let count = |sql: &str| -> i64 { db.connection.query_row(sql, [], |row| row.get(0)).unwrap() };
     assert_eq!(count("PRAGMA user_version"), i64::from(DB_VERSION));
     assert_eq!(count("SELECT count(*) FROM runs"), 4);
@@ -71,11 +72,13 @@ fn stores_the_runs_and_their_commits() {
         count("SELECT count(*) FROM results"),
         summary.results as i64
     );
-    let runs: Vec<(Option<i64>, String, i64)> = db
+    let runs: Vec<(Option<i64>, String, i64, i64)> = db
         .connection
-        .prepare("SELECT base_run_id, mode, ephemeral FROM runs ORDER BY id")
+        .prepare("SELECT base_run_id, mode, ephemeral, in_history FROM runs ORDER BY id")
         .unwrap()
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
         .unwrap()
         .map(Result::unwrap)
         .collect();
@@ -83,10 +86,10 @@ fn stores_the_runs_and_their_commits() {
     assert_eq!(
         runs,
         [
-            (None, full.clone(), 0),
-            (Some(1), "diff".to_string(), 0),
-            (Some(1), full.clone(), 0),
-            (Some(3), full, 1),
+            (None, full.clone(), 0, 1),
+            (Some(1), "diff".to_string(), 0, 0),
+            (Some(1), full.clone(), 0, 1),
+            (Some(3), full, 1, 0),
         ]
     );
 }
@@ -156,8 +159,8 @@ fn a_report_that_does_not_parse_stops_the_rebuild() {
 #[test]
 fn parents_that_form_a_cycle_stop_the_rebuild_and_leave_the_old_database() {
     let source = function("f", &["a(v > 0);"]);
-    // Each run with its parent. The last run continues none of the others by its commit, so its
-    // branch is looked at.
+    // Each run with its parent. The last run continues none of the others by its commit, so
+    // the run before it is looked at.
     for (runs, in_cycle) in [
         (&[("a", "b"), ("b", "a")][..], &[0, 1][..]),
         (&[("a", "a")], &[0]),

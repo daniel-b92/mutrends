@@ -182,7 +182,7 @@ impl History {
     }
 
     pub fn try_rebuild(&self) -> Result<Summary, RebuildError> {
-        rebuild(&self.archive, None, &self.db_path())
+        rebuild(&self.archive, None, "main", &self.db_path())
     }
 
     pub fn rebuild(&self) -> Db {

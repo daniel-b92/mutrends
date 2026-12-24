@@ -1,4 +1,5 @@
-//! Property tests for the guarantees in the docs of `mutrends_ingest::fingerprint`.
+//! Property tests for the guarantees in the docs of `mutrends_ingest::fingerprint` and
+//! `mutrends_ingest::matching`.
 //!
 //! They run on generated files, full of code that is the same or nearly the same in several
 //! places, and on the files of the real StrykerJS reports in `fixtures/stryker-sample`.
@@ -16,7 +17,7 @@ use serde_json::json;
 
 use mutrends_ingest::fingerprint::{Fingerprint, MutantId, fingerprint_file, match_mutants};
 use mutrends_ingest::locate::{MutatedNode, SourceFile};
-use mutrends_ingest::matching::{Mutants, SourceHash, match_files, match_same_source};
+use mutrends_ingest::matching::{Mutants, Source, match_files, match_same_source};
 use mutrends_ingest::report::{FileResult, Location, Mutant, Position, Report};
 
 // --- Generated files ---------------------------------------------------------------------
@@ -438,86 +439,179 @@ fn check_same_source(
     Ok(())
 }
 
-/// Must hold, see `mutrends_ingest::matching`: however the old mutants are spread over versions of the file, as partial runs leave
-/// them, a mutant only pairs with one of another function if the tokens around the two are the
-/// same, if such a pair ties the two functions together, or if the old function is gone and the
-/// other one is new. `versions` has the version of each old mutant, repeated as needed.
-fn check_versions(
+/// For each mutant of `after`, the position of its partner in `before`, as the history has it.
+fn matches(path: &str, before: &FileResult, after: &FileResult) -> Vec<Option<usize>> {
+    let sources = [before, after].map(|file| Source::new(&file.source));
+    let fingerprints = [before, after].map(|file| fingerprints(path, file));
+    let [before, after] = [0, 1].map(|i| {
+        let mutants = Mutants {
+            source: &sources[i],
+            fingerprints: &fingerprints[i],
+        };
+        BTreeMap::from([(path, mutants)])
+    });
+    let partners = match_files(&before, &after, None).remove(path).unwrap();
+    partners
+        .into_iter()
+        .map(|partner| partner.map(|partner| partner.position))
+        .collect()
+}
+
+/// Must hold: a mutant only pairs with one of another function if its lines read the same, if the
+/// tokens around the two are the same, if such a pair ties the two functions together, or if the
+/// old function is gone and the other one is new.
+fn check_unrelated_functions(
     path: &str,
     file: &FileResult,
     new_source: &str,
-    versions: &[usize],
 ) -> Result<(), TestCaseError> {
     let mut after = file_result(path, new_source, &[]);
     with_mutants_in(path, file, &mut after, 0..new_source.len());
-    let (old, new) = (fingerprints(path, file), fingerprints(path, &after));
 
-    let mut members = vec![Vec::new(); versions.iter().max().unwrap() + 1];
-    for i in 0..old.len() {
-        members[versions[i % versions.len()]].push(i);
+    /// What decides about the partner of a mutant.
+    struct Place {
+        function: Option<String>,
+        tokens: [Vec<String>; 2],
+        lines: Vec<String>,
     }
-    let spread: Vec<Vec<Fingerprint>> = members
-        .iter()
-        .map(|members| members.iter().map(|&i| old[i]).collect())
-        .collect();
-    let before = spread
-        .iter()
-        .enumerate()
-        .map(|(v, fingerprints)| Mutants {
-            // Only has to differ from version to version and from the new source.
-            source: SourceHash::of(&format!("version {v}")),
-            fingerprints,
-        })
-        .collect();
-    let report = Mutants {
-        source: SourceHash::of(new_source),
-        fingerprints: &new,
-    };
-    let matches = match_files(
-        &BTreeMap::from([(path, before)]),
-        &BTreeMap::from([(path, report)]),
-        None,
-    );
-
-    // The function of each mutant and the tokens around it.
-    let places = |file: &FileResult| -> Vec<(Option<String>, [Vec<String>; 2])> {
+    let places = |file: &FileResult| -> Vec<Place> {
         let source = SourceFile::parse(path, &file.source).unwrap();
+        let lines: Vec<&str> = file.source.lines().collect();
         let mutants = file.mutants.iter();
         mutants
             .map(|mutant| {
                 let node = source.locate(mutant.location).unwrap();
                 let tokens = source.tokens_around(node.range, 4);
-                let tokens = tokens.map(|side| side.into_iter().map(str::to_string).collect());
-                (node.function.map(|name| name.to_string()), tokens)
+                let line = |position: Position| position.line.get() as usize;
+                let its_lines = &lines[line(mutant.location.start) - 1..line(mutant.location.end)];
+                Place {
+                    function: node.function.map(|name| name.to_string()),
+                    tokens: tokens.map(|side| side.into_iter().map(str::to_string).collect()),
+                    lines: its_lines.iter().map(|line| line.to_string()).collect(),
+                }
             })
             .collect()
     };
     let (old_places, new_places) = (places(file), places(&after));
-    let old_functions: HashSet<_> = old_places.iter().map(|(function, _)| function).collect();
-    let new_functions: HashSet<_> = new_places.iter().map(|(function, _)| function).collect();
-    let pairs: Vec<_> = matches[path]
-        .iter()
+    let functions = |places: &[Place]| -> HashSet<Option<String>> {
+        places.iter().map(|place| place.function.clone()).collect()
+    };
+    let (old_functions, new_functions) = (functions(&old_places), functions(&new_places));
+    let pairs: Vec<_> = matches(path, file, &after)
+        .into_iter()
         .enumerate()
-        .filter_map(|(a, partner)| {
-            let partner = (*partner)?;
-            let b = members[partner.version][partner.position];
-            Some((&old_places[b], &new_places[a]))
-        })
+        .filter_map(|(a, partner)| Some((&old_places[partner?], &new_places[a])))
         .collect();
     let tied: HashSet<_> = pairs
         .iter()
-        .filter(|(b, a)| b.1 == a.1)
-        .map(|(b, a)| (&b.0, &a.0))
+        .filter(|(b, a)| b.tokens == a.tokens || b.lines == a.lines)
+        .map(|(b, a)| (&b.function, &a.function))
         .collect();
     for (b, a) in &pairs {
         prop_assert!(
-            b.0 == a.0
-                || tied.contains(&(&b.0, &a.0))
-                || (!new_functions.contains(&b.0) && !old_functions.contains(&a.0)),
+            b.function == a.function
+                || tied.contains(&(&b.function, &a.function))
+                || (!new_functions.contains(&b.function) && !old_functions.contains(&a.function)),
             "a mutant of {:?} took over one of {:?}",
-            a.0,
-            b.0
+            a.function,
+            b.function
         );
+    }
+    Ok(())
+}
+
+/// Must hold: if some lines next to each other are replaced by new ones, or new ones are inserted,
+/// each mutant on the other lines pairs with itself, and no mutant of the new lines takes its
+/// history. Also the other way round, if a report has only some of the mutants, and with other line
+/// endings.
+///
+/// The new lines have mutants like those of `file`. Mutants whose node type changed, since the new
+/// code is parsed in another way, are left out: their `fuzzy_key` is another one.
+fn check_unchanged_lines(
+    path: &str,
+    file: &FileResult,
+    (from, to): (Index, Index),
+    new_lines: usize,
+    keep: &[bool],
+) -> Result<(), TestCaseError> {
+    let lines: Vec<&str> = file.source.split_inclusive('\n').collect();
+    let (from, to) = (from.index(lines.len() + 1), to.index(lines.len() + 1));
+    let (from, to) = (from.min(to), from.max(to));
+    if from > 0 && !lines[from - 1].ends_with('\n') {
+        return Ok(());
+    }
+    // No other line reads the same, but the code in them is that of other lines.
+    let inserted: String = (0..new_lines)
+        .map(|i| format!("  if (v > 0) a(); else h{i}(a + b);\n"))
+        .collect();
+    let start = lines[..from].concat().len();
+    let mut after = file.clone();
+    after.source = format!(
+        "{}{inserted}{}",
+        lines[..from].concat(),
+        lines[to..].concat()
+    );
+
+    // The mutants on the other lines come first, then those of the new lines.
+    let mut kept = Vec::new();
+    after.mutants.clear();
+    for (i, mutant) in file.mutants.iter().enumerate() {
+        let mut mutant = mutant.clone();
+        let line = |position: &Position| position.line.get() as usize - 1;
+        let (first, last) = (line(&mutant.location.start), line(&mutant.location.end));
+        if first >= to {
+            for position in [&mut mutant.location.start, &mut mutant.location.end] {
+                let line = position.line.get() as usize - (to - from) + new_lines;
+                position.line = NonZeroU32::new(line as u32).unwrap();
+            }
+        } else if last >= from {
+            continue;
+        }
+        kept.push(i);
+        after.mutants.push(mutant);
+    }
+    with_mutants_in(path, file, &mut after, start..start + inserted.len());
+
+    let (old, new) = (fingerprints(path, file), fingerprints(path, &after));
+    let same_kind = |a: usize| new[a].fuzzy_key == old[kept[a]].fuzzy_key;
+    let expected = |a: usize| kept.get(a).copied().filter(|_| same_kind(a));
+
+    // A report of some of the mutants, those that `keep` has.
+    let order: Vec<usize> = (0..after.mutants.len())
+        .filter(|&a| keep[a % keep.len()])
+        .collect();
+    let mut some = reordered(&after, &order);
+    if keep[0] && !some.source.contains('\r') {
+        some.source = some.source.replace('\n', "\r\n");
+    }
+    let all: Vec<usize> = (0..after.mutants.len()).collect();
+    let unchanged: HashSet<usize> = kept.iter().copied().collect();
+    for (report, order) in [(&after, &all), (&some, &order)] {
+        // Mutants that match in every field can trade their partners.
+        let partner = |b: usize| key(&file.mutants[b]);
+        for (found, &a) in matches(path, file, report).into_iter().zip(order) {
+            match expected(a) {
+                Some(b) => prop_assert_eq!(found.map(partner), Some(partner(b)), "mutant {}", a),
+                None if a < kept.len() => {}
+                None => prop_assert!(
+                    found.is_none_or(|b| !unchanged.contains(&b)),
+                    "the new mutant {} took over {:?}",
+                    a,
+                    found
+                ),
+            }
+        }
+        // The other way round, the new lines are deleted.
+        let back = matches(path, report, file);
+        for (position, &a) in order.iter().enumerate() {
+            if let Some(b) = expected(a) {
+                let found = back[b].map(|p| key(&report.mutants[p]));
+                let twins = file.mutants.iter().filter(|m| key(m) == partner(b)).count();
+                if twins == 1 {
+                    prop_assert_eq!(found, Some(key(&report.mutants[position])));
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -788,11 +882,26 @@ proptest! {
     }
 
     #[test]
-    fn mutants_of_several_versions_stay_out_of_unrelated_functions(
+    fn mutants_stay_out_of_unrelated_functions(
         (path, file) in generated(), new_source in source(),
-        versions in prop::collection::vec(0..3usize, 1..8),
     ) {
-        check_versions(&path, &file, &new_source, &versions)?;
+        check_unrelated_functions(&path, &file, &new_source)?;
+    }
+
+    #[test]
+    fn mutants_on_unchanged_lines_keep_their_history(
+        (path, file) in generated(), lines in any::<(Index, Index)>(), new_lines in 1..4usize,
+        keep in flags(),
+    ) {
+        check_unchanged_lines(&path, &file, lines, new_lines, &keep)?;
+    }
+
+    #[test]
+    fn mutants_on_unchanged_lines_of_real_files_keep_their_history(
+        (path, file) in fixture(), lines in any::<(Index, Index)>(), new_lines in 1..4usize,
+        keep in flags(),
+    ) {
+        check_unchanged_lines(&path, &file, lines, new_lines, &keep)?;
     }
 
     #[test]

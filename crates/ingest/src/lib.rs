@@ -7,6 +7,7 @@
 pub mod fingerprint;
 pub mod git;
 pub mod ingest;
+mod lines;
 pub mod locate;
 pub mod matching;
 pub mod report;

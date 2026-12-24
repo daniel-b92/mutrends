@@ -60,9 +60,14 @@ mutrends rebuild
 
 It creates `.mutrends/history.db`, an SQLite database with the runs, commits, mutants and one
 result per mutant and run. The database is only a cache: run `rebuild` again after new runs, and
-delete it whenever you like. A run continues the history of the nearest earlier commit that has
-one, so runs of pull requests don't disturb the history of `main`, except in rare cases after a
-revert.
+delete it whenever you like.
+
+The history is made of the full and incremental runs on your main branch. If that isn't called
+`main`, name it: `mutrends rebuild --main-branch master`. All other runs, such as those of pull
+requests, of `--mode diff` or with uncommitted changes, are compared with the main branch and
+never change its history. A mutant that a pull request adds starts its history when the main
+branch has it.
+
 [`crates/store/src/lib.rs`](crates/store/src/lib.rs) describes the rules and their limits. An
 incremental run's reused results are stored like fresh ones for now, so don't read regressions or
 flaky mutants from the database yet.
@@ -81,15 +86,13 @@ mutrends show survivors --age
 
 Engines don't keep their mutant IDs stable from run to run, so mutrends computes its own. They
 are based on the file path, the enclosing function, the mutated code and the kind of mutation.
-Between two commits, a mutant usually keeps its history when:
+From one run on the main branch to the next, a mutant keeps its history when its lines don't
+change, even if lines are added, removed or changed around it. The file is compared the way
+`git diff` does it, so in rare cases, such as identical lines next to each other, the diff can take
+one line for another.
 
-- lines are added or removed above it, or its file changes somewhere else,
-- its function is renamed,
-- the commit doesn't change any source code, like a dependency update,
-- its pull request is merged, squashed or rebased, unless `main` has a change to the same file
-  that the pull request's last run didn't have. New mutants of the pull request can also start
-  over if its runs only cover what changed since the previous push, so let them cover all changes
-  since `main`.
+If its lines do change, or its function is renamed, it usually keeps its history too: mutrends
+then compares the code around it.
 
 It loses its history and shows up as a new mutant when:
 
@@ -97,9 +100,9 @@ It loses its history and shows up as a new mutant when:
 - its code moves into another file,
 - its code moves into another function and the code around it changes.
 
-Rarely, a mutant's history goes to the wrong mutant: when a function has identical mutants,
-such as two copies of `items?.map(...) ?? []`, and the code next to them changes, or when a
-`--mode diff` run tests a new one of them but not the old one.
+Rarely, a mutant's history goes to the wrong mutant: when a function has identical mutants on
+changed lines, such as two copies of `items?.map(...) ?? []`, or when a function is deleted and a
+new one next to it has some of the same lines.
 
 **Measured** on 14 consecutive commits of one TypeScript project, with about 23,000 mutants
 each and several large refactorings: in files that kept their path, 97–100% of the mutants
@@ -108,8 +111,9 @@ Most of the lost history was code that moved into new files. The test used a sin
 so the numbers are a first estimate, not a promise. Following mutants across renamed files and
 moved code is planned.
 
-The docs of [`crates/ingest/src/fingerprint.rs`](crates/ingest/src/fingerprint.rs) list what
-is guaranteed, what is best effort and what is a known limitation.
+The docs of [`crates/ingest/src/matching.rs`](crates/ingest/src/matching.rs) and
+[`crates/ingest/src/fingerprint.rs`](crates/ingest/src/fingerprint.rs) list what is guaranteed,
+what is best effort and what is a known limitation.
 
 ## Supported engines
 

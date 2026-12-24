@@ -41,6 +41,17 @@ files don't count, even if the run used them. If `ingest` can't compare all test
 tree (the report has no source for them, or they are compiled to a directory git ignores), it
 warns you about them. `mutrends ingest --help` lists the options.
 
+If the engine was limited to a diff, name the commit it started from:
+
+```sh
+mutrends ingest reports/mutation/mutation.json --engine stryker --base origin/main
+```
+
+mutrends then stores which lines of the report's files changed since your branch left that one, as
+`git diff origin/main...HEAD` shows them, plus your uncommitted changes. The run counts as
+`--mode diff` unless the report says it was incremental. In CI, this needs enough of the history
+to reach that commit (with `actions/checkout`: `fetch-depth: 0`).
+
 In CI, a pull request from a fork is recorded as `owner/repo:branch`. If your workflow checks out
 the fork's branch by name, pass that as `--branch`: the branch may have got a newer commit since
 the workflow was started, and the run would then be recorded for your own branch of that name.
@@ -59,7 +70,9 @@ mutrends rebuild
 ```
 
 It creates `.mutrends/history.db`, an SQLite database with the runs, commits, mutants and one
-result per mutant and run. The database is only a cache: run `rebuild` again after new runs, and
+result per mutant and run. A result that an incremental run of StrykerJS took over from an earlier
+one is marked as `reused`: it says nothing about that run, and it can be out of date. The database
+is only a cache: run `rebuild` again after new runs, and
 delete it whenever you like.
 
 The history is made of the full and incremental runs on your main branch. If that isn't called
@@ -69,16 +82,12 @@ never change its history. The one exception is a pull request from the main bran
 one: CI runs of it count as runs on the main branch, unless you pass another name as `--branch`. A
 mutant that a pull request adds starts its history when the main branch has it.
 
-[`crates/store/src/lib.rs`](crates/store/src/lib.rs) describes the rules and their limits. An
-incremental run's reused results are stored like fresh ones for now, so don't read regressions or
-flaky mutants from the database yet.
+[`crates/store/src/lib.rs`](crates/store/src/lib.rs) describes the rules and their limits, and
+[`crates/ingest/src/scope.rs`](crates/ingest/src/scope.rs) how reused results are told apart.
 
 Planned, not implemented yet:
 
 ```sh
-# Say which diff the run covered
-mutrends ingest reports/mutation/mutation.json --engine stryker --base main
-
 # See which mutants have survived the longest
 mutrends show survivors --age
 ```

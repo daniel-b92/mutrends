@@ -35,6 +35,13 @@
 //! - Bare repositories and repositories without a commit are errors: such a run belongs to no
 //!   commit.
 //!
+//! # The base of a diff
+//!
+//! For the scope of a run (see [`crate::scope`]), a commit named by the user is taken the way
+//! `git diff name...HEAD` takes it: the files are read from the best common ancestor of it and
+//! `HEAD`, so commits that only the named one has don't count as changes. If there are several best
+//! ones, only one is used.
+//!
 //! # Reading the history
 //!
 //! [`Commits`] gives the parents of a commit and the files that differ between two commits, for
@@ -57,6 +64,20 @@ pub enum GitError {
     NoCommits(PathBuf),
     #[error("reading the git repository at {} failed: {reason}", root.display())]
     Read { root: PathBuf, reason: String },
+    #[error(
+        "{name:?} doesn't name a commit of the repository ({reason}). CI jobs often have no local \
+         branches and not the whole history: fetch it, and name it e.g. origin/main"
+    )]
+    UnknownBase { name: String, reason: String },
+    #[error(
+        "the repository has no common ancestor of HEAD and {name:?}{}. A shallow clone needs more \
+         of the history",
+        reason.as_ref().map_or_else(String::new, |reason| format!(" ({reason})"))
+    )]
+    NoMergeBase {
+        name: String,
+        reason: Option<String>,
+    },
 }
 
 /// The git state of a run.
@@ -265,6 +286,75 @@ impl Commits {
             reason: error.to_string(),
         }
     }
+}
+
+/// Where `HEAD` branched off a commit, and what files were there.
+#[derive(Debug)]
+pub(crate) struct Base {
+    /// The best common ancestor of `HEAD` and the named commit, in lowercase hex.
+    pub commit: String,
+    /// The content of each file there, in the order of the paths. `None` if it had no file of
+    /// that path.
+    pub sources: Vec<Option<Vec<u8>>>,
+}
+
+/// The files at `paths` as they were where `head` branched off the commit that `name` stands for,
+/// in the work tree at `root`. `name` is anything `git rev-parse` takes, such as `origin/main`.
+///
+/// The paths are relative to `root` and use `/`.
+pub(crate) fn base(
+    root: &Path,
+    name: &str,
+    head: &str,
+    paths: &[String],
+) -> Result<Base, GitError> {
+    let read = |e: &dyn std::fmt::Display| GitError::Read {
+        root: root.to_path_buf(),
+        reason: e.to_string(),
+    };
+    let unknown = |e: &dyn std::fmt::Display| GitError::UnknownBase {
+        name: name.to_string(),
+        reason: e.to_string(),
+    };
+    let repo = gix::open(root).map_err(|e| read(&e))?;
+    let named = repo
+        .rev_parse_single(name)
+        .map_err(|e| unknown(&e))?
+        .object()
+        .map_err(|e| unknown(&e))?
+        .peel_to_commit()
+        .map_err(|e| unknown(&e))?;
+    let head = gix::ObjectId::from_hex(head.as_bytes()).map_err(|e| read(&e))?;
+    let no_merge_base = |reason: Option<String>| GitError::NoMergeBase {
+        name: name.to_string(),
+        reason,
+    };
+    let commit = repo
+        .merge_base(named.id, head)
+        .map_err(|e| no_merge_base(Some(e.to_string())))?
+        .ok_or_else(|| no_merge_base(None))?
+        .detach();
+    let tree = repo
+        .find_commit(commit)
+        .map_err(|e| read(&e))?
+        .tree()
+        .map_err(|e| read(&e))?;
+    let sources = paths
+        .iter()
+        .map(|path| {
+            let entry = tree.lookup_entry_by_path(path).map_err(|e| read(&e))?;
+            // Of a symlink, git only knows where it points to.
+            let Some(entry) = entry.filter(|entry| entry.mode().is_blob()) else {
+                return Ok(None);
+            };
+            let object = entry.object().map_err(|e| read(&e))?;
+            Ok(Some(object.data.clone()))
+        })
+        .collect::<Result<_, GitError>>()?;
+    Ok(Base {
+        commit: commit.to_string(),
+        sources,
+    })
 }
 
 /// What git knows about a path.

@@ -350,14 +350,21 @@ archive nor SQLite.
     diff and the smaller scope), and 2 count as new although the full run knows them.
 
 **C: Handle partial runs**
-- [ ] **10. Run scope:** `--base <ref>` → changed files and line ranges; tell fresh results from
+- [x] **10. Run scope:** `--base <ref>` → changed files and line ranges; tell fresh results from
       reused ones – *needs 1, 8*
-  - The `results` table of task 9 has every status as reported. Until reused ones are told
-    apart, it must not be used to find regressions or flaky mutants.
+  - `crates/ingest/src/scope.rs`, whose module docs list the rules and the limits. The scope is
+    taken like `git diff <ref>...HEAD`, with uncommitted changes, and only has files of the
+    report. With `--base`, `--mode` defaults to `diff` unless the report says `incremental`.
+  - `results.reused` is worked out by `rebuild`, so a better rule applies to old runs too. The
+    scope is stored with the run and can't be changed.
+  - For StrykerJS, its two markers decide, not the scope: it also tests mutants outside the diff
+    again if their tests changed. The scope decides for engines without markers.
 - [ ] **11. Current-state merge** for partial (diff/incremental) runs: last known status and last
       tested commit per mutant – *needs 9, 10*
   - `diff` runs are compared with the history but are not part of it (task 9). The merge has to
     take their results without letting them change which mutant is which.
+  - A `reused` result (task 10) is no observation and can be out of date: it must not move the
+    last tested commit.
   - A new mutant in a `diff` report can still pass for an identical one on a changed line of its
     function that the report leaves out, in the results of that run only (see the limits in
     `crates/store/src/lib.rs`). The scope of task 10 could tell them apart.

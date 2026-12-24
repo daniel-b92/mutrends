@@ -55,9 +55,16 @@ struct IngestArgs {
     engine: String,
 
     /// How much of the code the engine was asked to mutate [default: incremental if the report
-    /// says so, else full]
+    /// says so, else diff with --base, else full]
     #[arg(long)]
     mode: Option<ModeArg>,
+
+    /// The commit the diff of the run started from, e.g. origin/main: the engine was limited to
+    /// what changed since HEAD branched off it
+    ///
+    /// Stores the changed lines of the report's files as the scope of the run.
+    #[arg(long, value_name = "REF", value_parser = NonEmptyStringValueParser::new())]
+    base: Option<String>,
 
     /// Where the engine ran [default: ci if the CI environment variable is set, else local]
     #[arg(long)]
@@ -144,6 +151,7 @@ fn run_ingest(args: IngestArgs) -> Result<(), Box<dyn Error>> {
             ModeArg::Diff => Mode::Diff,
             ModeArg::Incremental => Mode::Incremental,
         }),
+        base: args.base.clone(),
         origin,
         branch: args.branch,
         ci_branch: ci_branch(),
@@ -167,6 +175,17 @@ fn run_ingest(args: IngestArgs) -> Result<(), Box<dyn Error>> {
     // The archive is done. If the output fails now, that must not look like a failed ingest: the
     // caller would store the run again.
     check_printed(print_outcome(&mut io::stdout().lock(), &outcome));
+    if let Outcome::Stored(stored) = &outcome
+        && stored.metadata.scope.as_ref().is_some_and(Vec::is_empty)
+        && let Some(base) = &args.base
+    {
+        let _ = writeln!(
+            io::stderr(),
+            "warning: none of the report's mutated files differs from where HEAD branched off \
+             {base}, so the scope of the run is empty. If the engine was limited to a diff, \
+             --base names the wrong commit."
+        );
+    }
     if let Outcome::Stored(stored) = &outcome
         && let Some(id) = &stored.ephemeral_before
     {
@@ -254,6 +273,10 @@ fn print_rebuilt(out: &mut impl Write, summary: &Summary) -> io::Result<()> {
         summary.results,
         summary.seen_before()
     )?;
+    if summary.reused > 0 {
+        let results = count(summary.reused, "result");
+        writeln!(out, "  reused:   {results} of an earlier run")?;
+    }
     if summary.ephemeral > 0 {
         writeln!(out, "  ephemeral: {}", count(summary.ephemeral, "run"))?;
     }
@@ -435,6 +458,15 @@ fn print_summary(out: &mut impl Write, stored: &Stored) -> io::Result<()> {
     )?;
     if !statuses.is_empty() {
         writeln!(out, "  statuses: {}", statuses.join(", "))?;
+    }
+    if stored.reused > 0 {
+        let results = count(stored.reused, "result");
+        writeln!(out, "  reused:   {results} of an earlier run")?;
+    }
+    if let (Some(base), Some(scope)) = (&stored.base, &metadata.scope) {
+        let base = base.get(..12).unwrap_or(base);
+        let files = count(scope.len(), "file");
+        writeln!(out, "  scope:    {files} changed since {base}")?;
     }
 
     if metadata.is_ephemeral() {

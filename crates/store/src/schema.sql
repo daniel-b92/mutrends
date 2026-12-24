@@ -48,12 +48,14 @@ CREATE TABLE mutants (
   UNIQUE (first_run_id, fingerprint)
 ) STRICT;
 
--- One row per mutant and run, with the status the report has, also if it was reused.
+-- One row per mutant and run, with the status the report has. A reused result was taken over from
+-- an earlier run of the engine: it is no observation of this run.
 CREATE TABLE results (
   run_id INTEGER NOT NULL REFERENCES runs,
   mutant_id INTEGER NOT NULL REFERENCES mutants,
   file_id INTEGER NOT NULL REFERENCES files,
   status TEXT NOT NULL,
+  reused INTEGER NOT NULL,
   start_line INTEGER NOT NULL,
   start_column INTEGER NOT NULL,
   end_line INTEGER NOT NULL,

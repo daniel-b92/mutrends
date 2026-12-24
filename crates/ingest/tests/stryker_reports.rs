@@ -3,9 +3,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use mutrends_archive::Mode;
 use mutrends_ingest::fingerprint::{MutantId, fingerprint_file, match_mutants};
 use mutrends_ingest::locate::{MutatedNode, SourceFile};
 use mutrends_ingest::report::{Mutant, MutantStatus, Report};
+use mutrends_ingest::scope::Reuse;
 
 const FIXTURES: [&str; 4] = [
     "full.json",
@@ -276,4 +278,68 @@ fn renaming_a_function_keeps_the_matches() {
         in_size_label += usize::from(renamed);
     }
     assert!(in_size_label > 0);
+}
+
+#[test]
+fn tells_reused_results_from_fresh_ones() {
+    // As the README of the fixtures counts them. The incremental run reused 53 results, 7 of them
+    // without coverage, which can't be told from fresh ones. The scoped one carried 47 over from
+    // outside its scope and reused 11 inside of it.
+    for (name, expected) in [
+        ("full.json", 0),
+        ("full-after.json", 0),
+        ("incremental.json", 46),
+        ("incremental-scoped.json", 58),
+    ] {
+        let report = fixture(name);
+        let reuse = Reuse::of(&report, Mode::Full, None);
+
+        let reused = report
+            .files
+            .iter()
+            .flat_map(|(path, file)| file.mutants.iter().map(move |mutant| (path, mutant)))
+            .filter(|(path, mutant)| reuse.is_reused(path, mutant))
+            .count();
+
+        assert_eq!(reused, expected, "{name}");
+    }
+}
+
+#[test]
+fn fresh_results_agree_with_a_full_run_of_the_same_code() {
+    let reference = fixture("full-after.json");
+    let key = |path: &str, mutant: &Mutant| {
+        let location = mutant.location;
+        format!(
+            "{path} {:?} {:?} {} {:?}",
+            location.start, location.end, mutant.mutator_name, mutant.replacement
+        )
+    };
+    let expected: BTreeMap<String, MutantStatus> = reference
+        .files
+        .iter()
+        .flat_map(|(path, file)| file.mutants.iter().map(move |mutant| (path, mutant)))
+        .map(|(path, mutant)| (key(path, mutant), mutant.status))
+        .collect();
+
+    // The reports of the incremental runs have results that are out of date.
+    for (name, expected_stale) in [("incremental.json", 2), ("incremental-scoped.json", 3)] {
+        let report = fixture(name);
+        let reuse = Reuse::of(&report, Mode::Incremental, None);
+
+        let mut stale = 0;
+        for (path, file) in &report.files {
+            for mutant in &file.mutants {
+                if mutant.status != expected[&key(path, mutant)] {
+                    assert!(
+                        reuse.is_reused(path, mutant),
+                        "{name}: {}",
+                        key(path, mutant)
+                    );
+                    stale += 1;
+                }
+            }
+        }
+        assert_eq!(stale, expected_stale, "{name}");
+    }
 }

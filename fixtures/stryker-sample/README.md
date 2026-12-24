@@ -90,8 +90,8 @@ The last one is outside the scoped run's range, so the new test was not consider
 - Regressions caused by changed helpers only show up once the mutant is really tested again, so a
   regular full run (or `--force`) is needed.
 - Both markers are undocumented side effects and may change with any StrykerJS release. Recheck
-  them with these fixtures when upgrading. The recorded scope (roadmap task 10) covers carried-over
-  results independently of the marker, but not reuse inside the scope.
+  them with these fixtures when upgrading. For StrykerJS, only the markers tell reused results
+  apart, not the run's recorded scope, see `crates/ingest/src/scope.rs`.
 - The report records the run's options in `config.incremental`, `config.force` and
   `config.mutate`.
 - The parser must accept unknown fields and arbitrary strings as mutant IDs.

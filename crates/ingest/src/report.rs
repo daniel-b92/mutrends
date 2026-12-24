@@ -59,6 +59,12 @@ impl Report {
         }
         Ok(serde_json::from_slice(&json)?)
     }
+
+    /// Whether the report's options have `incremental`, as StrykerJS's do for an incremental run.
+    pub fn says_incremental(&self) -> bool {
+        let incremental = self.config.as_ref().and_then(|c| c.get("incremental"));
+        incremental.and_then(serde_json::Value::as_bool) == Some(true)
+    }
 }
 
 /// Replaces every `\uXXXX` escape that is half of a surrogate pair with `\ufffd`.

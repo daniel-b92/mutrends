@@ -150,6 +150,40 @@ fn warns_if_no_run_is_one_of_the_main_branch() {
 }
 
 #[test]
+fn marks_and_counts_reused_results() {
+    let repo = Repo::new(&["src/a.js"]);
+    let mut report = report(&["src/a.js"]);
+    report["files"]["src/a.js"]["mutants"][0]["duration"] = 3.into();
+    succeeded(&repo.ingest(&bytes(&report), &[]));
+    write(repo.path(), "README.md", "read me\n");
+    commit_all(repo.path());
+    // The next run reuses the result, which StrykerJS shows by leaving out the duration.
+    report["config"] = serde_json::json!({ "incremental": true });
+    let mutant = report["files"]["src/a.js"]["mutants"][0]
+        .as_object_mut()
+        .unwrap();
+    mutant.remove("duration");
+    succeeded(&repo.ingest(&bytes(&report), &[]));
+
+    let summary = succeeded(&repo.mutrends("", &["rebuild"]));
+
+    assert!(
+        summary.contains("  reused:   1 result of an earlier run\n"),
+        "{summary}"
+    );
+    let db = Connection::open(repo.path().join(".mutrends/history.db")).unwrap();
+    let mut query = db
+        .prepare("SELECT reused FROM results ORDER BY run_id")
+        .unwrap();
+    let reused: Vec<bool> = query
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(reused, [false, true]);
+}
+
+#[test]
 fn an_archive_without_runs_is_an_error() {
     let repo = Repo::new(&["src/a.js"]);
 

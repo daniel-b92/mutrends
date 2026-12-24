@@ -18,8 +18,8 @@
 //! Parents come from the repository, or from the commit's runs in the history if the repository
 //! doesn't have it or can't read it ([`Summary::unreadable`] names those). What another run
 //! recorded only counts for its own base. If no earlier commit has such a run, it is the last run
-//! in the history recorded earlier. Runs are processed after their base, and otherwise in the
-//! order they were recorded.
+//! in the history that was recorded earlier and doesn't continue this one itself. Runs are
+//! processed after their base, and otherwise in the order they were recorded.
 //!
 //! **Against the base**, mutants are paired file by file: those on unchanged lines first, then the
 //! others by the code around them (see [`mutrends_ingest::matching`]). A run keeps the files of its
@@ -56,6 +56,16 @@
 //!   given if it isn't `main`. A run without a branch, such as one on a detached `HEAD`, is not
 //!   part of it. Without any run in the history, every result is a new mutant
 //!   ([`Summary::in_history`]).
+//! - Only the name of the branch says whether a run is on the main branch. CI runs of a pull
+//!   request are recorded for its source branch, so those of one from `main` into another branch,
+//!   such as `release`, count as runs on `main`, also if they tested the merge of the two. Mutants
+//!   on `main` can then get their history from code that only the other branch has. Ingest such
+//!   runs with another `--branch`.
+//! - A merge continues its first parent, however far back that one's last run is. If a local commit
+//!   is merged with a newer `main` (`git pull`) and pushed, or a pull request merges `main`, the
+//!   first parent leads past the newer runs of `main`. A mutant that those added counts as new,
+//!   although its line didn't change, unless a run in the history had the file with the same
+//!   source.
 //! - A run on `main` that is limited to some files or lines but ingested without `--mode diff`
 //!   counts as full. The mutants it leaves out in its files lose their history if they come back.
 //! - `results` has every status as reported, including those an incremental run reused. Don't use

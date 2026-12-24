@@ -74,17 +74,16 @@ pub(crate) fn lineage(
         return Err(cycle);
     }
 
-    // Without an earlier commit that has a run, the one recorded last has to do.
-    let mut last = None;
+    // Without an earlier commit that has a run, the one recorded last has to do. If runs were
+    // recorded out of order, it can continue this one, and then the one before it is next.
+    let mut recorded = Vec::new();
     for (i, run) in runs.iter().enumerate() {
-        if base[i].is_none()
-            && let Some(candidate) = last
-            && !continues(&base, candidate, i)
-        {
-            base[i] = Some(candidate);
+        if base[i].is_none() {
+            let mut candidates = recorded.iter().rev().copied();
+            base[i] = candidates.find(|&candidate| !continues(&base, candidate, i));
         }
         if run.in_history {
-            last = Some(i);
+            recorded.push(i);
         }
     }
 
@@ -382,6 +381,25 @@ mod tests {
 
         assert_eq!(found.base, [Some(1), None]);
         assert_eq!(found.order, [1, 0]);
+    }
+
+    #[test]
+    fn the_last_run_that_does_not_continue_it_has_to_do() {
+        // `c` was recorded before its parent `b`, so `b` can't continue it, but it can continue `a`.
+        let runs = [on_main("a", ""), on_main("c", "b"), on_main("b", "?")];
+
+        let found = with(&runs, &[]);
+
+        assert_eq!(found.base, [None, Some(2), Some(0)]);
+        assert_eq!(found.order, [0, 2, 1]);
+        // Also if several runs continue it.
+        let runs = [
+            on_main("a", ""),
+            on_main("c", "b"),
+            on_main("d", "c"),
+            on_main("b", "?"),
+        ];
+        assert_eq!(bases(&runs), [None, Some(3), Some(1), Some(0)]);
     }
 
     #[test]

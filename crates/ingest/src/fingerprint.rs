@@ -25,7 +25,8 @@
 //! - No two mutants of a file share an `id`.
 //! - The order of the report changes no `id`. Only mutants at the same place that match in
 //!   every field can trade theirs.
-//! - LF and CRLF line endings, in all lines or in some, give the same IDs.
+//! - LF and CRLF line endings, in all lines or in some, give the same IDs, if the grammar parses
+//!   the file without syntax errors.
 //! - The same file gives the same IDs, and [`match_mutants`] pairs each mutant with itself, in
 //!   whatever order the reports list them.
 //! - A new function between two others, or at the start or the end of the file, changes no
@@ -104,6 +105,9 @@
 //!   report. A partial report that leaves out one of them can give its IDs to another.
 //! - The path is part of the IDs, so it must be relative to the repository root (see
 //!   [`fingerprint_file`]), and renaming a file loses its mutants' history.
+//! - Tree-sitter can recover from a syntax error in another way if the line endings differ. Then
+//!   mutants after the error can get another node type or function, and with it other IDs. Engines
+//!   rarely have mutants in such a file, since they parse it too.
 //! - The grammars decide the node types and function names, so they are pinned in
 //!   `Cargo.toml`.
 //!

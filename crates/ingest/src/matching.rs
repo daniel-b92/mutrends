@@ -29,7 +29,8 @@
 //!   mutants keep their node type (new code can change how the lines after it are parsed).
 //! - A mutant on a changed line doesn't take the history of one in an unrelated function: see
 //!   step 3 for what relates two functions.
-//! - LF and CRLF are the same.
+//! - LF and CRLF are the same, if the file has no syntax errors. Else they can change node types,
+//!   see the limitations of [`fingerprint`](crate::fingerprint).
 //!
 //! With several changed blocks, the line diff decides which lines are unchanged. That is what
 //! `git diff --histogram` shows too, but no test can say that it is what the author did.

@@ -65,8 +65,9 @@ delete it whenever you like.
 The history is made of the full and incremental runs on your main branch. If that isn't called
 `main`, name it: `mutrends rebuild --main-branch master`. All other runs, such as those of pull
 requests, of `--mode diff` or with uncommitted changes, are compared with the main branch and
-never change its history. A mutant that a pull request adds starts its history when the main
-branch has it.
+never change its history. The one exception is a pull request from the main branch into another
+one: CI runs of it count as runs on the main branch, unless you pass another name as `--branch`. A
+mutant that a pull request adds starts its history when the main branch has it.
 
 [`crates/store/src/lib.rs`](crates/store/src/lib.rs) describes the rules and their limits. An
 incremental run's reused results are stored like fresh ones for now, so don't read regressions or
@@ -86,10 +87,12 @@ mutrends show survivors --age
 
 Engines don't keep their mutant IDs stable from run to run, so mutrends computes its own. They
 are based on the file path, the enclosing function, the mutated code and the kind of mutation.
-From one run on the main branch to the next, a mutant keeps its history when its lines don't
-change, even if lines are added, removed or changed around it. The file is compared the way
-`git diff` does it, so in rare cases, such as identical lines next to each other, the diff can take
-one line for another.
+Each run is compared with an earlier one on the main branch, normally that of the nearest earlier
+commit. Between the two, a mutant keeps its history when its lines don't change, even if lines are
+added, removed or changed around it. The file is compared the way `git diff` does it, so in rare
+cases, such as identical lines next to each other, the diff can take one line for another. A merge
+is compared with its first parent, so mutants that only came in through the other one can show up
+as new.
 
 If its lines do change, or its function is renamed, it usually keeps its history too: mutrends
 then compares the code around it.

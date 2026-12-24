@@ -526,7 +526,9 @@ fn check_unrelated_functions(
 /// endings.
 ///
 /// The new lines have mutants like those of `file`. Mutants whose node type changed, since the new
-/// code is parsed in another way, are left out: their `fuzzy_key` is another one.
+/// code is parsed in another way, are left out: their `fuzzy_key` is another one. Each report is
+/// checked for that itself. The new lines can break the syntax, and then the line endings can change
+/// how the code is parsed, too.
 fn check_unchanged_lines(
     path: &str,
     file: &FileResult,
@@ -572,9 +574,7 @@ fn check_unchanged_lines(
     }
     with_mutants_in(path, file, &mut after, start..start + inserted.len());
 
-    let (old, new) = (fingerprints(path, file), fingerprints(path, &after));
-    let same_kind = |a: usize| new[a].fuzzy_key == old[kept[a]].fuzzy_key;
-    let expected = |a: usize| kept.get(a).copied().filter(|_| same_kind(a));
+    let old = fingerprints(path, file);
 
     // A report of some of the mutants, those that `keep` has.
     let order: Vec<usize> = (0..after.mutants.len())
@@ -587,10 +587,16 @@ fn check_unchanged_lines(
     let all: Vec<usize> = (0..after.mutants.len()).collect();
     let unchanged: HashSet<usize> = kept.iter().copied().collect();
     for (report, order) in [(&after, &all), (&some, &order)] {
+        let new = fingerprints(path, report);
+        let expected = |position: usize| {
+            let b = kept.get(order[position]).copied();
+            b.filter(|&b| new[position].fuzzy_key == old[b].fuzzy_key)
+        };
         // Mutants that match in every field can trade their partners.
         let partner = |b: usize| key(&file.mutants[b]);
-        for (found, &a) in matches(path, file, report).into_iter().zip(order) {
-            match expected(a) {
+        let found = matches(path, file, report);
+        for (position, (found, &a)) in found.into_iter().zip(order).enumerate() {
+            match expected(position) {
                 Some(b) => prop_assert_eq!(found.map(partner), Some(partner(b)), "mutant {}", a),
                 None if a < kept.len() => {}
                 None => prop_assert!(
@@ -603,8 +609,8 @@ fn check_unchanged_lines(
         }
         // The other way round, the new lines are deleted.
         let back = matches(path, report, file);
-        for (position, &a) in order.iter().enumerate() {
-            if let Some(b) = expected(a) {
+        for position in 0..order.len() {
+            if let Some(b) = expected(position) {
                 let found = back[b].map(|p| key(&report.mutants[p]));
                 let twins = file.mutants.iter().filter(|m| key(m) == partner(b)).count();
                 if twins == 1 {

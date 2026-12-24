@@ -1,0 +1,460 @@
+//! Which run each run continues, and the order to process them in.
+//!
+//! A run continues the history of its *base*: the run of the nearest earlier commit that is part of
+//! the history. It is not the run that was recorded before it, since CI records `main` and pull
+//! requests in turn. The runs that are not part of the history have a base but never are one. See
+//! the module docs of the crate for the rules.
+
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
+
+/// What a run says about its place in the history.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Node<'a> {
+    pub commit: &'a str,
+    /// The parents of the commit, according to the run.
+    pub parents: &'a [String],
+    /// Whether the run is part of the history, so that others can continue it.
+    pub in_history: bool,
+}
+
+/// The runs as positions in the order they were recorded in.
+#[derive(Debug)]
+pub(crate) struct Lineage {
+    /// The base of each run.
+    pub base: Vec<Option<usize>>,
+    /// All runs, each after its base, and otherwise in the order they were recorded in.
+    pub order: Vec<usize>,
+}
+
+/// Runs that each continue the next one, and the last one the first. Only damaged metadata or a
+/// damaged repository can say that, since a commit can't be its own ancestor.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Cycle(pub Vec<usize>);
+
+/// The base and the order of `runs`, which are in the order they were recorded in.
+///
+/// `repository` gives the parents of a commit, or `None` if it doesn't have it or can't read it.
+/// Then those the runs of that commit in the history recorded are used. Those of another run only
+/// count for its own base: it must not lead a run to another one.
+pub(crate) fn lineage(
+    runs: &[Node],
+    repository: impl FnMut(&str) -> Option<Vec<String>>,
+) -> Result<Lineage, Cycle> {
+    let mut history = Commits {
+        repository,
+        recorded: HashMap::new(),
+        last_run: HashMap::new(),
+        nearest: HashMap::new(),
+    };
+    // For each run in the history, the one of the same commit that was recorded before it.
+    let mut previous = vec![None; runs.len()];
+    for (i, run) in runs.iter().enumerate() {
+        if run.in_history {
+            history.recorded.entry(run.commit).or_insert(run.parents);
+            previous[i] = history.last_run.insert(run.commit.to_string(), i);
+        }
+    }
+
+    let mut base = Vec::with_capacity(runs.len());
+    for (i, run) in runs.iter().enumerate() {
+        let same_commit = if run.in_history {
+            previous[i]
+        } else {
+            history.last_run.get(run.commit).copied()
+        };
+        base.push(match same_commit {
+            Some(found) => Some(found),
+            None => history.nearest_parent(run),
+        });
+    }
+
+    // Before anything follows the bases: it would not end in a cycle.
+    if let Some(cycle) = cycle(&base) {
+        return Err(cycle);
+    }
+
+    // Without an earlier commit that has a run, the one recorded last has to do. If runs were
+    // recorded out of order, it can continue this one, and then the one before it is next.
+    let mut recorded = Vec::new();
+    for (i, run) in runs.iter().enumerate() {
+        if base[i].is_none() {
+            let mut candidates = recorded.iter().rev().copied();
+            base[i] = candidates.find(|&candidate| !continues(&base, candidate, i));
+        }
+        if run.in_history {
+            recorded.push(i);
+        }
+    }
+
+    let order = order(&base);
+    Ok(Lineage { base, order })
+}
+
+/// The first cycle in `base`, if there is one.
+fn cycle(base: &[Option<usize>]) -> Option<Cycle> {
+    // The run whose history was followed when each run was reached first.
+    let mut reached_from = vec![None; base.len()];
+    for start in 0..base.len() {
+        let mut next = Some(start);
+        while let Some(run) = next {
+            match reached_from[run] {
+                None => reached_from[run] = Some(start),
+                Some(from) if from == start => {
+                    let rest = std::iter::successors(base[run], |&run| base[run]);
+                    let rest = rest.take_while(|&other| other != run);
+                    return Some(Cycle(std::iter::once(run).chain(rest).collect()));
+                }
+                Some(_) => break,
+            }
+            next = base[run];
+        }
+    }
+    None
+}
+
+/// Whether the history of `run` goes back to `other`. `base` must have no cycle.
+fn continues(base: &[Option<usize>], run: usize, other: usize) -> bool {
+    std::iter::successors(Some(run), |&run| base[run]).any(|run| run == other)
+}
+
+/// Every run after its base, and otherwise in ascending order. `base` must have no cycle.
+fn order(base: &[Option<usize>]) -> Vec<usize> {
+    let mut continued_by = vec![Vec::new(); base.len()];
+    let mut ready = BinaryHeap::new();
+    for (run, base) in base.iter().enumerate() {
+        match base {
+            Some(base) => continued_by[*base].push(run),
+            None => ready.push(Reverse(run)),
+        }
+    }
+    let mut order = Vec::with_capacity(base.len());
+    while let Some(Reverse(run)) = ready.pop() {
+        order.push(run);
+        ready.extend(continued_by[run].iter().copied().map(Reverse));
+    }
+    debug_assert_eq!(order.len(), base.len(), "a run continues itself");
+    order
+}
+
+struct Commits<'a, F> {
+    repository: F,
+    /// The parents the runs in the history recorded.
+    recorded: HashMap<&'a str, &'a [String]>,
+    /// The run of each commit in the history that was recorded last.
+    last_run: HashMap<String, usize>,
+    /// What [`Commits::nearest`] found for the commits without such a run.
+    nearest: HashMap<String, Option<usize>>,
+}
+
+impl<F: FnMut(&str) -> Option<Vec<String>>> Commits<'_, F> {
+    /// The parents of `commit`, or `None` if neither the repository nor a run in the history has
+    /// them.
+    fn parents(&mut self, commit: &str) -> Option<Vec<String>> {
+        (self.repository)(commit).or_else(|| self.recorded.get(commit).map(|p| p.to_vec()))
+    }
+
+    /// The last run in the history of the parents of `run`'s commit: of the first one that has one itself
+    /// or, going back further, in its own parents.
+    fn nearest_parent(&mut self, run: &Node) -> Option<usize> {
+        let parents = self.parents(run.commit);
+        parents
+            .unwrap_or_else(|| run.parents.to_vec())
+            .iter()
+            .find_map(|parent| self.nearest(parent))
+    }
+
+    /// The last run in the history of `commit`, or else that of its first parent, then of its other
+    /// parents, each in the same way.
+    ///
+    /// Without recursion, since a history can have 100,000 commits.
+    fn nearest(&mut self, commit: &str) -> Option<usize> {
+        if let Some(found) = self.known(commit) {
+            return found;
+        }
+        // The commits on the way from `commit`, each with its parents that are left to look at.
+        // A commit is in `nearest` from the start, so that even a cycle in damaged metadata
+        // ends.
+        self.nearest.insert(commit.to_string(), None);
+        let parents = self.parents(commit).unwrap_or_default().into_iter();
+        let mut path = vec![(commit.to_string(), parents)];
+        while let Some((_, parents)) = path.last_mut() {
+            let Some(parent) = parents.next() else {
+                path.pop();
+                continue;
+            };
+            match self.known(&parent) {
+                Some(Some(found)) => {
+                    // The parents before this one had nothing, for all commits on the way.
+                    for (commit, _) in path {
+                        self.nearest.insert(commit, Some(found));
+                    }
+                    return Some(found);
+                }
+                Some(None) => {}
+                None => {
+                    self.nearest.insert(parent.clone(), None);
+                    let parents = self.parents(&parent).unwrap_or_default().into_iter();
+                    path.push((parent, parents));
+                }
+            }
+        }
+        None
+    }
+
+    /// [`Commits::nearest`] of `commit`, if it is known without looking at parents.
+    fn known(&self, commit: &str) -> Option<Option<usize>> {
+        match self.last_run.get(commit) {
+            Some(&run) => Some(Some(run)),
+            None => self.nearest.get(commit).copied(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A run of `commit` whose parents are `parents`, separated by spaces, and whether it is in the
+    /// history.
+    struct Spec(&'static str, &'static str, bool);
+
+    fn on_main(commit: &'static str, parents: &'static str) -> Spec {
+        Spec(commit, parents, true)
+    }
+
+    /// A run of a pull request, or an ephemeral one.
+    fn other(commit: &'static str, parents: &'static str) -> Spec {
+        Spec(commit, parents, false)
+    }
+
+    fn split(parents: &str) -> Vec<String> {
+        parents.split_whitespace().map(str::to_string).collect()
+    }
+
+    /// The lineage of `runs` with a repository that has the commits of `repository`.
+    fn try_with(runs: &[Spec], repository: &[(&str, &str)]) -> Result<Lineage, Cycle> {
+        let parents: Vec<Vec<String>> = runs.iter().map(|run| split(run.1)).collect();
+        let nodes: Vec<Node> = runs
+            .iter()
+            .zip(&parents)
+            .map(|(&Spec(commit, _, in_history), parents)| Node {
+                commit,
+                parents,
+                in_history,
+            })
+            .collect();
+        lineage(&nodes, |commit| {
+            repository
+                .iter()
+                .find(|(c, _)| *c == commit)
+                .map(|(_, parents)| split(parents))
+        })
+    }
+
+    fn with(runs: &[Spec], repository: &[(&str, &str)]) -> Lineage {
+        try_with(runs, repository).unwrap()
+    }
+
+    fn bases(runs: &[Spec]) -> Vec<Option<usize>> {
+        with(runs, &[]).base
+    }
+
+    #[test]
+    fn a_linear_history_continues_from_commit_to_commit() {
+        let runs = [on_main("a", ""), on_main("b", "a"), on_main("c", "b")];
+
+        let found = with(&runs, &[]);
+
+        assert_eq!(found.base, [None, Some(0), Some(1)]);
+        assert_eq!(found.order, [0, 1, 2]);
+    }
+
+    #[test]
+    fn commits_without_a_run_are_passed_over() {
+        let runs = [on_main("a", ""), on_main("b", "a"), on_main("d", "c")];
+
+        let found = with(&runs, &[("c", "a")]);
+
+        assert_eq!(found.base, [None, Some(0), Some(0)]);
+    }
+
+    #[test]
+    fn every_push_of_a_pull_request_continues_the_commit_of_main_it_started_from() {
+        let runs = [
+            on_main("a", ""),
+            other("s1", "a"),
+            on_main("m1", "a"),
+            other("s2", "s1"),
+            on_main("m2", "m1"),
+        ];
+        let repository = [("s1", "a")];
+
+        assert_eq!(
+            with(&runs, &repository).base,
+            [None, Some(0), Some(0), Some(0), Some(2)]
+        );
+    }
+
+    #[test]
+    fn a_merge_continues_its_first_parent() {
+        let runs = [on_main("a", ""), on_main("m", "a"), on_main("s", "a")];
+        let merge = |parents| on_main("merge", parents);
+        let [a, m, s] = runs;
+
+        assert_eq!(bases(&[a, m, s, merge("m s")])[3], Some(1));
+        // The other parent, if the first one leads to no run.
+        let runs = [on_main("s", ""), merge("m s")];
+        assert_eq!(bases(&runs), [None, Some(0)]);
+        // The first parent's history wins, however far back its run is.
+        let runs = [on_main("a", ""), on_main("s", "a"), merge("m s")];
+        assert_eq!(with(&runs, &[("m", "a")]).base[2], Some(0));
+    }
+
+    #[test]
+    fn several_runs_of_a_commit_continue_each_other() {
+        let runs = [
+            on_main("a", ""),
+            on_main("b", "a"),
+            on_main("b", "a"),
+            other("b", "a"),
+            on_main("b", "a"),
+            on_main("c", "b"),
+        ];
+
+        // The run that is not in the history and the next commit continue the last one.
+        assert_eq!(
+            bases(&runs),
+            [None, Some(0), Some(1), Some(4), Some(2), Some(4)]
+        );
+    }
+
+    #[test]
+    fn a_run_outside_the_history_is_never_a_base() {
+        let runs = [on_main("a", ""), other("b", "a"), on_main("c", "b")];
+
+        assert_eq!(with(&runs, &[("b", "a")]).base, [None, Some(0), Some(0)]);
+    }
+
+    #[test]
+    fn the_parents_a_run_outside_the_history_recorded_only_count_for_itself() {
+        // Only `b` knows that it leads to `a`, so `c` continues what was recorded last.
+        let runs = [
+            on_main("a", ""),
+            other("b", "a"),
+            on_main("m", "a"),
+            on_main("c", "b"),
+        ];
+
+        assert_eq!(bases(&runs), [None, Some(0), Some(0), Some(2)]);
+    }
+
+    #[test]
+    fn an_old_commit_that_is_recorded_last_is_processed_in_its_place() {
+        let runs = [on_main("a", ""), on_main("c", "b"), on_main("b", "a")];
+
+        let found = with(&runs, &[]);
+
+        assert_eq!(found.base, [None, Some(2), Some(0)]);
+        assert_eq!(found.order, [0, 2, 1]);
+    }
+
+    #[test]
+    fn without_a_known_earlier_commit_the_last_run_has_to_do() {
+        let runs = [
+            other("p", "?"),
+            on_main("a", ""),
+            other("s", "?"),
+            on_main("c", "?"),
+        ];
+
+        // There is none before the first run, and `s` is not in the history.
+        assert_eq!(bases(&runs), [None, None, Some(1), Some(1)]);
+    }
+
+    #[test]
+    fn the_last_run_does_not_make_a_cycle() {
+        // `b` was ingested first, and its parent `a` can't be found from `a`'s side.
+        let runs = [on_main("b", "a"), on_main("a", "?")];
+
+        let found = with(&runs, &[]);
+
+        assert_eq!(found.base, [Some(1), None]);
+        assert_eq!(found.order, [1, 0]);
+    }
+
+    #[test]
+    fn the_last_run_that_does_not_continue_it_has_to_do() {
+        // `c` was recorded before its parent `b`, so `b` can't continue it, but it can continue `a`.
+        let runs = [on_main("a", ""), on_main("c", "b"), on_main("b", "?")];
+
+        let found = with(&runs, &[]);
+
+        assert_eq!(found.base, [None, Some(2), Some(0)]);
+        assert_eq!(found.order, [0, 2, 1]);
+        // Also if several runs continue it.
+        let runs = [
+            on_main("a", ""),
+            on_main("c", "b"),
+            on_main("d", "c"),
+            on_main("b", "?"),
+        ];
+        assert_eq!(bases(&runs), [None, Some(3), Some(1), Some(0)]);
+    }
+
+    #[test]
+    fn the_repository_wins_over_the_recorded_parents() {
+        let runs = [on_main("a", ""), on_main("b", ""), on_main("c", "a")];
+
+        assert_eq!(with(&runs, &[("c", "b")]).base[2], Some(1));
+    }
+
+    #[test]
+    fn a_cycle_in_recorded_parents_ends() {
+        let runs = [on_main("a", "b")];
+
+        assert_eq!(with(&runs, &[("b", "c"), ("c", "b")]).base, [None]);
+    }
+
+    #[test]
+    fn runs_that_continue_each_other_in_a_cycle_are_an_error() {
+        // `r` continues nothing, `d` leads into the cycle, and `e` has only the run before.
+        let runs = [
+            on_main("r", ""),
+            on_main("d", "c"),
+            on_main("a", "c"),
+            on_main("b", "a"),
+            on_main("c", "b"),
+            on_main("e", "?"),
+        ];
+        assert_eq!(try_with(&runs, &[]).unwrap_err(), Cycle(vec![4, 3, 2]));
+
+        // Also if only the repository says so, or a commit is its own parent.
+        let runs = [on_main("a", ""), on_main("b", "a")];
+        let error = try_with(&runs, &[("a", "x"), ("x", "b")]).unwrap_err();
+        assert_eq!(error, Cycle(vec![0, 1]));
+        let error = try_with(&[on_main("a", "a")], &[]).unwrap_err();
+        assert_eq!(error, Cycle(vec![0]));
+    }
+
+    #[test]
+    fn a_long_history_does_not_overflow() {
+        let mut calls = 0;
+        let parents = split("99999");
+        let nodes = [Node {
+            commit: "100000",
+            parents: &parents,
+            in_history: true,
+        }];
+
+        let found = lineage(&nodes, |commit| {
+            calls += 1;
+            let commit: u32 = commit.parse().unwrap();
+            Some(commit.checked_sub(1).iter().map(u32::to_string).collect())
+        })
+        .unwrap();
+
+        assert_eq!(found.base, [None]);
+        assert_eq!(calls, 100_001);
+    }
+}

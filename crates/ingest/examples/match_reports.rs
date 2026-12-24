@@ -16,7 +16,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::process::ExitCode;
 
-use mutrends_ingest::fingerprint::{Fingerprint, fingerprint_file, match_mutants};
+use mutrends_ingest::fingerprint::{Fingerprint, fingerprint_file};
+use mutrends_ingest::matching::{Mutants, Source, match_files};
 use mutrends_ingest::report::{FileResult, Mutant, Report};
 
 fn main() -> ExitCode {
@@ -52,7 +53,7 @@ fn main() -> ExitCode {
         }
         let (old, new) = (old.unwrap(), new.unwrap());
 
-        let matches = match_mutants(&old_fp, &new_fp);
+        let matches = matches(path, (old, &old_fp), (new, &new_fp));
         let mut taken = vec![false; old_fp.len()];
         for (j, matched) in matches.iter().enumerate() {
             match *matched {
@@ -69,7 +70,7 @@ fn main() -> ExitCode {
         }
         totals.removed += taken.iter().filter(|&&t| !t).count();
 
-        // How often would following the `id` alone disagree with `match_mutants`?
+        // How often would following the `id` alone disagree with the matches?
         let old_by_id: HashMap<_, _> = old_fp.iter().enumerate().map(|(i, f)| (f.id, i)).collect();
         for (j, f) in new_fp.iter().enumerate() {
             if old_by_id.get(&f.id).copied() != matches[j] && old_by_id.contains_key(&f.id) {
@@ -107,6 +108,28 @@ fn main() -> ExitCode {
         println!("{miss}");
     }
     ExitCode::SUCCESS
+}
+
+/// For each mutant of the new file, the position of its partner in the old one.
+fn matches(
+    path: &str,
+    old: (&FileResult, &[Fingerprint]),
+    new: (&FileResult, &[Fingerprint]),
+) -> Vec<Option<usize>> {
+    let sources = [old, new].map(|(file, _)| Source::new(&file.source));
+    let mutants = |source, fingerprints| {
+        let mutants = Mutants {
+            source,
+            fingerprints,
+        };
+        BTreeMap::from([(path, mutants)])
+    };
+    let (before, after) = (mutants(&sources[0], old.1), mutants(&sources[1], new.1));
+    let found = match_files(&before, &after, None).remove(path);
+    let found = found.expect("the partners of each file after").into_iter();
+    found
+        .map(|partner| partner.map(|partner| partner.position))
+        .collect()
 }
 
 fn read_report(path: &str) -> Report {

@@ -4,7 +4,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use mutrends_ingest::git::{GitContext, GitError};
+use mutrends_ingest::git::{Changes, Commits, GitContext, GitError};
 use tempfile::TempDir;
 
 /// Runs `git` in `dir` with a fixed identity and no user or system config.
@@ -291,4 +291,114 @@ fn a_directory_outside_any_repository_is_an_error() {
         matches!(err, Err(GitError::NotARepository { .. })),
         "{err:?}"
     );
+}
+
+fn commits(dir: &Path) -> Commits {
+    Commits::open(dir).unwrap()
+}
+
+/// Commits everything in `dir` and returns the commit.
+fn commit_all(dir: &Path) -> String {
+    git(dir, &["add", "-A"]);
+    git(dir, &["commit", "-q", "-m", "change"]);
+    git(dir, &["rev-parse", "HEAD"])
+}
+
+fn files(list: &[&str]) -> Vec<String> {
+    list.iter().map(|path| path.to_string()).collect()
+}
+
+#[test]
+fn gives_the_parents_of_commits() {
+    let dir = repo();
+    let first = git(dir.path(), &["rev-parse", "HEAD"]);
+    git(dir.path(), &["checkout", "-q", "-b", "side"]);
+    fs::write(dir.path().join("side.txt"), "s\n").unwrap();
+    let side = commit_all(dir.path());
+    git(dir.path(), &["checkout", "-q", "main"]);
+    fs::write(dir.path().join("main.txt"), "m\n").unwrap();
+    let main = commit_all(dir.path());
+    git(
+        dir.path(),
+        &["merge", "-q", "--no-ff", "-m", "merge", "side"],
+    );
+    let merge = git(dir.path(), &["rev-parse", "HEAD"]);
+
+    let commits = commits(&dir.path().join("src"));
+
+    assert_eq!(commits.root(), Some(&*dir.path().canonicalize().unwrap()));
+    assert_eq!(commits.parents(&first).unwrap(), Some(Vec::new()));
+    assert_eq!(commits.parents(&side).unwrap(), Some(vec![first]));
+    assert_eq!(commits.parents(&merge).unwrap(), Some(vec![main, side]));
+}
+
+#[test]
+fn a_commit_the_repository_does_not_have_is_unknown() {
+    let dir = repo();
+    let head = git(dir.path(), &["rev-parse", "HEAD"]);
+    let tree = git(dir.path(), &["rev-parse", "HEAD^{tree}"]);
+    let commits = commits(dir.path());
+
+    for missing in [&"1".repeat(40), &tree, "HEAD", ""] {
+        assert_eq!(commits.parents(missing).unwrap(), None, "{missing:?}");
+        assert_eq!(commits.changes(&head, missing).unwrap(), None);
+        assert_eq!(commits.changes(missing, &head).unwrap(), None);
+    }
+}
+
+#[test]
+fn a_shallow_clone_does_not_have_the_older_commits() {
+    let dir = repo();
+    let first = git(dir.path(), &["rev-parse", "HEAD"]);
+    fs::write(dir.path().join("a.txt"), "changed\n").unwrap();
+    let second = commit_all(dir.path());
+    let clone = TempDir::new().unwrap();
+    let url = format!("file://{}", dir.path().display());
+    git(clone.path(), &["clone", "-q", "--depth", "1", &url, "."]);
+
+    let commits = commits(clone.path());
+
+    assert_eq!(commits.parents(&second).unwrap(), Some(vec![first.clone()]));
+    assert_eq!(commits.parents(&first).unwrap(), None);
+    assert_eq!(commits.changes(&first, &second).unwrap(), None);
+}
+
+#[test]
+fn lists_the_changed_files_and_a_renamed_one_as_deleted_and_added() {
+    let dir = repo();
+    let first = git(dir.path(), &["rev-parse", "HEAD"]);
+    fs::create_dir(dir.path().join("lib")).unwrap();
+    fs::rename(dir.path().join("src/b.txt"), dir.path().join("lib/c.txt")).unwrap();
+    fs::write(dir.path().join("a.txt"), "changed\n").unwrap();
+    let second = commit_all(dir.path());
+    let commits = commits(dir.path());
+
+    let changes = commits.changes(&first, &second).unwrap();
+
+    assert_eq!(
+        changes,
+        Some(Changes {
+            added: files(&["lib/c.txt"]),
+            deleted: files(&["src/b.txt"]),
+            modified: files(&["a.txt"]),
+        })
+    );
+    assert_eq!(
+        commits.changes(&second, &second).unwrap(),
+        Some(Changes::default())
+    );
+}
+
+#[test]
+fn a_bare_repository_has_commits_but_no_root() {
+    let dir = repo();
+    let head = git(dir.path(), &["rev-parse", "HEAD"]);
+    let bare = TempDir::new().unwrap();
+    let url = dir.path().to_str().unwrap();
+    git(bare.path(), &["clone", "-q", "--bare", url, "."]);
+
+    let commits = commits(bare.path());
+
+    assert_eq!(commits.root(), None);
+    assert_eq!(commits.parents(&head).unwrap(), Some(Vec::new()));
 }

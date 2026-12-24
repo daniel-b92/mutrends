@@ -34,6 +34,12 @@
 //! - Submodules are checked as configured (`submodule.<name>.ignore`), like `git status` does.
 //! - Bare repositories and repositories without a commit are errors: such a run belongs to no
 //!   commit.
+//!
+//! # Reading the history
+//!
+//! [`Commits`] gives the parents of a commit and the files that differ between two commits, for
+//! the rebuild of the database. Unlike a run's state, both may be unknown: a shallow clone or
+//! garbage collection removes commits.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -79,20 +85,7 @@ impl GitContext {
             dir: dir.to_path_buf(),
             reason: e.to_string(),
         })?;
-        let workdir = repo
-            .workdir()
-            .ok_or_else(|| GitError::Bare(repo.git_dir().to_path_buf()))?;
-        // `workdir()` is spelled as discovery found it: relative to the current directory when
-        // `dir` is relative (`../..`, or even empty at the top), and through any symlink in `dir`.
-        let workdir = if workdir.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            workdir
-        };
-        let root = gix::path::realpath(workdir).map_err(|e| GitError::Read {
-            root: workdir.to_path_buf(),
-            reason: e.to_string(),
-        })?;
+        let root = root(&repo)?.ok_or_else(|| GitError::Bare(repo.git_dir().to_path_buf()))?;
         let read = |e: &dyn std::fmt::Display| GitError::Read {
             root: root.clone(),
             reason: e.to_string(),
@@ -119,6 +112,158 @@ impl GitContext {
             dirty: !changed.is_empty(),
             changed,
         })
+    }
+}
+
+/// The top directory of the work tree of `repo`, absolute and with symlinks resolved. `None`
+/// for a bare repository.
+fn root(repo: &gix::Repository) -> Result<Option<PathBuf>, GitError> {
+    let Some(workdir) = repo.workdir() else {
+        return Ok(None);
+    };
+    // `workdir()` is spelled as discovery found it: relative to the current directory when the
+    // directory it started in is relative (`../..`, or even empty at the top), and through any
+    // symlink in it.
+    let workdir = if workdir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        workdir
+    };
+    gix::path::realpath(workdir)
+        .map(Some)
+        .map_err(|e| GitError::Read {
+            root: workdir.to_path_buf(),
+            reason: e.to_string(),
+        })
+}
+
+/// The files that differ between two commits, sorted and relative to the top of the work tree.
+///
+/// Renames are not detected: a renamed file is listed as deleted and as added. Submodules are
+/// not listed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Changes {
+    pub added: Vec<String>,
+    pub deleted: Vec<String>,
+    pub modified: Vec<String>,
+}
+
+/// The commits of a repository.
+pub struct Commits {
+    repo: gix::Repository,
+    root: Option<PathBuf>,
+}
+
+impl Commits {
+    /// Opens the repository that contains `dir`.
+    pub fn open(dir: &Path) -> Result<Self, GitError> {
+        let repo = gix::discover(dir).map_err(|e| GitError::NotARepository {
+            dir: dir.to_path_buf(),
+            reason: e.to_string(),
+        })?;
+        let root = root(&repo)?;
+        Ok(Self { repo, root })
+    }
+
+    /// The top directory of the work tree, absolute and with symlinks resolved. `None` for a
+    /// bare repository.
+    pub fn root(&self) -> Option<&Path> {
+        self.root.as_deref()
+    }
+
+    /// The parents of the commit with the full id `commit`, in order. `None` if the repository
+    /// doesn't have the commit.
+    pub fn parents(&self, commit: &str) -> Result<Option<Vec<String>>, GitError> {
+        let commit = self.commit(commit)?;
+        Ok(commit.map(|commit| commit.parent_ids().map(|id| id.to_string()).collect()))
+    }
+
+    /// The files that differ between the commits `from` and `to`, given as full ids. `None` if
+    /// the repository doesn't have one of them or its tree.
+    pub fn changes(&self, from: &str, to: &str) -> Result<Option<Changes>, GitError> {
+        let (Some(from), Some(to)) = (self.tree(from)?, self.tree(to)?) else {
+            return Ok(None);
+        };
+        let diff = self
+            .repo
+            .diff_tree_to_tree(&from, &to, gix::diff::Options::default())
+            .map_err(|e| self.read_error(&e))?;
+
+        use gix::object::tree::diff::ChangeDetached as Change;
+        let mut changes = Changes::default();
+        let add = |list: &mut Vec<String>, mode: gix::objs::tree::EntryMode, path: &[u8]| {
+            // Directories are listed too, along with their files.
+            if mode.is_blob_or_symlink() {
+                list.push(String::from_utf8_lossy(path).into_owned());
+            }
+        };
+        for change in &diff {
+            match change {
+                Change::Addition {
+                    location,
+                    entry_mode,
+                    ..
+                } => add(&mut changes.added, *entry_mode, location),
+                Change::Deletion {
+                    location,
+                    entry_mode,
+                    ..
+                } => add(&mut changes.deleted, *entry_mode, location),
+                Change::Modification {
+                    location,
+                    entry_mode,
+                    ..
+                } => add(&mut changes.modified, *entry_mode, location),
+                // Only with rename tracking, which is off.
+                Change::Rewrite {
+                    source_location,
+                    source_entry_mode,
+                    location,
+                    entry_mode,
+                    ..
+                } => {
+                    add(&mut changes.deleted, *source_entry_mode, source_location);
+                    add(&mut changes.added, *entry_mode, location);
+                }
+            }
+        }
+        changes.added.sort();
+        changes.deleted.sort();
+        changes.modified.sort();
+        Ok(Some(changes))
+    }
+
+    fn commit(&self, id: &str) -> Result<Option<gix::Commit<'_>>, GitError> {
+        let Ok(id) = gix::ObjectId::from_hex(id.as_bytes()) else {
+            return Ok(None);
+        };
+        let object = self
+            .repo
+            .try_find_object(id)
+            .map_err(|e| self.read_error(&e))?;
+        Ok(object.and_then(|object| object.try_into_commit().ok()))
+    }
+
+    fn tree(&self, commit: &str) -> Result<Option<gix::Tree<'_>>, GitError> {
+        let Some(commit) = self.commit(commit)? else {
+            return Ok(None);
+        };
+        let id = commit.tree_id().map_err(|e| self.read_error(&e))?;
+        let object = self
+            .repo
+            .try_find_object(id.detach())
+            .map_err(|e| self.read_error(&e))?;
+        Ok(object.and_then(|object| object.try_into_tree().ok()))
+    }
+
+    fn read_error(&self, error: &dyn std::fmt::Display) -> GitError {
+        GitError::Read {
+            root: self
+                .root
+                .clone()
+                .unwrap_or_else(|| self.repo.git_dir().to_path_buf()),
+            reason: error.to_string(),
+        }
     }
 }
 

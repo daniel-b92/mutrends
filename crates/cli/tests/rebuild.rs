@@ -1,0 +1,181 @@
+//! `mutrends rebuild`, run as a process in real repositories.
+
+mod common;
+
+use std::fs;
+
+use common::*;
+use rusqlite::Connection;
+use tempfile::TempDir;
+
+#[test]
+fn rebuilds_the_database_from_the_runs_of_several_commits() {
+    let repo = Repo::new(&["src/a.js"]);
+    succeeded(&repo.ingest(&bytes(&report(&["src/a.js"])), &[]));
+    // A commit without a run, which the history passes over.
+    write(repo.path(), "README.md", "read me\n");
+    commit_all(repo.path());
+    write(repo.path(), "README.md", "read me again\n");
+    commit_all(repo.path());
+    // On another branch, so that only the repository leads back to the first run.
+    git(repo.path(), &["checkout", "-q", "-b", "side"]);
+    succeeded(&repo.ingest(&bytes(&report(&["src/a.js"])), &["--again"]));
+
+    let out = repo.mutrends("src", &["rebuild"]);
+
+    assert_eq!(
+        succeeded(&out),
+        "Rebuilt .mutrends/history.db from 2 runs of 2 commits\n  \
+         history:  1 run\n  \
+         mutants:  1\n  \
+         results:  2, 1 of them of a mutant seen before\n"
+    );
+    let db = Connection::open(repo.path().join(".mutrends/history.db")).unwrap();
+    let base: i64 = db
+        .query_row("SELECT base_run_id FROM runs WHERE id = 2", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(base, 1);
+    // The database stays out of git.
+    assert_eq!(git(repo.path(), &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn keeps_the_database_out_of_git_if_the_archive_was_copied() {
+    let repo = Repo::new(&["src/a.js"]);
+    succeeded(&repo.ingest(&bytes(&report(&["src/a.js"])), &[]));
+    // Copying `.mutrends/archive/` to another work tree leaves this file behind.
+    fs::remove_file(repo.path().join(".mutrends/.gitignore")).unwrap();
+
+    succeeded(&repo.mutrends("", &["rebuild"]));
+
+    assert!(repo.path().join(".mutrends/history.db").exists());
+    assert_eq!(git(repo.path(), &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn a_damaged_repository_does_not_stop_the_rebuild() {
+    let repo = Repo::new(&["src/a.js"]);
+    succeeded(&repo.ingest(&bytes(&report(&["src/a.js"])), &[]));
+    let tree = git(repo.path(), &["rev-parse", "HEAD:src"]);
+    write(repo.path(), "src/notes.txt", "note\n");
+    commit_all(repo.path());
+    succeeded(&repo.ingest(&bytes(&report(&["src/a.js"])), &["--again"]));
+    // The commits and their top directories are still there, but they can't be compared.
+    let object = format!(".git/objects/{}/{}", &tree[..2], &tree[2..]);
+    fs::remove_file(repo.path().join(object)).unwrap();
+
+    let out = succeeded(&repo.mutrends("", &["rebuild"]));
+
+    assert!(out.contains("results:  2, 1 of them"), "{out}");
+}
+
+#[test]
+fn a_commit_that_cannot_be_read_does_not_stop_the_rebuild() {
+    let repo = Repo::new(&["src/a.js"]);
+    succeeded(&repo.ingest(&bytes(&report(&["src/a.js"])), &[]));
+    write(repo.path(), "README.md", "read me\n");
+    let between = commit_all(repo.path());
+    write(repo.path(), "README.md", "read me again\n");
+    commit_all(repo.path());
+    succeeded(&repo.ingest(&bytes(&report(&["src/a.js"])), &["--again"]));
+    assert_eq!(rebuild_warnings(&repo), "");
+    // What a power failure can leave. Git makes its objects read-only, so it is replaced.
+    let object = format!(".git/objects/{}/{}", &between[..2], &between[2..]);
+    let object = repo.path().join(object);
+    fs::remove_file(&object).unwrap();
+    fs::write(&object, "").unwrap();
+
+    let warnings = rebuild_warnings(&repo);
+
+    assert!(
+        warnings.starts_with("warning: 1 commit could not be read from the repository"),
+        "{warnings}"
+    );
+    assert!(warnings.contains(&between), "{warnings}");
+    assert_eq!(warnings.lines().count(), 1, "{warnings}");
+}
+
+/// What a rebuild that succeeds prints to stderr. It must find the one mutant of two runs again.
+#[track_caller]
+fn rebuild_warnings(repo: &Repo) -> String {
+    let out = repo.mutrends("", &["rebuild"]);
+    let summary = succeeded(&out);
+    assert!(summary.contains("results:  2, 1 of them"), "{summary}");
+    String::from_utf8(out.stderr).unwrap()
+}
+
+#[test]
+fn names_ephemeral_runs_and_skipped_files() {
+    let repo = Repo::new(&["a.vue", "b.vue", "c.vue", "d.vue", "e.js"]);
+    let files = ["a.vue", "b.vue", "c.vue", "d.vue", "e.js"];
+    write(repo.path(), "e.js", &format!("{SOURCE}\n"));
+    let mut report = report(&files);
+    report["files"]["e.js"]["source"] = format!("{SOURCE}\n").into();
+    succeeded(&repo.ingest(&bytes(&report), &[]));
+
+    let out = repo.mutrends("", &["rebuild"]);
+
+    let out = succeeded(&out);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines[4], "  ephemeral: 1 run");
+    assert_eq!(lines[5], "Skipped files:");
+    assert!(
+        lines[6].starts_with("  a.vue in 1 run: unsupported file type"),
+        "{out}"
+    );
+    assert!(lines[8].starts_with("  c.vue in 1 run: "), "{out}");
+    assert_eq!(lines[9], "  and 1 more");
+    assert_eq!(lines.len(), 10);
+}
+
+#[test]
+fn warns_if_no_run_is_one_of_the_main_branch() {
+    let repo = Repo::new(&["src/a.js"]);
+    git(repo.path(), &["checkout", "-q", "-b", "trunk"]);
+    succeeded(&repo.ingest(&bytes(&report(&["src/a.js"])), &[]));
+
+    let out = repo.mutrends("", &["rebuild"]);
+
+    assert!(succeeded(&out).contains("history:  0 runs"));
+    let warning = String::from_utf8(out.stderr).unwrap();
+    assert!(warning.contains("branch main"), "{warning}");
+    assert!(warning.contains("--main-branch"), "{warning}");
+
+    let out = repo.mutrends("", &["rebuild", "--main-branch", "trunk"]);
+
+    assert!(succeeded(&out).contains("history:  1 run\n"));
+    assert_eq!(String::from_utf8(out.stderr).unwrap(), "");
+}
+
+#[test]
+fn an_archive_without_runs_is_an_error() {
+    let repo = Repo::new(&["src/a.js"]);
+
+    let out = repo.mutrends("", &["rebuild"]);
+
+    let error = failed(&out);
+    let archive = repo
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join(".mutrends/archive");
+    assert!(error.contains(archive.to_str().unwrap()), "{error}");
+    assert!(!repo.path().join(".mutrends").exists());
+}
+
+#[test]
+fn outside_a_repository_is_an_error() {
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("a.js"), SOURCE).unwrap();
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_mutrends"))
+        .arg("rebuild")
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+
+    let error = failed(&out);
+    assert!(error.contains("no git repository"), "{error}");
+}

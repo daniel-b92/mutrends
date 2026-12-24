@@ -1,3 +1,600 @@
-//! SQLite cache: schema, queries and the rebuild from the archive.
+//! SQLite cache: the schema and the rebuild from the archive.
 //!
-//! The database is derived data and can be deleted at any time.
+//! The database is derived data and can be deleted at any time. [`rebuild`] creates it from the
+//! archive alone, the repository only makes the histories more precise. `schema.sql` describes
+//! the tables. Its `PRAGMA user_version` is [`DB_VERSION`].
+//!
+//! # How mutants keep their identity
+//!
+//! **The history** consists of the full and incremental runs of clean commits on the main branch.
+//! The other runs (of pull requests and other branches, `diff` runs, ephemeral ones) are compared
+//! with it, and nothing continues from them. Like that, which mutant is which on `main` only
+//! depends on the runs of `main`.
+//!
+//! **Which run a run is compared with (its base).** The base is always a run in the history. For
+//! a commit with several of them, each continues the one recorded before it, and the runs outside
+//! the history use the last one. Else it is the last run in the history of the nearest earlier
+//! commit that has one: the first parent, or what leads there from it, before the other parents.
+//! Parents come from the repository, or from the commit's runs in the history if the repository
+//! doesn't have it or can't read it ([`Summary::unreadable`] names those). What another run
+//! recorded only counts for its own base. If no earlier commit has such a run, it is the last run
+//! in the history that was recorded earlier and doesn't continue this one itself. Runs are
+//! processed after their base, and otherwise in the order they were recorded.
+//!
+//! **Against the base**, mutants are paired file by file: those on unchanged lines first, then the
+//! others by the code around them (see [`mutrends_ingest::matching`]). A run keeps the files of its
+//! base that its report doesn't have.
+//!
+//! **Mutants the base doesn't know** are looked up in the last run in the history that had the file
+//! with the same source. That finds them again after a revert. The rest are new.
+//!
+//! # Guarantees
+//!
+//! - The same archive, repository and main branch give the same rows.
+//! - Every mutant of every report is in `results`, or counted in `skipped_files`.
+//! - No run has a mutant twice.
+//! - Runs outside the history don't change which mutants of the history are the same.
+//! - Between a run and its base, a mutant on an unchanged line keeps its history, under the
+//!   conditions that [`mutrends_ingest::matching`] lists.
+//! - A rebuild that fails or is interrupted leaves the old database as it was. The one exception:
+//!   if SQLite left files next to it, such as after a crash of a tool that wrote to it, a rebuild
+//!   that is stopped while it replaces the database can leave none. Those files would damage the
+//!   new one.
+//!
+//! A run that is damaged or can't be read stops the rebuild: a history with a silent gap would be
+//! worse. So do runs whose commits are their own ancestors, according to their parents. A single
+//! source file that can't be fingerprinted is skipped.
+//!
+//! # Known limitations
+//!
+//! What the history covers:
+//!
+//! - The history of a mutant that a pull request adds starts when `main` has it. Until then, each
+//!   run of the pull request has it as another new mutant, and nothing connects those with each
+//!   other or with the one on `main`.
+//! - The history needs runs on the main branch, with its name recorded, and the name has to be
+//!   given if it isn't `main`. A run without a branch, such as one on a detached `HEAD`, is not
+//!   part of it. Without any run in the history, every result is a new mutant
+//!   ([`Summary::in_history`]).
+//! - Only the name of the branch says whether a run is on the main branch. CI runs of a pull
+//!   request are recorded for its source branch, so those of one from `main` into another branch,
+//!   such as `release`, count as runs on `main`, also if they tested the merge of the two. Mutants
+//!   on `main` can then get their history from code that only the other branch has. Ingest such
+//!   runs with another `--branch`.
+//! - A merge continues its first parent, however far back that one's last run is. If a local commit
+//!   is merged with a newer `main` (`git pull`) and pushed, or a pull request merges `main`, the
+//!   first parent leads past the newer runs of `main`. A mutant that those added counts as new,
+//!   although its line didn't change, unless a run in the history had the file with the same
+//!   source.
+//! - A run on `main` that is limited to some files or lines but ingested without `--mode diff`
+//!   counts as full. The mutants it leaves out in its files lose their history if they come back.
+//! - `results` has every status as reported, including those an incremental run reused. Don't use
+//!   it to find regressions or flaky mutants until the two are told apart (task 10 of the
+//!   roadmap).
+//! - Ingesting a run doesn't update the database. Rebuild it again.
+//!
+//! Which mutant is which:
+//!
+//! - A pull request is compared with `main` in one step, and so is its squash commit. If it changes
+//!   the same code several times, that is harder to follow than push by push would be.
+//! - Mutants on changed lines are paired by the code around them, which can be ambiguous. If a
+//!   function has identical mutants, or one is deleted and a similar one is added, a history can go
+//!   to the wrong one. The limitations of [`mutrends_ingest::fingerprint`] list the cases.
+//! - The limitations of [`mutrends_ingest::matching`] apply. A line that a deleted function and a
+//!   new one have in common passes its history on, and a renamed file or code that moves to another
+//!   file loses it.
+//! - A partial report doesn't say whether a mutant on a changed line that it leaves out is still
+//!   there. So a new mutant in a `diff` run can pass for an identical one of its function that was
+//!   not tested, or for one of a function the report leaves out. This only affects the results of
+//!   that run.
+//! - If a revert brings back the exact source of a file, its mutants are those of the last
+//!   processed run in the history with that source. If the file had it more than once, identical
+//!   mutants can get each other's history.
+
+mod history;
+mod lineage;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs;
+#[cfg(unix)]
+use std::fs::File;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use mutrends_archive::{Archive, ArchiveError, Mode, Origin, RunId, RunMetadata};
+use mutrends_ingest::git::Commits;
+use mutrends_ingest::report::{MutantStatus, Report, ReportError};
+use rusqlite::{Connection, Transaction, params};
+
+use crate::history::{History, Placed};
+use crate::lineage::{Cycle, Lineage, Node, lineage};
+
+/// The version of the database. Raise it whenever the schema, the matching or the fingerprints
+/// change, so that readers can ask for a rebuild.
+pub const DB_VERSION: u32 = 1;
+
+// New fingerprints give other mutants: raise `DB_VERSION` along with them.
+const _: () = assert!(mutrends_ingest::fingerprint::VERSION == 1);
+
+const SCHEMA: &str = include_str!("schema.sql");
+
+/// Why the database could not be rebuilt. The old one is left as it was.
+#[derive(Debug, thiserror::Error)]
+pub enum RebuildError {
+    #[error("no runs in {}: add one with `mutrends ingest`", dir.display())]
+    NoRuns { dir: PathBuf },
+    #[error(transparent)]
+    Archive(#[from] ArchiveError),
+    #[error("{}: {source}", path.display())]
+    Report { path: PathBuf, source: ReportError },
+    /// The runs whose commits would be their own ancestors.
+    #[error(
+        "these runs continue each other in a circle, so the parents of their commits are \
+         damaged, in the runs or in the repository: {}",
+        list(runs)
+    )]
+    Cycle { runs: Vec<PathBuf> },
+    #[error("writing {} failed: {source}", path.display())]
+    Database {
+        path: PathBuf,
+        source: rusqlite::Error,
+    },
+    #[error("writing {} failed: {source}", path.display())]
+    Io { path: PathBuf, source: io::Error },
+    #[error("writing {} failed: its references are inconsistent", path.display())]
+    Inconsistent { path: PathBuf },
+}
+
+fn list(paths: &[PathBuf]) -> String {
+    let paths: Vec<_> = paths.iter().map(|p| p.display().to_string()).collect();
+    paths.join(", ")
+}
+
+/// What a rebuild put into the database.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Summary {
+    pub runs: usize,
+    pub commits: usize,
+    /// How many of the runs are the history. If there are none, nothing connects the runs.
+    pub in_history: usize,
+    /// How many of the runs are ephemeral.
+    pub ephemeral: usize,
+    pub mutants: usize,
+    pub results: usize,
+    /// The files that runs have but the database doesn't, by path.
+    pub skipped: Vec<Skipped>,
+    /// The commits whose parents were needed but that the repository can't read, by id. The
+    /// histories can be less precise there.
+    pub unreadable: Vec<Unreadable>,
+}
+
+impl Summary {
+    /// The results of a mutant that an earlier result has.
+    pub fn seen_before(&self) -> usize {
+        self.results - self.mutants
+    }
+}
+
+/// A file that was skipped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Skipped {
+    pub path: String,
+    /// In how many runs.
+    pub runs: usize,
+    /// Why, in the first of those runs.
+    pub reason: String,
+}
+
+/// A commit that the repository has but can't read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unreadable {
+    pub commit: String,
+    pub reason: String,
+}
+
+/// Creates the database at `db` from the runs in `archive`, replacing the one that is there.
+///
+/// `main` is the branch whose full runs are the history, see the module docs.
+///
+/// `commits` is the repository of the runs. Without it, or for commits it doesn't have or can't
+/// read, the runs' own records of their parents are used, which skip no commits without a run.
+///
+/// For the archive of a work tree, it also calls [`Archive::keep_out_of_git`], since the database
+/// is usually next to it.
+pub fn rebuild(
+    archive: &Archive,
+    commits: Option<&Commits>,
+    main: &str,
+    db: &Path,
+) -> Result<Summary, RebuildError> {
+    let ids = archive.runs()?;
+    if ids.is_empty() {
+        return Err(RebuildError::NoRuns {
+            dir: archive.dir().to_path_buf(),
+        });
+    }
+    let runs = ids
+        .iter()
+        .map(|id| archive.metadata(id))
+        .collect::<Result<Vec<_>, _>>()?;
+    let nodes: Vec<Node> = runs
+        .iter()
+        .map(|run| Node {
+            commit: &run.commit,
+            parents: &run.parents,
+            in_history: in_history(run, main),
+        })
+        .collect();
+    // By commit, since the lineage can ask for one twice.
+    let mut unreadable = BTreeMap::new();
+    let lineage = lineage(&nodes, |commit| {
+        commits?.parents(commit).unwrap_or_else(|error| {
+            unreadable.insert(commit.to_string(), error.to_string());
+            None
+        })
+    })
+    .map_err(|Cycle(runs)| RebuildError::Cycle {
+        runs: runs.iter().map(|&run| archive.path(&ids[run])).collect(),
+    })?;
+
+    // The new database is written next to the old one and then takes its name, so that nothing
+    // ever writes to the old one.
+    let dir = match db.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    let io = |source| RebuildError::Io {
+        path: db.to_path_buf(),
+        source,
+    };
+    let database = |source| RebuildError::Database {
+        path: db.to_path_buf(),
+        source,
+    };
+    archive.keep_out_of_git()?;
+    fs::create_dir_all(dir).map_err(io)?;
+    let temp = temp_file(dir).map_err(io)?;
+
+    let mut connection = Connection::open(temp.path()).map_err(database)?;
+    // The file is thrown away if anything fails, and synced once it is complete.
+    connection
+        .execute_batch("PRAGMA journal_mode = OFF; PRAGMA synchronous = OFF;")
+        .map_err(database)?;
+    let transaction = connection.transaction().map_err(database)?;
+    transaction.execute_batch(SCHEMA).map_err(database)?;
+    transaction
+        .pragma_update(None, "user_version", DB_VERSION)
+        .map_err(database)?;
+    let mut writer = Writer::new(&transaction);
+    fill(&mut writer, archive, commits, main, &ids, &runs, &lineage).map_err(
+        |error| match error {
+            FillError::Database(source) => database(source),
+            FillError::Rebuild(error) => *error,
+        },
+    )?;
+    let summary = Summary {
+        unreadable: unreadable
+            .into_iter()
+            .map(|(commit, reason)| Unreadable { commit, reason })
+            .collect(),
+        ..writer.into_summary()
+    };
+    let inconsistent = transaction
+        .prepare("PRAGMA foreign_key_check")
+        .and_then(|mut check| check.exists([]))
+        .map_err(database)?;
+    if inconsistent {
+        return Err(RebuildError::Inconsistent {
+            path: db.to_path_buf(),
+        });
+    }
+    transaction.commit().map_err(database)?;
+    connection.close().map_err(|(_, source)| database(source))?;
+
+    temp.as_file().sync_all().map_err(io)?;
+    remove_side_files(db).map_err(io)?;
+    temp.persist(db).map_err(|e| io(e.error))?;
+    // Makes the new name survive a power failure. The database is in place even if this fails.
+    #[cfg(unix)]
+    let _ = File::open(dir).and_then(|dir| dir.sync_all());
+    Ok(summary)
+}
+
+/// Whether later runs continue this one. The others are only compared with the history.
+fn in_history(run: &RunMetadata, main: &str) -> bool {
+    let has_all_mutants = match run.mode {
+        Mode::Full | Mode::Incremental => true,
+        Mode::Diff => false,
+    };
+    has_all_mutants && !run.is_ephemeral() && run.branch.as_deref() == Some(main)
+}
+
+/// Removes the files that SQLite left next to the old database, if there are any: it would apply
+/// them to the new one. The old database goes first, since it can be damaged without them.
+fn remove_side_files(db: &Path) -> io::Result<()> {
+    let mut left = Vec::new();
+    for suffix in ["-journal", "-wal", "-shm"] {
+        let mut path = db.as_os_str().to_owned();
+        path.push(suffix);
+        let path = PathBuf::from(path);
+        if path.try_exists()? {
+            left.push(path);
+        }
+    }
+    if left.is_empty() {
+        return Ok(());
+    }
+    for path in std::iter::once(db).chain(left.iter().map(PathBuf::as_path)) {
+        match fs::remove_file(path) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Places every run of the archive in the history and writes it.
+fn fill(
+    writer: &mut Writer,
+    archive: &Archive,
+    commits: Option<&Commits>,
+    main: &str,
+    ids: &[RunId],
+    runs: &[RunMetadata],
+    lineage: &Lineage,
+) -> Result<(), FillError> {
+    let mut history = History::new(&lineage.base);
+    for &i in &lineage.order {
+        let base = lineage.base[i];
+        // Only one report at a time is in memory.
+        let run = archive.read(&ids[i])?;
+        let report = Report::from_json(&run.report).map_err(|source| RebuildError::Report {
+            path: archive.path(&ids[i]),
+            source,
+        })?;
+        let changes = match (commits, base) {
+            // The histories don't need the changes, so a damaged or partial clone that can't
+            // compare the commits is like one that doesn't have them.
+            (Some(commits), Some(base)) => commits
+                .changes(&runs[base].commit, &runs[i].commit)
+                .unwrap_or(None),
+            _ => None,
+        };
+        let in_history = in_history(&run.metadata, main);
+        let placed = history.add(i, in_history, base, &run.metadata, report, changes.as_ref());
+        writer.write(i, &ids[i], in_history, base, &run.metadata, placed)?;
+    }
+    Ok(())
+}
+
+enum FillError {
+    Database(rusqlite::Error),
+    Rebuild(Box<RebuildError>),
+}
+
+impl From<rusqlite::Error> for FillError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Database(error)
+    }
+}
+
+impl From<RebuildError> for FillError {
+    fn from(error: RebuildError) -> Self {
+        Self::Rebuild(Box::new(error))
+    }
+}
+
+impl From<ArchiveError> for FillError {
+    fn from(error: ArchiveError) -> Self {
+        RebuildError::from(error).into()
+    }
+}
+
+/// Writes the runs, and counts what it writes.
+struct Writer<'a> {
+    transaction: &'a Transaction<'a>,
+    commits: HashMap<String, i64>,
+    files: HashMap<String, i64>,
+    summary: Summary,
+    /// The runs that skipped each path, and why the first did.
+    skipped: BTreeMap<String, (BTreeSet<usize>, String)>,
+}
+
+impl<'a> Writer<'a> {
+    fn new(transaction: &'a Transaction<'a>) -> Self {
+        Self {
+            transaction,
+            commits: HashMap::new(),
+            files: HashMap::new(),
+            summary: Summary::default(),
+            skipped: BTreeMap::new(),
+        }
+    }
+
+    /// Writes the run at position `run` of the archive, which continues `base`.
+    fn write(
+        &mut self,
+        run: usize,
+        id: &RunId,
+        in_history: bool,
+        base: Option<usize>,
+        metadata: &RunMetadata,
+        placed: Placed,
+    ) -> rusqlite::Result<()> {
+        let commit = self.commit(metadata)?;
+        let run_id = row(run);
+        self.summary.runs += 1;
+        self.summary.in_history += usize::from(in_history);
+        self.summary.ephemeral += usize::from(metadata.is_ephemeral());
+        self.transaction
+            .prepare_cached(
+                "INSERT INTO runs (id, archive_id, commit_id, base_run_id, recorded_at_ms,
+                   started_at_ms, duration_ms, branch, ephemeral, in_history, engine, engine_version,
+                   mode, origin, run_dir)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            )?
+            .execute(params![
+                run_id,
+                id.as_str(),
+                commit,
+                base.map(row),
+                milliseconds(metadata.recorded_at_ms),
+                metadata.started_at_ms.map(milliseconds),
+                metadata.duration_ms.map(milliseconds),
+                metadata.branch,
+                metadata.is_ephemeral(),
+                in_history,
+                metadata.engine.name,
+                metadata.engine.version,
+                match metadata.mode {
+                    Mode::Full => "full",
+                    Mode::Diff => "diff",
+                    Mode::Incremental => "incremental",
+                },
+                match metadata.origin {
+                    Origin::Ci => "ci",
+                    Origin::Local => "local",
+                },
+                metadata.run_dir,
+            ])?;
+
+        let mut insert = self.transaction.prepare_cached(
+            "INSERT INTO mutants (id, first_run_id, fingerprint, mutator, replacement,
+               description)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )?;
+        for mutant in placed.new_mutants {
+            insert.execute(params![
+                row(self.summary.mutants),
+                run_id,
+                mutant.fingerprint.as_bytes(),
+                mutant.mutator,
+                mutant.replacement,
+                mutant.description,
+            ])?;
+            self.summary.mutants += 1;
+        }
+
+        let mut insert = self.transaction.prepare_cached(
+            "INSERT INTO results (run_id, mutant_id, file_id, status, start_line, start_column,
+               end_line, end_column)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        )?;
+        for file in placed.files {
+            let file_id = self.file(file.path)?;
+            for result in file.results {
+                let location = result.location;
+                insert.execute(params![
+                    run_id,
+                    row(result.mutant),
+                    file_id,
+                    status_name(result.status),
+                    location.start.line.get(),
+                    location.start.column.get(),
+                    location.end.line.get(),
+                    location.end.column.get(),
+                ])?;
+                self.summary.results += 1;
+            }
+        }
+
+        let mut insert = self.transaction.prepare_cached(
+            "INSERT INTO skipped_files (run_id, path, mutants, reason) VALUES (?1, ?2, ?3, ?4)",
+        )?;
+        for file in placed.skipped {
+            insert.execute(params![
+                run_id,
+                file.path,
+                i64::try_from(file.mutants).unwrap_or(i64::MAX),
+                file.reason,
+            ])?;
+            self.skipped
+                .entry(file.path)
+                .or_insert_with(|| (BTreeSet::new(), file.reason))
+                .0
+                .insert(run);
+        }
+        Ok(())
+    }
+
+    /// The row of the run's commit, which is added with its parents if it is new.
+    fn commit(&mut self, metadata: &RunMetadata) -> rusqlite::Result<i64> {
+        if let Some(&id) = self.commits.get(&metadata.commit) {
+            return Ok(id);
+        }
+        let id = row(self.commits.len());
+        self.transaction
+            .prepare_cached("INSERT INTO commits (id, sha) VALUES (?1, ?2)")?
+            .execute(params![id, metadata.commit])?;
+        let mut insert = self.transaction.prepare_cached(
+            "INSERT INTO commit_parents (commit_id, position, parent_sha) VALUES (?1, ?2, ?3)",
+        )?;
+        for (position, parent) in metadata.parents.iter().enumerate() {
+            insert.execute(params![id, row(position), parent])?;
+        }
+        self.commits.insert(metadata.commit.clone(), id);
+        Ok(id)
+    }
+
+    /// The row of the file at `path`, which is added if it is new.
+    fn file(&mut self, path: String) -> rusqlite::Result<i64> {
+        if let Some(&id) = self.files.get(&path) {
+            return Ok(id);
+        }
+        let id = row(self.files.len());
+        self.transaction
+            .prepare_cached("INSERT INTO files (id, path) VALUES (?1, ?2)")?
+            .execute(params![id, path])?;
+        self.files.insert(path, id);
+        Ok(id)
+    }
+
+    fn into_summary(self) -> Summary {
+        Summary {
+            commits: self.commits.len(),
+            skipped: self
+                .skipped
+                .into_iter()
+                .map(|(path, (runs, reason))| Skipped {
+                    path,
+                    runs: runs.len(),
+                    reason,
+                })
+                .collect(),
+            ..self.summary
+        }
+    }
+}
+
+/// The row id of the item at `position`: they start at 1.
+fn row(position: usize) -> i64 {
+    i64::try_from(position + 1).expect("fewer than 2^63 rows")
+}
+
+fn milliseconds(time: u64) -> i64 {
+    i64::try_from(time).unwrap_or(i64::MAX)
+}
+
+/// The status as the report names it.
+fn status_name(status: MutantStatus) -> &'static str {
+    match status {
+        MutantStatus::Killed => "Killed",
+        MutantStatus::Survived => "Survived",
+        MutantStatus::NoCoverage => "NoCoverage",
+        MutantStatus::CompileError => "CompileError",
+        MutantStatus::RuntimeError => "RuntimeError",
+        MutantStatus::Timeout => "Timeout",
+        MutantStatus::Ignored => "Ignored",
+        MutantStatus::Pending => "Pending",
+    }
+}
+
+/// A temporary file in `dir`, removed on drop.
+fn temp_file(dir: &Path) -> io::Result<tempfile::NamedTempFile> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".tmp-");
+    // Like any new file, limited by the umask. Temporary files are private by default.
+    #[cfg(unix)]
+    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666));
+    builder.tempfile_in(dir)
+}

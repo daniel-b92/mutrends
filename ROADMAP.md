@@ -214,12 +214,13 @@ archive nor SQLite.
     is a known limitation. `crates/ingest/tests/fingerprint_properties.rs` checks the
     guarantees with property tests. Run more cases with `PROPTEST_CASES=20000 cargo test
     --release -p mutrends-ingest --test fingerprint_properties`.
-  - History must follow `match_mutants`, not the `id`: an identical place inserted above shifts
+  - History must follow the matching, not the `id`: an identical place inserted above shifts
     the occurrence index, so a new mutant can get an old one's `id`.
-  - Limits, accepted for now. Task 5 measured how often they happen:
+  - Limits, accepted for now. Task 5 measured how often they happen. Since task 9, mutants on
+    unchanged lines are paired by a line diff first (`match_files`), so in the history, the limits
+    of `match_mutants` only affect mutants on changed lines:
     - After an identical place is inserted above a mutant, the new mutant gets the old one's
-      `id`. `match_mutants` pairs them correctly, so the history must follow the matches
-      (task 9).
+      `id`. The history follows the matches (task 9).
     - A mutant in a deleted function can pass its history to a new function's mutant if a
       function was deleted and one was added at the same commit.
     - Functions that differ only in name pair in source order.
@@ -233,12 +234,16 @@ archive nor SQLite.
     - The same goes for deleted code: if one of two identical mutants in a function is deleted
       and the code next to the other one changes, the one that stays can take over the deleted
       one's history. Found in task 5.
+    - A new function without mutants can mix up identical mutants outside functions: inserted
+      between two of them, it can give the second one the tokens around it that the first one
+      had. Found by the property tests.
     - Moved code loses its history if the code around it changed and the old function still
       exists.
     - In partial reports, the last matching step takes a function that the report leaves out
       for one that is gone.
     - Mutants without text are numbered among the report's mutants without text, so partial
-      reports can change their IDs.
+      reports can change their IDs. In reports of the same source, they are matched by offset
+      instead.
     - Renaming a file loses its mutants' history (see the known limitation below).
 - [x] **5. ID stability test:** run StrykerJS at 10–20 consecutive commits of a real repo
       and measure how many mutants are matched across commits
@@ -248,9 +253,9 @@ archive nor SQLite.
     command, since the fingerprints don't depend on a mutant's status.
   - The checkpoint is met. The three Dependabot commits match 100%. In files that keep their
     path, 97–100% of the mutants match from one commit to the next, and 92% from the first
-    commit to the last. None of the 8 misses outside the diff hunks is a fingerprint bug: 6 are
-    code rewritten in place, 2 come from a tie between identical mutants (see the limits of
-    task 4).
+    commit to the last. 2 mutants outside the diff hunks don't match, and that is no bug: they are
+    blocks whose first line stayed while their code was rewritten. (Before the line diff of
+    task 9, there were 8 others.)
   - Most of the lost history is code that moved into new files (#552, #556, #558), then file
     renames (#564). Over the whole range, 88.9% of all mutants keep their history. Task 13
     follows mutants across files.
@@ -305,11 +310,10 @@ archive nor SQLite.
     says so, else `full`, so a run limited to a diff needs `--mode diff`.
   - The git state is read at ingest, not when the engine ran. Wrapper mode (phase 2) closes
     this gap.
-- [ ] **9. SQLite schema and `mutrends rebuild`:** runs, commits, mutants (by fingerprint) and
+- [x] **9. SQLite schema and `mutrends rebuild`:** runs, commits, mutants (by fingerprint) and
       results per run, recreated entirely from the archive; print a short summary – *needs 4, 8*
-  - Key a mutant's history by its own identity, carried from commit to commit by
-    `match_mutants`, not by its `id`: the same `id` can belong to another mutant at the next
-    commit.
+  - Key a mutant's history by its own identity, carried from commit to commit by the matching,
+    not by its `id`: the same `id` can belong to another mutant at the next commit.
   - Keep matching the reports of two commits in one step that also gets the git diff between
     them, so that task 13 can change it without touching the rest. The matching is not part of
     the IDs, so changing it needs no new fingerprint `VERSION`: a rebuild applies it to the
@@ -320,18 +324,57 @@ archive nor SQLite.
     rejects: a file type without a grammar (such as `.vue`), or a mutant location outside the
     source. One such file must not stop the rebuild. Recommended: skip that file and name it in
     the summary.
+  - `rebuild` in `crates/store/src/lib.rs`, whose module docs list how identities are carried,
+    what is guaranteed and the limits. `lineage.rs` decides which run a run is compared with (that
+    of the nearest earlier commit in the history), `history.rs` gives each result a mutant, and the
+    matching step is `match_files` in `crates/ingest/src/matching.rs`.
+  - Scope, decided after several reviews: only full and incremental runs of clean commits on the
+    main branch (`--main-branch`) make up the history. Pull requests, `diff` runs and ephemeral
+    runs are compared with it, and nothing continues from them. Following mutants through the
+    pushes of a pull request, and finding them again after a squash or rebase, caused most of the
+    findings of those reviews.
+    - The price: the history of a mutant that a pull request adds starts at the merge. Decisions
+      made on it before that (phase 3, triage) need another way to reach `main`.
+    - It can be widened later without losing anything: the archive has all runs, and a rebuild
+      applies the new rules to all of them.
+  - Mutants on unchanged lines are paired by a line diff before `match_mutants` gets the others.
+    `crates/ingest/tests/fingerprint_properties.rs` checks that they keep their history.
+  - On the random histories of `crates/store/examples/simulation.rs` (447,191 results, with much
+    harsher edits than real ones), the smaller scope and the line diff together gave 19,958 fewer
+    results to a wrong mutant (35,915 before, 15,957 now), but lost 1,451 more (2,363 before).
+  - Checked on the 14 reports of task 5: 321,881 results, 296,011 of them of a mutant seen
+    before, and 25,870 mutants. It took 3 s and 56 MB of memory, and the database has 17 MB
+    (about 1.2 MB per run).
+  - Also checked with 10 `diff` runs on a side branch, which had the mutants on changed lines
+    (2,939 results). None went to another mutant than in the next full run (15 without the line
+    diff and the smaller scope), and 2 count as new although the full run knows them.
 
 **C: Handle partial runs**
 - [ ] **10. Run scope:** `--base <ref>` → changed files and line ranges; tell fresh results from
       reused ones – *needs 1, 8*
+  - The `results` table of task 9 has every status as reported. Until reused ones are told
+    apart, it must not be used to find regressions or flaky mutants.
 - [ ] **11. Current-state merge** for partial (diff/incremental) runs: last known status and last
       tested commit per mutant – *needs 9, 10*
+  - `diff` runs are compared with the history but are not part of it (task 9). The merge has to
+    take their results without letting them change which mutant is which.
+  - A new mutant in a `diff` report can still pass for an identical one on a changed line of its
+    function that the report leaves out, in the results of that run only (see the limits in
+    `crates/store/src/lib.rs`). The scope of task 10 could tell them apart.
 - [ ] **12. Retire mutants** whose code is gone or changed according to git – *needs 11*
+  - A retired mutant can come back: if a revert restores the exact source of a file, `rebuild`
+    finds its mutants again.
+  - It takes them from the last processed run in the history with that source (see the limits in
+    `crates/store/src/lib.rs`).
 
 **D: Follow mutants across files**
 - [ ] **13. Match across files:** pair the mutants left unmatched in files that were renamed,
       shrunk or deleted with those in files that are new or grew at the same commit –
       *needs 6, 9*
+  - `match_files` already gets all files of both commits and the changed files between them
+    (`Changes`, renames listed as deleted and added). `History` in `crates/store` still assumes
+    that a mutant stays at its path: also drop a moved mutant from the file at its old path, and
+    don't find it by its source while another path has it.
   - Renamed files: use git rename detection. In task 5, #564 renamed 20 files: 640 mutants
     only before, 782 only after.
   - Code moved into new files with other content, which git doesn't take for a rename: in
@@ -405,6 +448,8 @@ a small mapping layer – the ingest core is untouched.
 **Triage**
 - [ ] Persist decisions per fingerprint: *equivalent* / *won't fix* / *accepted*,
       so they survive across runs and refactors
+  - A mutant that a pull request adds gets its history at the merge (task 9), so a decision made
+    in the pull request has to be carried over to `main`.
 - [ ] Optional: LLM-suggested equivalence verdicts (suggestion only, human decides)
 
 **Shared history**

@@ -50,6 +50,9 @@
 //! have had nothing to do with it (a file the engine writes), and [`Stored::ephemeral_before`] names
 //! the ephemeral one.
 //!
+//! A stored run never changes, so a repeated ingest can't add a base or another mode to it.
+//! [`Archived::as_asked`] is false if it asked for one.
+//!
 //! [`Request::again`] stores a report that was stored before. That is needed if the engine did
 //! run again and wrote the very same report, e.g. an incremental run that had nothing to do.
 //!
@@ -147,7 +150,17 @@ pub enum Outcome {
     Stored(Box<Stored>),
     /// The archive already has this report for this commit, engine and run directory, as this run.
     /// Nothing was stored.
-    AlreadyArchived(RunId),
+    AlreadyArchived(Box<Archived>),
+}
+
+/// The run that already has the report.
+#[derive(Debug, Clone)]
+pub struct Archived {
+    pub id: RunId,
+    pub metadata: RunMetadata,
+    /// Whether it has the mode and the scope of the request, as far as that names them. If not, the
+    /// request was not met: a stored run doesn't change.
+    pub as_asked: bool,
 }
 
 /// The run that was added to the archive.
@@ -328,6 +341,18 @@ pub fn ingest(json: &[u8], request: &Request) -> Result<Outcome, IngestError> {
     }
     let dirty = context.dirty || !untracked.is_empty();
 
+    // Before the archive is searched: a base that can't be used is an error in any case.
+    let (base, scope) = match &request.base {
+        Some(name) => {
+            let base = git::base(&context.root, name, &context.commit, &mutated)?;
+            let sources = report.files.values().map(|file| file.source.as_str());
+            let files = mutated.iter().cloned().zip(base.sources).zip(sources);
+            let scope = scope(files.map(|((path, before), after)| (path, before, after)));
+            (Some(base.commit), Some(scope))
+        }
+        None => (None, None),
+    };
+
     let archive = Archive::in_work_tree(&context.root);
     let mut ephemeral_before = None;
     if !request.again {
@@ -343,8 +368,22 @@ pub fn ingest(json: &[u8], request: &Request) -> Result<Outcome, IngestError> {
             let ephemeral = earlier.extract_if(.., |(_, run)| run.is_ephemeral());
             ephemeral_before = ephemeral.last().map(|(id, _)| id);
         }
-        if let Some((id, _)) = earlier.iter().find(|(_, run)| run.commit == context.commit) {
-            return Ok(Outcome::AlreadyArchived(id.clone()));
+        let as_asked = |run: &RunMetadata| {
+            request.mode.is_none_or(|mode| mode == run.mode)
+                && (request.base.is_none() || run.scope == scope)
+        };
+        let same_commit = || {
+            earlier
+                .iter()
+                .filter(|(_, run)| run.commit == context.commit)
+        };
+        let found = same_commit().find(|(_, run)| as_asked(run));
+        if let Some((id, run)) = found.or_else(|| same_commit().next()) {
+            return Ok(Outcome::AlreadyArchived(Box::new(Archived {
+                id: id.clone(),
+                as_asked: as_asked(run),
+                metadata: run.clone(),
+            })));
         }
         if let Some((id, run)) = earlier.pop() {
             return Err(IngestError::StoredForOtherCommit {
@@ -360,16 +399,6 @@ pub fn ingest(json: &[u8], request: &Request) -> Result<Outcome, IngestError> {
         Vec::new()
     };
 
-    let (base, scope) = match &request.base {
-        Some(name) => {
-            let base = git::base(&context.root, name, &context.commit, &mutated)?;
-            let sources = report.files.values().map(|file| file.source.as_str());
-            let files = mutated.iter().cloned().zip(base.sources).zip(sources);
-            let scope = scope(files.map(|((path, before), after)| (path, before, after)));
-            (Some(base.commit), Some(scope))
-        }
-        None => (None, None),
-    };
     let default_mode = if report.says_incremental() {
         Mode::Incremental
     } else if base.is_some() {

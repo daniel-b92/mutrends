@@ -74,14 +74,10 @@ pub enum GitError {
     )]
     UnknownBase { name: String, reason: String },
     #[error(
-        "the repository has no common ancestor of HEAD and {name:?}{}. A shallow clone needs more \
-         of the history",
-        reason.as_ref().map_or_else(String::new, |reason| format!(" ({reason})"))
+        "the repository has no common ancestor of HEAD and {name:?}. A shallow clone needs more of \
+         the history"
     )]
-    NoMergeBase {
-        name: String,
-        reason: Option<String>,
-    },
+    NoMergeBase { name: String },
     #[error(
         "the repository doesn't have {path:?} as it was in commit {commit}, where HEAD branched off \
          {name:?}. A partial clone (`git clone --filter`) leaves out such files: run \
@@ -340,14 +336,12 @@ pub(crate) fn base(
         .peel_to_commit()
         .map_err(|e| unknown(&e))?;
     let head = gix::ObjectId::from_hex(head.as_bytes()).map_err(|e| read(&e))?;
-    let no_merge_base = |reason: Option<String>| GitError::NoMergeBase {
-        name: name.to_string(),
-        reason,
-    };
     let commit = repo
         .merge_base(named.id, head)
-        .map_err(|e| no_merge_base(Some(e.to_string())))?
-        .ok_or_else(|| no_merge_base(None))?
+        .map_err(|e| read(&e))?
+        .ok_or_else(|| GitError::NoMergeBase {
+            name: name.to_string(),
+        })?
         .detach();
     let tree = repo
         .find_commit(commit)

@@ -25,8 +25,10 @@
 //!
 //! - **StrykerJS** has no field for it, but two side effects (see
 //!   `fixtures/stryker-sample/README.md`): a result it carried over from outside the run's scope
-//!   has a `relativeFileName`, and one it reused inside of it has no `duration`. They say more than
-//!   the scope: StrykerJS also tests mutants again whose tests changed, wherever they are.
+//!   has a `relativeFileName`, and one it reused inside of it has no `duration`. The second one only
+//!   counts for reports of StrykerJS 10.1 or newer, since older versions never write a `duration`.
+//!   They say more than the scope: StrykerJS also tests mutants again whose tests changed, wherever
+//!   they are.
 //! - **Other engines:** a result is reused if its mutant has no line in the scope.
 //!
 //! # Known limitations
@@ -44,8 +46,15 @@
 //!   sets it.
 //! - StrykerJS's side effects were checked with version 10.2.0. Another one may mark reused results
 //!   in another way, or not at all.
-//! - For other engines, a mutant outside the scope that was tested again counts as reused. Without
-//!   a scope, their reused results can't be told apart, and all count as fresh.
+//! - The results that StrykerJS before 10.1 reused inside the scope count as fresh. So do those of a
+//!   report that doesn't name its version.
+//! - For other engines, a mutant outside the scope that was tested again counts as reused. That
+//!   includes one whose code only lost lines, since the scope has no lines for a deletion, and one
+//!   on lines that only the engine's own diff takes for changed. Without a scope, their reused
+//!   results can't be told apart, and all count as fresh.
+//! - A run of another engine whose report has no `incremental` option has to be ingested as
+//!   incremental (`--mode incremental`). With `--base` alone it is a diff run, and all of its
+//!   results count as fresh.
 
 use std::collections::BTreeMap;
 
@@ -126,6 +135,8 @@ fn lines(source: &str) -> Vec<&str> {
 pub struct Reuse<'a> {
     incremental: bool,
     stryker: bool,
+    /// Whether this version of StrykerJS writes the `duration` of fresh results.
+    timed: bool,
     /// The scoped lines of each file in scope, `None` for all of them.
     scope: Option<BTreeMap<&'a str, Option<&'a [LineRange]>>>,
 }
@@ -133,13 +144,17 @@ pub struct Reuse<'a> {
 impl<'a> Reuse<'a> {
     /// For the run with this report, which was ingested with this mode and scope.
     pub fn of(report: &Report, mode: Mode, scope: Option<&'a [ScopedFile]>) -> Self {
+        // By the report, not by the name the user gave the engine.
+        let stryker = report
+            .framework
+            .as_ref()
+            .filter(|framework| framework.name == "StrykerJS");
         Self {
             incremental: report.says_incremental() || mode == Mode::Incremental,
-            // By the report, not by the name the user gave the engine.
-            stryker: report
-                .framework
-                .as_ref()
-                .is_some_and(|framework| framework.name == "StrykerJS"),
+            stryker: stryker.is_some(),
+            timed: stryker
+                .and_then(|framework| framework.version.as_deref())
+                .is_some_and(writes_durations),
             scope: scope.map(|files| {
                 let files = files.iter();
                 files
@@ -157,10 +172,11 @@ impl<'a> Reuse<'a> {
         }
         if self.stryker {
             // Only these have a duration if they are fresh.
-            let timed = matches!(
-                mutant.status,
-                MutantStatus::Killed | MutantStatus::Survived | MutantStatus::Timeout
-            );
+            let timed = self.timed
+                && matches!(
+                    mutant.status,
+                    MutantStatus::Killed | MutantStatus::Survived | MutantStatus::Timeout
+                );
             return mutant.relative_file_name.is_some() || (timed && mutant.duration.is_none());
         }
         let Some(scope) = &self.scope else {
@@ -172,6 +188,14 @@ impl<'a> Reuse<'a> {
             Some(Some(lines)) => !overlaps(lines, mutant.location),
         }
     }
+}
+
+/// Whether this version of StrykerJS writes the `duration` of the mutants it tested: 10.1.1 was the
+/// first one that was published and does.
+fn writes_durations(version: &str) -> bool {
+    let mut parts = version.split('.').map(|part| part.parse::<u32>().ok());
+    let mut next = || parts.next().flatten();
+    matches!((next(), next()), (Some(major), Some(minor)) if (major, minor) >= (10, 1))
 }
 
 /// Whether one of the lines of `location` is in one of the ranges.
@@ -256,7 +280,7 @@ mod tests {
     fn report(framework: &str, start: (u32, u32), end: (u32, u32)) -> Report {
         let report = json!({
             "schemaVersion": "2",
-            "framework": { "name": framework },
+            "framework": { "name": framework, "version": "10.2.0" },
             "config": { "incremental": true },
             "files": { "a.js": { "language": "javascript", "source": "", "mutants": [{
                 "id": "0",
@@ -310,6 +334,34 @@ mod tests {
         // Fresh ones without coverage have no duration either.
         mutant(&mut report, "status", "NoCoverage".into());
         assert!(!reused(&report, Mode::Incremental, None));
+    }
+
+    #[test]
+    fn a_missing_duration_only_counts_if_the_version_writes_them() {
+        let mut report = report("StrykerJS", (1, 1), (1, 2));
+        for (version, expected) in [
+            (Some("9.6.1"), false),
+            (Some("10.0.0"), false),
+            (Some("10.1.1"), true),
+            (Some("10.2.0"), true),
+            (Some("11.0.0-beta.1"), true),
+            (Some("next"), false),
+            (None, false),
+        ] {
+            report.framework.as_mut().unwrap().version = version.map(str::to_string);
+            let mutant = &mut report.files.get_mut("a.js").unwrap().mutants[0];
+            mutant.relative_file_name = None;
+            assert_eq!(
+                reused(&report, Mode::Incremental, None),
+                expected,
+                "{version:?}"
+            );
+
+            // The other marker is there in all versions.
+            let mutant = &mut report.files.get_mut("a.js").unwrap().mutants[0];
+            mutant.relative_file_name = Some("a.js".to_string());
+            assert!(reused(&report, Mode::Incremental, None), "{version:?}");
+        }
     }
 
     #[test]

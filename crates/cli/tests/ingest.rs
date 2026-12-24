@@ -1076,6 +1076,46 @@ fn a_base_with_an_incremental_report_counts_the_reused_results() {
         warning.contains("the scope of the run is empty"),
         "{warning}"
     );
+    // The base is right: the commit only has another file.
+    assert!(warning.contains("That is right if"), "{warning}");
+}
+
+#[test]
+fn a_repeated_ingest_says_if_it_could_not_apply_the_base_or_the_mode() {
+    let repo = Repo::new(&["a.js"]);
+    git(repo.path(), &["branch", "base"]);
+    let mut report = report(&["a.js"]);
+    change(&repo, &mut report, "a.js", &format!("{SOURCE}// more\n"));
+    commit_all(repo.path());
+    let report = bytes(&report);
+    let warning = |args: &[&str]| {
+        let out = repo.ingest(&report, args);
+        let summary = succeeded(&out);
+        assert!(summary.contains("nothing stored"), "{args:?}: {summary}");
+        String::from_utf8(out.stderr).unwrap()
+    };
+    succeeded(&repo.ingest(&report, &[]));
+
+    assert_eq!(warning(&[]), "");
+    assert_eq!(warning(&["--mode", "full"]), "");
+    for args in [["--base", "base"], ["--mode", "diff"]] {
+        let warning = warning(&args);
+        assert!(
+            warning.contains("a full run with no scope"),
+            "{args:?}: {warning}"
+        );
+    }
+    let error = failed(&repo.ingest(&report, &["--base", "nonsense"]));
+    assert!(error.contains("\"nonsense\""), "{error}");
+    assert_eq!(repo.runs().len(), 1);
+
+    // Once there is a run like that, it is the one that counts.
+    succeeded(&repo.ingest(&report, &["--base", "base", "--again"]));
+
+    assert_eq!(warning(&["--base", "base"]), "");
+    assert_eq!(warning(&["--mode", "diff"]), "");
+    assert_eq!(warning(&[]), "");
+    assert_eq!(repo.runs().len(), 2);
 }
 
 #[test]
@@ -1107,6 +1147,27 @@ fn a_base_that_cannot_be_used_is_refused() {
 
     let error = refused(&repo, &out);
     assert!(error.contains("no common ancestor"), "{error}");
+}
+
+#[test]
+fn a_damaged_commit_is_not_taken_for_a_missing_common_ancestor() {
+    let repo = Repo::new(&["a.js"]);
+    git(repo.path(), &["branch", "base"]);
+    write(repo.path(), "README.md", "read me\n");
+    let damaged = commit_all(repo.path());
+    write(repo.path(), "README.md", "read me again\n");
+    commit_all(repo.path());
+    let (directory, file) = damaged.split_at(2);
+    let object = repo.path().join(".git/objects").join(directory).join(file);
+    // Objects are read-only.
+    fs::remove_file(&object).unwrap();
+    fs::write(&object, "damaged").unwrap();
+
+    let out = repo.ingest(&bytes(&report(&["a.js"])), &["--base", "base"]);
+
+    let error = refused(&repo, &out);
+    assert!(error.contains("reading the git repository"), "{error}");
+    assert!(!error.contains("common ancestor"), "{error}");
 }
 
 #[test]

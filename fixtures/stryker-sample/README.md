@@ -45,6 +45,9 @@ A result with status `Killed`, `Survived` or `Timeout` and no `duration` was the
 In `incremental.json` the results without `duration` are exactly the 53 that StrykerJS logged as
 reused (7 of them `NoCoverage`).
 
+The check only works for reports of StrykerJS 10.1 or newer. The published packages before 10.1.1
+(10.0.0 and 9.6.1 were checked) never write a `duration`, so there every result would look reused.
+
 The check says nothing about other statuses: a freshly determined `NoCoverage` has no `duration`
 either.
 

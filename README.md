@@ -48,13 +48,23 @@ mutrends ingest reports/mutation/mutation.json --engine stryker --base origin/ma
 ```
 
 mutrends then stores which lines of the report's files changed since your branch left that one, as
-`git diff origin/main...HEAD` shows them, plus your uncommitted changes. The run counts as
-`--mode diff` unless the report says it was incremental. In CI, this needs enough of the history
+`git diff --histogram origin/main...HEAD` shows them, plus your uncommitted changes. The run counts
+as `--mode diff` unless the report says it was incremental. In CI, this needs enough of the history
 to reach that commit (with `actions/checkout`: `fetch-depth: 0`). A partial clone
 (`git clone --filter`) also needs the old versions of the changed files: run
 `git diff origin/main...HEAD` before `ingest`, which fetches them.
 
-On your main branch, pass `--mode diff` as well if StrykerJS runs with `--incremental` but may have
+If another engine than StrykerJS reused earlier results, pass `--mode incremental` as well: unless
+its report has an `incremental` option, they count as results of this run otherwise.
+
+On your main branch, `origin/main` is the commit you just pushed, so nothing differs from it. Name
+the commit before the push instead, for example in GitHub Actions:
+
+```sh
+mutrends ingest reports/mutation/mutation.json --engine stryker --base ${{ github.event.before }}
+```
+
+There, pass `--mode diff` as well if StrykerJS runs with `--incremental` but may have
 no incremental file from an earlier run. Its report then only has the mutants of the diff, and
 without `--mode diff`, the others in those files would lose their history.
 
@@ -77,9 +87,9 @@ mutrends rebuild
 
 It creates `.mutrends/history.db`, an SQLite database with the runs, commits, mutants and one
 result per mutant and run. A result that an incremental run of StrykerJS took over from an earlier
-one is marked as `reused`: it says nothing about that run, and it can be out of date. The database
-is only a cache: run `rebuild` again after new runs, and
-delete it whenever you like.
+one is marked as `reused`: it says nothing about that run, and it can be out of date. Before
+StrykerJS 10.1, this only works for results from outside the diff. The database is only a cache: run
+`rebuild` again after new runs, and delete it whenever you like.
 
 The history is made of the full and incremental runs on your main branch. If that isn't called
 `main`, name it: `mutrends rebuild --main-branch master`. All other runs, such as those of pull

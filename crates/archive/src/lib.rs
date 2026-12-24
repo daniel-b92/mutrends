@@ -88,8 +88,10 @@ pub struct RunMetadata {
     /// The directory the engine ran in, empty for the top of the work tree. The report's paths
     /// are relative to it.
     pub run_dir: String,
-    /// What the run mutated. `None` means unknown, which is not the same as an empty list
-    /// (nothing was mutated).
+    /// The part of the report's files that differs from the base of the diff the run was limited
+    /// to. `None` means unknown, which is not the same as an empty list: then none of them differs.
+    /// The run can still have fresh results, since an engine may also test mutants again whose
+    /// tests changed.
     pub scope: Option<Vec<ScopedFile>>,
 }
 
@@ -132,11 +134,12 @@ pub enum Origin {
     Local,
 }
 
-/// The part of one file that a run mutated.
+/// A file of the report that differs from the base of the diff.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScopedFile {
     pub path: String,
-    /// `None` means the whole file.
+    /// The new and changed lines. `None` means the whole file. The list is empty if the file only
+    /// lost lines.
     pub lines: Option<Vec<LineRange>>,
 }
 

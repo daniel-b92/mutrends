@@ -306,8 +306,9 @@ archive nor SQLite.
     names is only recorded for the commit CI started for, so a workflow that may check out a newer
     commit by name has to pass `--branch`.
   - Each work tree has its own archive, so removing a linked one deletes its runs.
-  - The scope is stored as unknown (task 10). `--mode` defaults to `incremental` if the report
-    says so, else `full`, so a run limited to a diff needs `--mode diff`.
+  - Without `--base` (task 10), the scope is stored as unknown, and `--mode` defaults to
+    `incremental` if the report says so, else `full`. A run limited to a diff then needs
+    `--mode diff`.
   - The git state is read at ingest, not when the engine ran. Wrapper mode (phase 2) closes
     this gap.
 - [x] **9. SQLite schema and `mutrends rebuild`:** runs, commits, mutants (by fingerprint) and

@@ -5,11 +5,13 @@
 - The module docs list guarantees and known limitations. Fix a finding only if it breaks a
   guarantee, or if the code is wrong in a way the docs don't allow for (a crash, lost data, a wrong
   error).
-- Don't fix a finding that is already a known limitation, or that only shows a case where
-  best-effort matching picks the wrong mutant. Add a kind that is missing to the known limitations
-  in the module docs, and stop there.
+- Don't fix a finding that is already a known limitation, or that only shows a case where the line
+  diff takes one of two identical lines for the other. Add a kind that is missing to the known
+  limitations in the module docs, and stop there.
+- A mutant on a changed line is a new mutant. That is intended, so a finding that it loses its
+  history is not a bug.
 - Don't add a matching rule for a single example. Each one so far broke other cases. A new rule
-  needs a clear gain in the simulation or on real reports.
+  needs a clear gain on real reports, not only in the simulation.
 - Don't widen what the history covers (full runs on the main branch) as part of a fix. That is a
   decision for the roadmap.
 
@@ -25,9 +27,10 @@
 
 ## Matching (`crates/store/src/history.rs`, `crates/ingest/src/matching.rs`, `crates/ingest/src/lines.rs`)
 
-- A mutant on an unchanged line keeps its history. This is the guarantee to protect:
-  `fingerprint_properties.rs` checks it, so run the 20,000 cases above here too.
-
+- Same line, same history. Changed line, new mutant. These are the guarantees to protect:
+  `fingerprint_properties.rs` checks them, so run the 20,000 cases above here too.
+- Don't bring back pairing by the code around a mutant. It added 0.02% of matches on real reports,
+  and every change to its rules broke other cases (see task 9 in `ROADMAP.md`).
 - Before and after changing which mutants pair, run the simulation and compare the two results.
   The docs of `crates/store/examples/simulation.rs` have the commands.
 - Look at the histories that got worse, not just the totals. Explain each kind, or document it

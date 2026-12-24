@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{History, Run, file, function, run, some};
+use common::{History, Run, file, function, run};
 
 fn main_source() -> String {
     function("f", &["a(v > 0);"])
@@ -155,11 +155,27 @@ fn a_reverted_deletion_brings_the_old_identities_back() {
 }
 
 #[test]
+fn a_reverted_change_brings_the_old_identity_back() {
+    let first = function("f", &["x(); a(v > 0);"]);
+    let changed = function("f", &["y(); a(v > 0);"]);
+    let history = History::new();
+    history.add(run("1", ""), &[file("a.js", &first)]);
+    history.add(run("2", "1"), &[file("a.js", &changed)]);
+    history.add(run("3", "2"), &[file("a.js", &first)]);
+
+    let db = history.rebuild();
+
+    let new = db.mutants(1, "a.js", &changed)["y(); a(v > 0);"];
+    assert!(db.is_new(1, new));
+    assert_eq!(db.results(2), db.results(0));
+}
+
+#[test]
 fn the_base_wins_over_an_earlier_run_with_the_same_source() {
     // The last run has the source of the first one, but the mutant in between is another one.
-    let first = function("f", &["x(); a(v > 0);"]);
+    let first = function("f", &["x();", "a(v > 0);"]);
     let without = function("f", &["x();"]);
-    let other = function("f", &["y(); a(v > 0);"]);
+    let other = function("f", &["y();", "a(v > 0);"]);
     let history = History::new();
     history.add(run("1", ""), &[file("a.js", &first)]);
     history.add(run("2", "1"), &[file("a.js", &without)]);
@@ -174,26 +190,29 @@ fn the_base_wins_over_an_earlier_run_with_the_same_source() {
 
 #[test]
 fn a_mutant_that_a_partial_run_leaves_out_is_not_found_by_the_source() {
-    let start = function("f", &["x(); a(v > 0);"]);
-    let renamed = function("g", &["x(); a(v > 0);"]);
-    let rewritten = function("g", &["y(); if (v > 0) z();"]);
-    for diff in [false, true] {
-        let history = History::new();
-        // Over two steps, the mutant is followed into `rewritten`.
-        history.add(run("1", ""), &[file("a.js", &start)]);
-        history.add(run("2", "1"), &[file("a.js", &renamed)]);
-        history.add(run("3", "2"), &[file("a.js", &rewritten)]);
-        history.add(run("4", "3"), &[file("a.js", &start)]);
-        // In one step, it isn't, but an earlier run had the same source.
-        let last = run("p", "4").branch("side");
-        let last = if diff { last.diff() } else { last };
-        history.add(last, &[some("a.js", &rewritten, &["y(); if (v > 0) z();"])]);
+    // The first of two identical mutants stays while the other one goes, and then a line comes in
+    // above it. From there back to the first source, the diff takes it for the second one.
+    let two = function("f", &["a(v > 0);", "a(v > 0);"]);
+    let one = function("f", &["a(v > 0);"]);
+    let below = function("f", &["n();", "a(v > 0);"]);
+    // The report of `two` without its second mutant.
+    let mut first_only = common::report(&[file("a.js", &two)]);
+    let mutants = &mut first_only["files"]["a.js"]["mutants"];
+    mutants.as_array_mut().unwrap().truncate(1);
+    let history = History::new();
+    history.add(run("1", ""), &[file("a.js", &two)]);
+    history.add(run("2", "1"), &[file("a.js", &one)]);
+    history.add(run("3", "2"), &[file("a.js", &below)]);
+    history.add(run("full", "3").branch("side"), &[file("a.js", &two)]);
+    let partial = run("partial", "3").branch("side").diff();
+    history.add_report(partial, first_only.to_string().as_bytes());
 
-        let db = history.rebuild();
+    let db = history.rebuild();
 
-        let mutant = |run| db.results(run).into_values().next().unwrap();
-        assert_eq!([mutant(2), mutant(3)], [mutant(0); 2]);
-        // A partial report doesn't say that the old mutant is gone, so this is another one.
-        assert_eq!(mutant(4) == mutant(0), !diff, "diff: {diff}");
-    }
+    let mutant = |run, line| db.results(run)[&("a.js".to_string(), line)];
+    let stayed = mutant(0, 2);
+    assert_eq!([mutant(1, 2), mutant(2, 3), mutant(3, 3)], [stayed; 3]);
+    // By the source, the mutant on the first line would be the one that is now on the second line.
+    assert!(db.is_new(3, mutant(3, 2)));
+    assert!(db.is_new(4, mutant(4, 2)));
 }

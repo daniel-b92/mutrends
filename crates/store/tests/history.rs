@@ -147,8 +147,7 @@ fn mutants_without_text_are_kept_apart_after_a_revert() {
 
 #[test]
 fn a_new_mutant_does_not_take_the_history_of_an_identical_one_on_an_unchanged_line() {
-    // The tokens around the new one are as close to the old ones as those around the old one, and a
-    // partial report doesn't even have the old one.
+    // A partial report doesn't even have the old one.
     let (old, new) = ("if (v > 0) a();", "if (v > 0) a(b);");
     let before = function("f", &[old]);
     for lines in [[old, new], [new, old]] {

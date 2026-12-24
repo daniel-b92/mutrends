@@ -188,7 +188,7 @@ impl Totals {
         );
         println!("in a file only before:       {}", self.only_before);
         println!("in a file only after:        {}", self.only_after);
-        println!("id alone would pair wrongly: {}", self.id_disagrees);
+        println!("id alone would differ:       {}", self.id_disagrees);
         if with_hunks {
             println!("removed inside a hunk:       {}", self.removed_inside);
             println!("added inside a hunk:         {}", self.added_inside);

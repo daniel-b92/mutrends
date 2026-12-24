@@ -31,8 +31,9 @@
 //!
 //! # What a result can be
 //!
-//! - *lost*: a mutant that an earlier run on `main` had counts as new. One that only runs of the pull
-//!   request had may count as new: they are not part of the history,
+//! - *lost*: a mutant that an earlier run on `main` had counts as new. Most of these are intended,
+//!   since a mutant on a changed line is a new one, but the simulation counts it as the same one. One
+//!   that only runs of the pull request had may count as new: they are not part of the history,
 //! - *wrong*: it has the number that another mutant had first. This counts again in every later
 //!   run.
 //!
@@ -41,8 +42,8 @@
 //! - Only the comparison means something. The edits are much harsher than real ones, so the totals
 //!   say nothing about how often mutants are lost in practice.
 //! - Rare bugs may not come up at all. So this doesn't replace a test of the example.
-//! - Some of the "wrong" results can't be avoided: nothing in the reports tells a changed mutant
-//!   from a deleted one with a similar one next to it.
+//! - Some of the "wrong" results can't be avoided: nothing in the reports tells which of two lines
+//!   that read the same is the one that stayed. So there are none if every line is `unique`.
 //! - There are no reverts, merge commits on `main`, runs of several engines, reruns of a commit or
 //!   lines with more than one mutant.
 

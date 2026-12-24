@@ -85,8 +85,9 @@ ID = hash of
 - mutation kind (mutator name + replacement)
 - original text of the node
 
-Plus a **fuzzy fallback match** (all fields except the enclosing function name) so that
-renaming a function doesn't break the history of every mutant inside it.
+Plus a **fuzzy key** (all fields except the enclosing function name and the occurrence index), so
+that renaming a function doesn't break the history of every mutant inside it. From commit to commit,
+a mutant keeps its history if its lines didn't change and the key is the same.
 
 ### 2. Input format: mutation-testing-elements JSON
 The Stryker report schema. Supported natively by StrykerJS, Stryker.NET, Stryker4s,
@@ -189,7 +190,7 @@ archive nor SQLite.
   - StrykerJS 10.2.0 counts columns in UTF-16 code units (a BOM is one) and ends lines at
     every JavaScript line terminator, incl. `U+2028`/`U+2029` inside strings; tree-sitter counts
     bytes. See `crates/ingest/src/locate.rs`.
-- [x] **4. Fingerprints:** compute stable IDs, incl. fuzzy fallback – *needs 3*
+- [x] **4. Fingerprints:** compute stable IDs, incl. a fuzzy key – *needs 3*
   - Identical mutants in the same function must not share an ID
     (e.g. add an occurrence index within the function).
   - Decide first: naming functions passed to a call. `const B = memo(() => …)` has no function
@@ -205,42 +206,17 @@ archive nor SQLite.
       stored: changing it later changes the IDs.
   - Done in `crates/ingest/src/fingerprint.rs`: SHA-256 over length-prefixed fields, with a
     version in every hash (`VERSION`). `Fingerprint` has a strict `id` and a `fuzzy_key` (without
-    function or index). `match_mutants` pairs mutants with the same `fuzzy_key` by the four
-    tokens on each side of them, within the function body: first within a function, then across
-    functions only if the tokens are the same, another mutant tied the two functions together,
-    or a function that is gone became a new one. The grammars are pinned with `=`, because they
-    decide the IDs. The call naming is in `call_assigned_name` in `locate.rs`.
+    function or index). The grammars are pinned with `=`, because they decide the IDs. The call
+    naming is in `call_assigned_name` in `locate.rs`.
   - The module docs of `fingerprint.rs` list what is guaranteed, what is best effort and what
     is a known limitation. `crates/ingest/tests/fingerprint_properties.rs` checks the
     guarantees with property tests. Run more cases with `PROPTEST_CASES=20000 cargo test
     --release -p mutrends-ingest --test fingerprint_properties`.
   - History must follow the matching, not the `id`: an identical place inserted above shifts
     the occurrence index, so a new mutant can get an old one's `id`.
-  - Limits, accepted for now. Task 5 measured how often they happen. Since task 9, mutants on
-    unchanged lines are paired by a line diff first (`match_files`), so in the history, the limits
-    of `match_mutants` only affect mutants on changed lines:
+  - Limits, accepted for now:
     - After an identical place is inserted above a mutant, the new mutant gets the old one's
       `id`. The history follows the matches (task 9).
-    - A mutant in a deleted function can pass its history to a new function's mutant if a
-      function was deleted and one was added at the same commit.
-    - Functions that differ only in name pair in source order.
-    - Identical mutants in one function with the same four tokens on each side cannot be told
-      apart: if one of them changes, the other can get its history. Found by the property
-      tests. Mutants that span a whole function body, or an arrow function's expression body,
-      have no tokens around them at all.
-    - New code next to a mutant can take its history if it has an identical mutant whose
-      tokens around it are as close to the old ones: `if (v > 0) a(b);` inserted above
-      `if (v > 0) a();`. Then the old mutant counts as added. Found in the final review.
-    - The same goes for deleted code: if one of two identical mutants in a function is deleted
-      and the code next to the other one changes, the one that stays can take over the deleted
-      one's history. Found in task 5.
-    - A new function without mutants can mix up identical mutants outside functions: inserted
-      between two of them, it can give the second one the tokens around it that the first one
-      had. Found by the property tests.
-    - Moved code loses its history if the code around it changed and the old function still
-      exists.
-    - In partial reports, the last matching step takes a function that the report leaves out
-      for one that is gone.
     - Mutants without text are numbered among the report's mutants without text, so partial
       reports can change their IDs. In reports of the same source, they are matched by offset
       instead.
@@ -253,11 +229,10 @@ archive nor SQLite.
     command, since the fingerprints don't depend on a mutant's status.
   - The checkpoint is met. The three Dependabot commits match 100%. In files that keep their
     path, 97–100% of the mutants match from one commit to the next, and 92% from the first
-    commit to the last. 2 mutants outside the diff hunks don't match, and that is no bug: they are
-    blocks whose first line stayed while their code was rewritten. (Before the line diff of
-    task 9, there were 8 others.)
+    commit to the last. 4 mutants outside the diff hunks don't match, and that is no bug: the
+    README of the test explains each. (Measured again with the matching of task 9.)
   - Most of the lost history is code that moved into new files (#552, #556, #558), then file
-    renames (#564). Over the whole range, 88.9% of all mutants keep their history. Task 13
+    renames (#564). Over the whole range, 88.7% of all mutants keep their history. Task 13
     follows mutants across files.
   - The numbers come from one repo, whose refactorings we know. Still open and optional: a
     second data set (a popular OSS TypeScript library) and a real run with `killedBy` and
@@ -338,17 +313,24 @@ archive nor SQLite.
       made on it before that (phase 3, triage) need another way to reach `main`.
     - It can be widened later without losing anything: the archive has all runs, and a rebuild
       applies the new rules to all of them.
-  - Mutants on unchanged lines are paired by a line diff before `match_mutants` gets the others.
-    `crates/ingest/tests/fingerprint_properties.rs` checks that they keep their history.
-  - On the random histories of `crates/store/examples/simulation.rs` (447,191 results, with much
-    harsher edits than real ones), the smaller scope and the line diff together gave 19,958 fewer
-    results to a wrong mutant (35,915 before, 15,957 now), but lost 1,451 more (2,363 before).
-  - Checked on the 14 reports of task 5: 321,881 results, 296,011 of them of a mutant seen
-    before, and 25,870 mutants. It took 3 s and 56 MB of memory, and the database has 17 MB
-    (about 1.2 MB per run).
-  - Also checked with 10 `diff` runs on a side branch, which had the mutants on changed lines
-    (2,939 results). None went to another mutant than in the next full run (15 without the line
-    diff and the smaller scope), and 2 count as new although the full run knows them.
+  - Matching is a line diff and nothing else: same line, same history; changed line, new mutant.
+    `crates/ingest/tests/fingerprint_properties.rs` checks both.
+    - At first, mutants on changed lines were paired by the four tokens on each side of them, in five
+      steps. That is a guess, since nothing in the reports says which mutant is the old one, and every
+      change to a step broke other cases.
+    - On the 14 reports of task 5, those steps added 65 matches from commit to commit (296,011
+      instead of 295,946, 0.02%), and 41 from the first commit to the last (20,300 instead of
+      20,259).
+    - On the random histories of `crates/store/examples/simulation.rs` (447,191 results, with much
+      harsher edits than real ones), 6,718 results go to a wrong mutant without them (15,957 with
+      them), and none if every line is unique. 18,860 are lost (3,814 with them), about 90% of them
+      because their line changed.
+    - The price: reformatting code, or moving it within a file, loses the history of its mutants.
+      Ignoring the indentation in the line diff was tried and left out: it gained 14 matches on the 14
+      reports (21 more, 7 fewer), and the simulation had 372 more wrong and 149 more lost results. A
+      project that reformats often could look different, so measure on one before trying it again.
+  - Checked on the 14 reports of task 5: 321,881 results, 295,946 of them of a mutant seen
+    before, and 25,935 mutants. It took 3 s, and the database has 17 MB (about 1.2 MB per run).
 
 **C: Handle partial runs**
 - [x] **10. Run scope:** `--base <ref>` → changed files and line ranges; tell fresh results from
@@ -366,9 +348,6 @@ archive nor SQLite.
     take their results without letting them change which mutant is which.
   - A `reused` result (task 10) is no observation and can be out of date: it must not move the
     last tested commit.
-  - A new mutant in a `diff` report can still pass for an identical one on a changed line of its
-    function that the report leaves out, in the results of that run only (see the limits in
-    `crates/store/src/lib.rs`). The scope of task 10 could tell them apart.
 - [ ] **12. Retire mutants** whose code is gone or changed according to git – *needs 11*
   - A retired mutant can come back: if a revert restores the exact source of a file, `rebuild`
     finds its mutants again.
@@ -389,14 +368,15 @@ archive nor SQLite.
     task 5, up to about 60% of the lost mutants of #552 and #556 had the same mutant in a new
     file of the same commit (an upper bound), 9% of those of #558.
   - Identical mutants are common across files (e.g. `?? []`), so the fuzzy key without the
-    path is not enough. Also compare the function name or the tokens around the mutant: a lost
-    history is better than one passed to the wrong mutant.
+    path is not enough. A lost history is better than one passed to the wrong mutant, so start with
+    exact rules (git renames, moved blocks of identical lines), not with similarity scores: those
+    failed within a file (task 9).
   - In partial reports, a missing file is not a deleted one: match only across files that git
     shows as changed (see task 10).
 
 Tasks 6 and 7 don't depend on group A and can be done in parallel.
 
-**Known limitation:** the file path is part of both the ID and the fuzzy match, so renaming a file
+**Known limitation:** the file path is part of both the ID and the fuzzy key, so renaming a file
 or moving code into another file loses its mutants' history. Follow-up: task 13.
 
 **Crates:** `serde`, `serde_json`, `tree-sitter`, `tree-sitter-javascript`,

@@ -121,18 +121,18 @@ cases, such as identical lines next to each other, the diff can take one line fo
 is compared with its first parent, so mutants that only came in through the other one can show up
 as new.
 
-If its lines do change, or its function is renamed, it usually keeps its history too: mutrends
-then compares the code around it.
-
 It loses its history and shows up as a new mutant when:
 
-- its file is renamed,
-- its code moves into another file,
-- its code moves into another function and the code around it changes.
+- one of its lines changes, even if only the formatting or the indentation does,
+- its code moves to another place in the file, or into another file,
+- its file is renamed.
 
-Rarely, a mutant's history goes to the wrong mutant: when a function has identical mutants on
-changed lines, such as two copies of `items?.map(...) ?? []`, or when a function is deleted and a
-new one next to it has some of the same lines.
+mutrends doesn't guess whether a mutant on a changed line is still the same one: a lost history is
+better than one that belongs to another mutant. If a commit is reverted and a file has exactly the
+source of an earlier run again, its mutants get their old history back.
+
+Rarely, a mutant's history goes to the wrong mutant: when some lines read the same and one of them is
+deleted or moved, or when a function is deleted and a new one next to it has some of the same lines.
 
 **Measured** on 14 consecutive commits of one TypeScript project, with about 23,000 mutants
 each and several large refactorings: in files that kept their path, 97–100% of the mutants

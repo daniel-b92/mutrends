@@ -21,12 +21,13 @@
 //! in the history that was recorded earlier and doesn't continue this one itself. Runs are
 //! processed after their base, and otherwise in the order they were recorded.
 //!
-//! **Against the base**, mutants are paired file by file: those on unchanged lines first, then the
-//! others by the code around them (see [`mutrends_ingest::matching`]). A run keeps the files of its
-//! base that its report doesn't have.
+//! **Against the base**, mutants are paired file by file: a mutant on an unchanged line keeps its
+//! history, and one on a changed line is another mutant (see [`mutrends_ingest::matching`]). A run
+//! keeps the files of its base that its report doesn't have.
 //!
 //! **Mutants the base doesn't know** are looked up in the last run in the history that had the file
-//! with the same source. That finds them again after a revert. The rest are new.
+//! with the same source. That finds them again after a revert, also those on changed lines. The rest
+//! are new.
 //!
 //! # Guarantees
 //!
@@ -77,18 +78,12 @@
 //!
 //! Which mutant is which:
 //!
-//! - A pull request is compared with `main` in one step, and so is its squash commit. If it changes
-//!   the same code several times, that is harder to follow than push by push would be.
-//! - Mutants on changed lines are paired by the code around them, which can be ambiguous. If a
-//!   function has identical mutants, or one is deleted and a similar one is added, a history can go
-//!   to the wrong one. The limitations of [`mutrends_ingest::fingerprint`] list the cases.
-//! - The limitations of [`mutrends_ingest::matching`] apply. A line that a deleted function and a
-//!   new one have in common passes its history on, and a renamed file or code that moves to another
-//!   file loses it.
-//! - A partial report doesn't say whether a mutant on a changed line that it leaves out is still
-//!   there. So a new mutant in a `diff` run can pass for an identical one of its function that was
-//!   not tested, or for one of a function the report leaves out. This only affects the results of
-//!   that run.
+//! - The limitations of [`mutrends_ingest::matching`] apply. Any change to a line loses the history
+//!   of its mutants, also reformatting it. A line that a deleted function and a new one have in common
+//!   passes its history on, and a renamed file or code that moves to another file loses it.
+//! - In a `diff` run, a mutant that isn't on an unchanged line is never taken for one that the base
+//!   has. If a revert moves a line back to where it was, its mutant can count as new there, although
+//!   a full run would find it by the source. This only affects the results of that run.
 //! - If a revert brings back the exact source of a file, its mutants are those of the last
 //!   processed run in the history with that source. If the file had it more than once, identical
 //!   mutants can get each other's history.
@@ -113,7 +108,7 @@ use crate::lineage::{Cycle, Lineage, Node, lineage};
 
 /// The version of the database. Raise it whenever the schema, the matching or the fingerprints
 /// change, so that readers can ask for a rebuild.
-pub const DB_VERSION: u32 = 2;
+pub const DB_VERSION: u32 = 3;
 
 // New fingerprints give other mutants: raise `DB_VERSION` along with them.
 const _: () = assert!(mutrends_ingest::fingerprint::VERSION == 1);

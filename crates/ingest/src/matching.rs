@@ -8,15 +8,16 @@
 //!
 //! # How mutants pair
 //!
-//! Only mutants of the same path with the same [`fuzzy_key`](Fingerprint::fuzzy_key) pair:
+//! **Same line, same history. Changed line, new mutant.** Only mutants of the same path with the
+//! same [`fuzzy_key`](Fingerprint::fuzzy_key) pair:
 //!
 //! 1. If the file's source is the same on both sides, each mutant pairs with the one at the same
 //!    place ([`match_same_source`]).
 //! 2. Else the sources are compared line by line, as `git diff --histogram` does. A mutant whose
-//!    lines are all unchanged pairs with the one at the same place in them. If the other report
-//!    doesn't have that one, it stays without a partner.
-//! 3. The mutants on changed lines pair by the code around them, see
-//!    [`match_mutants`](crate::fingerprint::match_mutants).
+//!    lines are all unchanged pairs with the one at the same place in them.
+//!
+//! All others stay without a partner. Nothing in the reports says whether a mutant on a changed line
+//! is the old one or another one like it, so this doesn't guess.
 //!
 //! # Guarantees
 //!
@@ -27,8 +28,8 @@
 //!   of the new lines takes its history. This also holds if a report has only some of the file's
 //!   mutants. Two conditions: the new lines include one that the file didn't have before, and the
 //!   mutants keep their node type (new code can change how the lines after it are parsed).
-//! - A mutant on a changed line doesn't take the history of one in an unrelated function: see
-//!   step 3 for what relates two functions.
+//! - **A mutant on a changed line has no partner.** The lines of two partners read the same, and
+//!   both mutants are at the same place in them.
 //! - LF and CRLF are the same, if the file has no syntax errors. Else they can change node types,
 //!   see the limitations of [`fingerprint`](crate::fingerprint).
 //!
@@ -37,19 +38,24 @@
 //!
 //! # Known limitations
 //!
-//! - Lines that only move, or that are deleted next to identical ones, are ambiguous: a diff can
-//!   take either of two identical lines for the one that stays.
+//! - Any change to a line loses the history of its mutants, also one that doesn't touch their code,
+//!   such as other indentation, a reformatted line or a new comment at its end. A mutant that spans
+//!   several lines loses it if one of them changes: renaming a function does that to the mutant of
+//!   its body, which starts on the line with the name.
+//! - Code that moves within a file loses its history, since a diff shows it as deleted and added.
+//! - Lines that swap places, or that are deleted next to identical ones, are ambiguous: a diff can
+//!   take either of two lines for the one that stays. If a line is deleted on one side of a
+//!   mutant and one that reads the same is added on the other side, the diff can take that one for
+//!   unchanged, and the mutant's line for the one that moved.
 //! - A line that a deleted function and a new one next to it have in common counts as unchanged,
 //!   so the new function's mutant takes over the history, as in `git blame`.
-//! - Reformatting changes lines. Their mutants pair by the code around them, with the limits of
-//!   [`fingerprint`](crate::fingerprint).
 //! - A renamed file or code moved to another file loses its history (task 13 of the roadmap).
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use sha2::{Digest, Sha256};
 
-use crate::fingerprint::{Fingerprint, Settled, match_the_rest};
+use crate::fingerprint::Fingerprint;
 use crate::git::Changes;
 use crate::lines::Unchanged;
 
@@ -124,8 +130,7 @@ pub fn match_files<'a>(
 }
 
 /// For each mutant of `after`, the position of its partner in `before`, if both are mutants of the
-/// same source. Unlike [`match_mutants`](crate::fingerprint::match_mutants), it can tell identical
-/// mutants apart if a partial report has only some of them.
+/// same source.
 pub fn match_same_source(before: &[Fingerprint], after: &[Fingerprint]) -> Vec<Option<usize>> {
     let positions: HashMap<_, _> = before
         .iter()
@@ -143,44 +148,31 @@ fn match_file(before: &Mutants, after: &Mutants) -> Vec<Option<usize>> {
     if before.source.hash == after.source.hash {
         return match_same_source(before.fingerprints, after.fingerprints);
     }
-    let settled = on_unchanged_lines(before, after);
-    match_the_rest(before.fingerprints, after.fingerprints, settled)
+    match_unchanged_lines(before, after)
 }
 
-/// Pairs the mutants whose lines didn't change. One without a partner is only in one of the
-/// reports, so it must not get another one.
-fn on_unchanged_lines(before: &Mutants, after: &Mutants) -> Settled {
+/// For each mutant of `after`, the position of its partner, if their lines didn't change.
+fn match_unchanged_lines(before: &Mutants, after: &Mutants) -> Vec<Option<usize>> {
     let lines = Unchanged::between(&before.source.text, &after.source.text);
     // The mutants at each place, with the line it has after. Those at the same place that match in
     // every field pair in the order of the reports.
     let mut places: HashMap<_, VecDeque<usize>> = HashMap::new();
-    let settled_before = before.fingerprints.iter().enumerate().map(|(b, mutant)| {
+    for (position, mutant) in before.fingerprints.iter().enumerate() {
         let place = mutant.place;
-        let line = lines.after(place.first_line..=place.last_line);
-        if let Some(line) = line {
+        if let Some(line) = lines.after(place.first_line..=place.last_line) {
             let mutants = places.entry((line, place.column, mutant.fuzzy_key));
-            mutants.or_default().push_back(b);
+            mutants.or_default().push_back(position);
         }
-        line.is_some()
-    });
-    let settled_before = settled_before.collect();
-    let (pairs, settled_after) = after
-        .fingerprints
-        .iter()
-        .map(|mutant| {
-            let place = mutant.place;
-            let unchanged = lines.before(place.first_line..=place.last_line).is_some();
-            let partner = places
-                .get_mut(&(place.first_line, place.column, mutant.fuzzy_key))
-                .and_then(VecDeque::pop_front);
-            (partner, unchanged)
-        })
-        .unzip();
-    Settled {
-        pairs,
-        before: settled_before,
-        after: settled_after,
     }
+    let partners = after.fingerprints.iter().map(|mutant| {
+        let place = (
+            mutant.place.first_line,
+            mutant.place.column,
+            mutant.fuzzy_key,
+        );
+        places.get_mut(&place)?.pop_front()
+    });
+    partners.collect()
 }
 
 #[cfg(test)]
@@ -188,7 +180,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::fingerprint::{fingerprint_file, match_mutants};
+    use crate::fingerprint::fingerprint_file;
     use crate::report::Report;
 
     /// The fingerprints of one `true` mutant for each `v > 0` in `source` whose position among
@@ -260,13 +252,11 @@ mod tests {
     }
 
     #[test]
-    fn mutants_on_unchanged_lines_pair_first() {
-        // By the tokens around them, the new mutant is as close to the old one as that is itself.
+    fn a_new_identical_mutant_does_not_take_the_history() {
         let before = mutants("function f(v) {\n  if (v > 0) a();\n}", &[0]);
         let source = "function f(v) {\n  if (v > 0) a(b);\n  if (v > 0) a();\n}";
         let after = mutants(source, &[0, 1]);
 
-        assert_eq!(match_mutants(&before.1, &after.1), [Some(0), None]);
         assert_eq!(partners(&before, &after), [None, Some(0)]);
         // Also if the report leaves the old one out, and with other line endings.
         assert_eq!(partners(&before, &mutants(source, &[0])), [None]);
@@ -285,51 +275,35 @@ mod tests {
     }
 
     #[test]
-    fn mutants_on_changed_lines_pair_between_those_on_unchanged_ones() {
-        let source = |first: &str, last: &str| {
-            format!("function f(v) {{\n  {first}(v > 0);\n  m(v > 0);\n  {last}(v > 0);\n}}\n")
-        };
-        let before = mutants(&source("a", "b"), &[0, 1, 2]);
-
-        // The first line is still there as a changed one, the last one is deleted.
-        let after = source("c", "b").replace("  b(v > 0);\n", "");
-
-        assert_eq!(
-            partners(&before, &mutants(&after, &[0, 1])),
-            [Some(0), Some(1)]
-        );
-        let after = source("a", "c").replace("  a(v > 0);\n", "");
-        assert_eq!(
-            partners(&before, &mutants(&after, &[0, 1])),
-            [Some(1), Some(2)]
-        );
-    }
-
-    #[test]
-    fn unchanged_lines_show_that_a_function_was_renamed() {
-        // The code on both sides of the second mutant changed, but the first one's line didn't.
+    fn mutants_on_changed_lines_are_new() {
         let before = mutants("function f(v) {\n  a(v > 0);\n  b(v > 0);\n}\n", &[0, 1]);
-        let after = "function g(v) {\n  a(v > 0);\n  c();\n  if (v) return v > 0 && w;\n}\n";
 
-        assert_eq!(
-            partners(&before, &mutants(after, &[0, 1])),
-            [Some(0), Some(1)]
-        );
+        for changed in [
+            // The code next to the mutant, a comment, and the indentation.
+            "  c(v > 0);",
+            "  a(v > 0); // new",
+            "    a(v > 0);",
+        ] {
+            let after = format!("function f(v) {{\n{changed}\n  b(v > 0);\n}}\n");
+
+            assert_eq!(
+                partners(&before, &mutants(&after, &[0, 1])),
+                [None, Some(1)],
+                "{changed}"
+            );
+        }
     }
 
     #[test]
-    fn a_function_with_unchanged_lines_that_the_report_leaves_out_is_not_gone() {
-        // `f` loses its second mutant, and the new function has one with the same tokens after it.
-        // Without the first one, `f` would pass for renamed.
-        let before = mutants(
-            "function f(v) {\n  a(v > 0);\n  p(); if (v > 0) { b(); }\n}\n",
-            &[0, 1],
-        );
-        let after = "function f(v) {\n  a(v > 0);\n}\n\
-                     function g(v) {\n  q[1] = 2; while (v > 0) { b(); }\n}\n";
+    fn renaming_a_function_only_affects_the_line_with_its_name() {
+        let source = |name: &str| format!("function {name}(v, w = v > 0) {{\n  a(v > 0);\n}}\n");
 
-        assert_eq!(partners(&before, &mutants(after, &[1])), [None]);
-        assert_eq!(partners(&before, &mutants(after, &[0, 1])), [Some(0), None]);
+        let found = partners(
+            &mutants(&source("f"), &[0, 1]),
+            &mutants(&source("g"), &[0, 1]),
+        );
+
+        assert_eq!(found, [None, Some(1)]);
     }
 
     #[test]

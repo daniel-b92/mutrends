@@ -86,8 +86,11 @@ pub(crate) fn scope<'a>(
         .collect()
 }
 
-/// The lines of `after` that are new or changed compared with `before`, as `git diff --histogram`
-/// shows them. `None` if the two have the same lines.
+/// The lines of `after` that are new or changed compared with `before`. `None` if the two have the
+/// same lines.
+///
+/// They are nearly always those that `git diff --histogram` shows. If many lines repeat, the two can
+/// pick different ones.
 fn changed_lines(before: &str, after: &str) -> Option<Vec<LineRange>> {
     let (before, after) = (lines(before), lines(after));
     if before == after {

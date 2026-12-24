@@ -47,12 +47,14 @@ If the engine was limited to a diff, name the commit it started from:
 mutrends ingest reports/mutation/mutation.json --engine stryker --base origin/main
 ```
 
-mutrends then stores which lines of the report's files changed since your branch left that one, as
-`git diff --histogram origin/main...HEAD` shows them, plus your uncommitted changes. The run counts
-as `--mode diff` unless the report says it was incremental. In CI, this needs enough of the history
-to reach that commit (with `actions/checkout`: `fetch-depth: 0`). A partial clone
-(`git clone --filter`) also needs the old versions of the changed files: run
-`git diff origin/main...HEAD` before `ingest`, which fetches them.
+mutrends then stores which lines of the report's files changed since your branch left that one,
+including your uncommitted changes. These are nearly always the lines that
+`git diff --histogram origin/main...HEAD` shows for the committed ones, but in code with many
+repeated lines, the two can pick different ones. The run counts as `--mode diff` unless the report
+says it was incremental. In CI, this needs enough of the history to reach that commit (with
+`actions/checkout`: `fetch-depth: 0`). A partial clone (`git clone --filter`) also needs the old
+versions of the changed files: run `git diff origin/main...HEAD` before `ingest`, which fetches
+them.
 
 If another engine than StrykerJS reused earlier results, pass `--mode incremental` as well: unless
 its report has an `incremental` option, they count as results of this run otherwise.

@@ -224,6 +224,8 @@ fn a_mutant_that_only_a_diff_run_has_is_left_out_until_main_has_it() {
     let reused = file("a.js", &after).reused(B, "Killed");
     history.add(run("3", "2").incremental(), &[reused]);
 
+    // Windows doesn't let a database that is open be replaced.
+    drop(db);
     let db = history.rebuild();
 
     assert_eq!(

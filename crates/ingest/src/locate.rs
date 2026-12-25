@@ -292,7 +292,9 @@ fn matched_len(source: &str, text: &str) -> Option<usize> {
     Some(i)
 }
 
-pub(crate) fn line_starts(source: &str) -> Vec<usize> {
+/// The byte offset at which each line of `source` starts, with lines as a report counts them: see
+/// the module docs.
+pub fn line_starts(source: &str) -> Vec<usize> {
     let ends = source.char_indices().filter_map(|(i, c)| {
         let end = i + c.len_utf8();
         // `\r\n` is one terminator, which ends after the `\n`.

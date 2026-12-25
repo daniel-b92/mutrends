@@ -40,15 +40,26 @@ fn the_root_is_absolute_when_the_directory_is_given_relative() {
     let start = std::env::current_dir().unwrap();
 
     for (cwd, rel) in [
-        (top.clone(), "."),
-        (top.join("src"), "."),
-        (top.join("src/deep"), ".."),
-        (top.join("src/deep"), "../.."),
-        (top.join("src"), "deep"),
+        ("", "."),
+        ("src", "."),
+        ("src/deep", ".."),
+        ("src/deep", "../.."),
+        ("src", "deep"),
     ] {
-        std::env::set_current_dir(&cwd).unwrap();
+        // Not from `top`: Windows can't resolve `..` in a `\\?\` path.
+        std::env::set_current_dir(dir.path().join(cwd)).unwrap();
         let ctx = GitContext::capture(Path::new(rel)).unwrap();
-        assert_eq!(ctx.root, top, "{rel:?} from {}", cwd.display());
+        // As returned on Unix, so an unresolved root fails. Windows' `canonicalize` spells it
+        // another way.
+        assert!(ctx.root.is_absolute(), "{rel:?} from {cwd:?}");
+        #[cfg(unix)]
+        assert_eq!(ctx.root, top, "{rel:?} from {cwd:?}");
+        #[cfg(not(unix))]
+        assert_eq!(
+            ctx.root.canonicalize().unwrap(),
+            top,
+            "{rel:?} from {cwd:?}"
+        );
         assert!(!ctx.dirty);
     }
     std::env::set_current_dir(start).unwrap();

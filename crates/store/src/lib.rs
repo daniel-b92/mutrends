@@ -50,6 +50,9 @@
 //!
 //! # Known limitations
 //!
+//! - On Windows, a rebuild fails while another program has the database open, such as a SQLite
+//!   browser: Windows doesn't let it be replaced. The old database is left as it was.
+//!
 //! What the history covers:
 //!
 //! - The history of a mutant that a pull request adds starts when `main` has it. Until then, each

@@ -751,6 +751,24 @@ fn test_files_with_absolute_paths_are_checked_like_others() {
     assert_eq!(dirty, [false, true]);
 }
 
+/// Engines write `C:\…` or `C:/…`, not the `\\?\C:\…` of the test above.
+#[cfg(windows)]
+#[test]
+fn an_absolute_test_path_may_be_spelled_as_engines_do_on_windows() {
+    let repo = Repo::new(&["a.js", "a.test.js"]);
+    let root = repo.path().to_str().unwrap();
+
+    for separator in ["\\", "/"] {
+        for name in ["a.test.js", "gone/b.test.js"] {
+            let path = format!("{root}/{name}").replace(['\\', '/'], separator);
+            let mut report = report(&["a.js"]);
+            add_test_file(&mut report, &path, "// old\n");
+            // A path that isn't recognized is not compared, and the report would be stored.
+            refused(&repo, &repo.ingest(&bytes(&report), &[]));
+        }
+    }
+}
+
 /// The engine may have been started through a symlink.
 #[cfg(unix)]
 #[test]

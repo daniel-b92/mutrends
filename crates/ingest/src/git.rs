@@ -17,7 +17,8 @@
 //!   Such a run belongs to no commit and is ephemeral (see the roadmap). `changed` names the files.
 //! - `root`: the work tree's top directory, absolute and with symlinks resolved, however `dir`
 //!   was spelled. A report's paths are relative to the directory the engine ran in, and
-//!   fingerprints need them relative to this one.
+//!   fingerprints need them relative to this one. On Windows, short names (`RUNNER~1`) and the
+//!   case of letters stay as `dir` had them, so canonicalize it before comparing paths.
 //!
 //! A tracked file that can't be read (no permission, a failing stat) is a [`GitError::Read`]
 //! unless another change already makes the tree dirty: the tree is never called clean when it

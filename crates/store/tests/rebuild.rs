@@ -111,6 +111,37 @@ fn a_damaged_run_stops_the_rebuild_and_leaves_the_old_database() {
     assert_eq!(temporary_files(history.dir.path()), 0);
 }
 
+/// SQLite doesn't let Windows replace a database that it has open.
+#[test]
+fn a_database_that_is_open_elsewhere_is_replaced_except_on_windows() {
+    let history = some_history();
+    history.rebuild();
+    let old = fs::read(history.db_path()).unwrap();
+    history.add(run("4", "3"), &[file("a.js", "")]);
+    let reader = Connection::open(history.db_path()).unwrap();
+    let runs = || {
+        reader
+            .query_row("SELECT count(*) FROM runs", [], |row| row.get::<_, i64>(0))
+            .unwrap()
+    };
+    assert_eq!(runs(), 4);
+
+    let result = history.try_rebuild();
+
+    if cfg!(windows) {
+        let error = result.unwrap_err();
+        assert!(matches!(error, RebuildError::Io { .. }), "{error}");
+        assert_eq!(fs::read(history.db_path()).unwrap(), old);
+    } else {
+        assert_eq!(result.unwrap().runs, 5);
+    }
+    // The reader keeps the database it opened.
+    assert_eq!(runs(), 4);
+    assert_eq!(temporary_files(history.dir.path()), 0);
+    drop(reader);
+    assert_eq!(history.try_rebuild().unwrap().runs, 5);
+}
+
 #[test]
 fn files_sqlite_left_next_to_the_old_database_do_not_get_into_the_new_one() {
     let history = some_history();

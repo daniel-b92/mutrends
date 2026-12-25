@@ -12,7 +12,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use mutrends_archive::{Archive, Mode, Origin};
 use mutrends_ingest::git::Commits;
 use mutrends_ingest::ingest::{CiBranch, IngestError, Outcome, Request, Stored, ingest};
-use mutrends_store::{Summary, rebuild};
+use mutrends_store::{RebuildError, Summary, rebuild};
 use serde_json::Value;
 
 /// Mutation testing with memory.
@@ -253,7 +253,14 @@ fn run_rebuild(main: &str) -> Result<(), Box<dyn Error>> {
         )
     })?;
     let archive = Archive::in_work_tree(root);
-    let summary = rebuild(&archive, Some(&commits), main, &root.join(DATABASE))?;
+    let db = root.join(DATABASE);
+    let summary = rebuild(&archive, Some(&commits), main, &db).map_err(|error| match error {
+        RebuildError::Io { ref source, .. } if may_be_in_use(source) && db.exists() => format!(
+            "{error}. If another program has the database open, close it and rebuild again."
+        )
+        .into(),
+        error => Box::<dyn Error>::from(error),
+    })?;
     check_printed(print_rebuilt(&mut io::stdout().lock(), &summary));
     if summary.in_history == 0 {
         let _ = writeln!(
@@ -274,6 +281,15 @@ fn run_rebuild(main: &str) -> Result<(), Box<dyn Error>> {
         );
     }
     Ok(())
+}
+
+/// Whether Windows may have refused this because another program has the file open. Elsewhere,
+/// an open file can be replaced.
+fn may_be_in_use(error: &io::Error) -> bool {
+    const SHARING_VIOLATION: i32 = 32;
+    cfg!(windows)
+        && (error.kind() == io::ErrorKind::PermissionDenied
+            || error.raw_os_error() == Some(SHARING_VIOLATION))
 }
 
 fn print_rebuilt(out: &mut impl Write, summary: &Summary) -> io::Result<()> {

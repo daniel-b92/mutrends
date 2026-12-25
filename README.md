@@ -116,10 +116,10 @@ Engines don't keep their mutant IDs stable from run to run, so mutrends computes
 are based on the file path, the enclosing function, the mutated code and the kind of mutation.
 Each run is compared with an earlier one on the main branch, normally that of the nearest earlier
 commit. Between the two, a mutant keeps its history when its lines don't change, even if lines are
-added, removed or changed around it. The file is compared the way `git diff` does it, so in rare
-cases, such as identical lines next to each other, the diff can take one line for another. A merge
-is compared with its first parent, so mutants that only came in through the other one can show up
-as new.
+added, removed or changed around it. The file is compared the way `git diff --histogram` does it.
+Plain `git diff` uses another algorithm and can show other lines as unchanged. In rare cases, such as
+identical lines next to each other, the diff can take one line for another. A merge is compared with
+its first parent, so mutants that only came in through the other one can show up as new.
 
 It loses its history and shows up as a new mutant when:
 
@@ -132,7 +132,8 @@ better than one that belongs to another mutant. If a commit is reverted and a fi
 source of an earlier run again, its mutants get their old history back.
 
 Rarely, a mutant's history goes to the wrong mutant: when some lines read the same and one of them is
-deleted or moved, or when a function is deleted and a new one next to it has some of the same lines.
+deleted, moved or a new copy, or when a function is deleted and a new one next to it has some of the
+same lines.
 
 **Measured** on 14 consecutive commits of one TypeScript project, with about 23,000 mutants
 each and several large refactorings: in files that kept their path, 97–100% of the mutants

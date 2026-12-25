@@ -13,9 +13,10 @@ pub(crate) struct Unchanged {
 }
 
 impl Unchanged {
-    /// Compares two sources as `git diff --histogram` does. If they differ in one block of lines
-    /// and it has a new line that the source before doesn't have, all lines outside of it are
-    /// unchanged.
+    /// Compares two sources as `git diff --histogram` does. If they differ in one block of lines,
+    /// all lines outside of it are unchanged under two conditions: the block has a new line that the
+    /// source before doesn't have, and none of its old or new lines reads the same as the line right
+    /// above or below it.
     pub(crate) fn between(before: &str, after: &str) -> Self {
         let mut input = InternedInput::default();
         input.update_before(lines(before));

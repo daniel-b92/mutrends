@@ -26,8 +26,11 @@
 //! - **A mutant on an unchanged line keeps its history.** If a commit replaces lines that follow
 //!   each other, or inserts some, every mutant on the other lines pairs with itself, and no mutant
 //!   of the new lines takes its history. This also holds if a report has only some of the file's
-//!   mutants. Two conditions: the new lines include one that the file didn't have before, and the
-//!   mutants keep their node type (new code can change how the lines after it are parsed).
+//!   mutants. Three conditions:
+//!   - The new lines include one that the file didn't have before.
+//!   - None of the new or replaced lines reads the same as the line right above or right below the
+//!     changed block.
+//!   - The mutants keep their node type (new code can change how the lines after it are parsed).
 //! - **A mutant on a changed line has no partner.** The lines of two partners read the same, and
 //!   both mutants are at the same place in them.
 //! - LF and CRLF are the same, if the file has no syntax errors. Else they can change node types,
@@ -47,6 +50,9 @@
 //!   take either of two lines for the one that stays. If a line is deleted on one side of a
 //!   mutant and one that reads the same is added on the other side, the diff can take that one for
 //!   unchanged, and the mutant's line for the one that moved.
+//! - The same goes for copied lines: if the new lines end with a copy of the line above them, or start
+//!   with one of the line below them, the diff can take the copy for the old line. Then the mutant of
+//!   the copy takes over the history, and the old one counts as new.
 //! - A line that a deleted function and a new one next to it have in common counts as unchanged,
 //!   so the new function's mutant takes over the history, as in `git blame`.
 //! - A renamed file or code moved to another file loses its history (task 13 of the roadmap).

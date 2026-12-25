@@ -31,9 +31,10 @@
 //!
 //! # What a result can be
 //!
-//! - *lost*: a mutant that an earlier run on `main` had counts as new. Most of these are intended,
-//!   since a mutant on a changed line is a new one, but the simulation counts it as the same one. One
-//!   that only runs of the pull request had may count as new: they are not part of the history,
+//! A mutant on a changed line is another mutant, as in the matching.
+//!
+//! - *lost*: a mutant that an earlier run on `main` had counts as new. One that only runs of the pull
+//!   request had may count as new: they are not part of the history,
 //! - *wrong*: it has the number that another mutant had first. This counts again in every later
 //!   run.
 //!
@@ -44,6 +45,11 @@
 //! - Rare bugs may not come up at all. So this doesn't replace a test of the example.
 //! - Some of the "wrong" results can't be avoided: nothing in the reports tells which of two lines
 //!   that read the same is the one that stayed. So there are none if every line is `unique`.
+//! - Even if every line is `unique`, some results of `Linear` are lost. There is no repository, so a
+//!   later push of a pull request is compared with the last run on `main`, also if that is newer than
+//!   what the pull request is based on.
+//! - If a line changes back to what it was, it has its old mutant again. The matching only finds that
+//!   one if the whole file is the same again, so it can count as lost.
 //! - There are no reverts, merge commits on `main`, runs of several engines, reruns of a commit or
 //!   lines with more than one mutant.
 
@@ -344,14 +350,23 @@ impl Display for Case {
     }
 }
 
-/// A line of a function. Its `id` stays the same however it is edited: that is the truth the
-/// matching is judged by.
+/// A line of a function. Its `id` stays the same however it is edited, so that edits find it again.
 #[derive(Clone, PartialEq)]
 struct Line {
     id: u32,
     is_mutant: bool,
     text: String,
 }
+
+impl Line {
+    /// Which mutant the line has. That is the truth the matching is judged by: the same line has the
+    /// same mutant, a changed one has another.
+    fn mutant(&self) -> LineMutant<'_> {
+        (self.id, &self.text)
+    }
+}
+
+type LineMutant<'a> = (u32, &'a str);
 
 #[derive(Clone, PartialEq)]
 struct Function {
@@ -392,13 +407,10 @@ fn mutants(source: &Source) -> BTreeMap<i64, &Line> {
 
 /// The mutants of `source` that `old` doesn't have or that read differently there.
 fn changed(source: &Source, old: &Source) -> HashSet<i64> {
-    let old: HashMap<u32, &str> = mutants(old)
-        .values()
-        .map(|line| (line.id, line.text.as_str()))
-        .collect();
+    let old: HashSet<LineMutant> = mutants(old).values().map(|line| line.mutant()).collect();
     mutants(source)
         .into_iter()
-        .filter(|(_, line)| old.get(&line.id) != Some(&line.text.as_str()))
+        .filter(|(_, line)| !old.contains(&line.mutant()))
         .map(|(number, _)| number)
         .collect()
 }
@@ -607,9 +619,9 @@ impl Simulated {
     fn judge(&self) -> Vec<Judged> {
         let db = self.history.rebuild();
         // The mutant that had each number first.
-        let mut owners: HashMap<i64, u32> = HashMap::new();
+        let mut owners: HashMap<i64, LineMutant> = HashMap::new();
         // Those `main` had.
-        let mut seen: HashSet<u32> = HashSet::new();
+        let mut seen: HashSet<LineMutant> = HashSet::new();
         let mut judged = Vec::new();
         for (i, run) in self.runs.iter().enumerate() {
             let truth = [mutants(&run.tree[0]), mutants(&run.tree[1])];
@@ -621,14 +633,14 @@ impl Simulated {
             let mut new = Vec::new();
             for ((path, line), number) in results {
                 let file = PATHS.iter().position(|p| *p == path).unwrap();
-                let id = truth[file][&line].id;
+                let mutant = truth[file][&line].mutant();
                 let outcome = match owners.get(&number) {
-                    Some(owner) if *owner == id => RIGHT,
+                    Some(owner) if *owner == mutant => RIGHT,
                     Some(_) => WRONG,
-                    None if seen.contains(&id) => LOST,
+                    None if seen.contains(&mutant) => LOST,
                     None => RIGHT,
                 };
-                new.push((number, id));
+                new.push((number, mutant));
                 judged.push(Judged {
                     run: i,
                     path,
@@ -637,10 +649,10 @@ impl Simulated {
                     outcome,
                 });
             }
-            for (number, id) in new {
-                owners.entry(number).or_insert(id);
+            for (number, mutant) in new {
+                owners.entry(number).or_insert(mutant);
                 if run.on_main {
-                    seen.insert(id);
+                    seen.insert(mutant);
                 }
             }
         }

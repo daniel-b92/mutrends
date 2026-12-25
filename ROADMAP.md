@@ -229,8 +229,8 @@ archive nor SQLite.
     command, since the fingerprints don't depend on a mutant's status.
   - The checkpoint is met. The three Dependabot commits match 100%. In files that keep their
     path, 97–100% of the mutants match from one commit to the next, and 92% from the first
-    commit to the last. 4 mutants outside the diff hunks don't match, and that is no bug: the
-    README of the test explains each. (Measured again with the matching of task 9.)
+    commit to the last. Every mutant outside the diff hunks matches. (Measured again with the
+    matching of task 9.)
   - Most of the lost history is code that moved into new files (#552, #556, #558), then file
     renames (#564). Over the whole range, 88.7% of all mutants keep their history. Task 13
     follows mutants across files.
@@ -322,13 +322,15 @@ archive nor SQLite.
       instead of 295,946, 0.02%), and 41 from the first commit to the last (20,300 instead of
       20,259).
     - On the random histories of `crates/store/examples/simulation.rs` (447,191 results, with much
-      harsher edits than real ones), 6,718 results go to a wrong mutant without them (15,957 with
-      them), and none if every line is unique. 18,860 are lost (3,814 with them), about 90% of them
-      because their line changed.
+      harsher edits than real ones), 6,718 results go to a wrong mutant without them, and none if
+      every line is unique. 2,229 are lost. With them, it was 38,145 and 1,890, since each match on a
+      changed line counts as wrong. Even if a mutant on a changed line counted as the same one, as
+      the simulation did at first, 15,957 were wrong with them.
     - The price: reformatting code, or moving it within a file, loses the history of its mutants.
       Ignoring the indentation in the line diff was tried and left out: it gained 14 matches on the 14
-      reports (21 more, 7 fewer), and the simulation had 372 more wrong and 149 more lost results. A
-      project that reformats often could look different, so measure on one before trying it again.
+      reports (21 more, 7 fewer), and the simulation had 372 more wrong and 149 more lost results,
+      counted as at first. A project that reformats often could look different, so measure on one
+      before trying it again.
   - Checked on the 14 reports of task 5: 321,881 results, 295,946 of them of a mutant seen
     before, and 25,935 mutants. It took 3 s, and the database has 17 MB (about 1.2 MB per run).
 

@@ -494,6 +494,10 @@ fn check_changed_lines(
 /// history. Also the other way round, if a report has only some of the mutants, and with other line
 /// endings.
 ///
+/// At least one of the new lines is one that the file doesn't have. The others can be copies of its
+/// lines, but then neither the new lines nor the replaced ones may read like the line right above or
+/// below them.
+///
 /// The new lines have mutants like those of `file`. Mutants whose node type changed, since the new
 /// code is parsed in another way, are left out: their `fuzzy_key` is another one. Each report is
 /// checked for that itself. The new lines can break the syntax, and then the line endings can change
@@ -502,7 +506,7 @@ fn check_unchanged_lines(
     path: &str,
     file: &FileResult,
     (from, to): (Index, Index),
-    new_lines: usize,
+    new_lines: &[Option<Index>],
     keep: &[bool],
 ) -> Result<(), TestCaseError> {
     let lines: Vec<&str> = file.source.split_inclusive('\n').collect();
@@ -511,10 +515,27 @@ fn check_unchanged_lines(
     if from > 0 && !lines[from - 1].ends_with('\n') {
         return Ok(());
     }
-    // No other line reads the same, but the code in them is that of other lines.
-    let inserted: String = (0..new_lines)
-        .map(|i| format!("  if (v > 0) a(); else h{i}(a + b);\n"))
+    let text = |line: usize| lines[line].trim_end_matches(['\r', '\n']);
+    // No other line reads like one that isn't a copy, but the code in it is that of other lines.
+    let inserted: String = (0..)
+        .zip(new_lines)
+        .map(|(i, copy)| match copy {
+            Some(copy) if !lines.is_empty() => format!("{}\n", text(copy.index(lines.len()))),
+            _ => format!("  if (v > 0) a(); else h{i}(a + b);\n"),
+        })
         .collect();
+    // Known limitation: if one of the changed lines reads like the line right above or below them, the
+    // diff can take either for the unchanged one. That is no problem if no new line is a copy.
+    if new_lines.iter().any(Option::is_some) {
+        // After the last `\n`, there is an empty line.
+        let above = from.checked_sub(1).map(text);
+        let below = (to < lines.len()).then(|| text(to)).or(Some(""));
+        let mut changed = inserted.lines().chain((from..to).map(text));
+        if changed.any(|line| [above, below].contains(&Some(line))) {
+            return Ok(());
+        }
+    }
+    let new_lines = new_lines.len();
     let start = lines[..from].concat().len();
     let mut after = file.clone();
     after.source = format!(
@@ -768,6 +789,13 @@ fn flags() -> impl Strategy<Value = Vec<bool>> {
     prop::collection::vec(any::<bool>(), 1..8)
 }
 
+/// Lines for [`check_unchanged_lines`]: copies of the file's lines, and at least one that it doesn't
+/// have.
+fn new_lines() -> impl Strategy<Value = Vec<Option<Index>>> {
+    prop::collection::vec(prop::option::of(any::<Index>()), 1..5)
+        .prop_filter("one line is new", |lines| lines.iter().any(Option::is_none))
+}
+
 proptest! {
     #[test]
     fn generated_files_keep_the_guarantees(
@@ -796,18 +824,18 @@ proptest! {
 
     #[test]
     fn mutants_on_unchanged_lines_keep_their_history(
-        (path, file) in generated(), lines in any::<(Index, Index)>(), new_lines in 1..4usize,
+        (path, file) in generated(), lines in any::<(Index, Index)>(), new_lines in new_lines(),
         keep in flags(),
     ) {
-        check_unchanged_lines(&path, &file, lines, new_lines, &keep)?;
+        check_unchanged_lines(&path, &file, lines, &new_lines, &keep)?;
     }
 
     #[test]
     fn mutants_on_unchanged_lines_of_real_files_keep_their_history(
-        (path, file) in fixture(), lines in any::<(Index, Index)>(), new_lines in 1..4usize,
+        (path, file) in fixture(), lines in any::<(Index, Index)>(), new_lines in new_lines(),
         keep in flags(),
     ) {
-        check_unchanged_lines(&path, &file, lines, new_lines, &keep)?;
+        check_unchanged_lines(&path, &file, lines, &new_lines, &keep)?;
     }
 
     #[test]

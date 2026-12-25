@@ -98,7 +98,7 @@ pub struct Fingerprint {
     /// above the mutant can shift it: see the module docs.
     pub id: MutantId,
     /// Identifies the mutant independently of the name of its function. Not unique: identical
-    /// mutants in different functions share it.
+    /// mutants share it, in the same function or in different ones.
     pub fuzzy_key: MutantId,
     /// Identifies the mutant among those of the same source, whichever of them a report has.
     /// Unique within the file. It is the `id`, except for a mutant without text, whose `id`

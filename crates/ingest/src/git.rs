@@ -117,10 +117,7 @@ impl GitContext {
     ///
     /// `dir` may be any directory inside the work tree, e.g. where the engine runs.
     pub fn capture(dir: &Path) -> Result<Self, GitError> {
-        let repo = gix::discover(dir).map_err(|e| GitError::NotARepository {
-            dir: dir.to_path_buf(),
-            reason: e.to_string(),
-        })?;
+        let repo = discover(dir)?;
         let root = root(&repo)?.ok_or_else(|| GitError::Bare(repo.git_dir().to_path_buf()))?;
         let read = |e: &dyn std::fmt::Display| GitError::Read {
             root: root.clone(),
@@ -149,6 +146,17 @@ impl GitContext {
             changed,
         })
     }
+}
+
+/// The repository that contains `dir`.
+fn discover(dir: &Path) -> Result<gix::Repository, GitError> {
+    gix::discover(dir).map_err(|e| GitError::NotARepository {
+        dir: dir.to_path_buf(),
+        // It repeats the path.
+        reason: e
+            .to_string()
+            .replace(&dir.display().to_string(), &shown(dir)),
+    })
 }
 
 /// The top directory of the work tree of `repo`, absolute and with symlinks resolved. `None`
@@ -193,10 +201,7 @@ pub struct Commits {
 impl Commits {
     /// Opens the repository that contains `dir`.
     pub fn open(dir: &Path) -> Result<Self, GitError> {
-        let repo = gix::discover(dir).map_err(|e| GitError::NotARepository {
-            dir: dir.to_path_buf(),
-            reason: e.to_string(),
-        })?;
+        let repo = discover(dir)?;
         let root = root(&repo)?;
         Ok(Self { repo, root })
     }

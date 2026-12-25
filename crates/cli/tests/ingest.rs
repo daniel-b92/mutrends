@@ -683,17 +683,22 @@ fn a_wrong_run_directory_is_refused() {
 
     let outside = TempDir::new().unwrap();
     let args = ["--run-dir", outside.path().to_str().unwrap()];
-    refused(&repo, &repo.ingest(&report, &args));
+    let error = refused(&repo, &repo.ingest(&report, &args));
+    assert!(error.contains("no git repository found"), "{error}");
+    assert!(!error.contains(r"\\?\"), "{error}");
 }
 
-/// Windows limits most paths to 260 characters. The top of this work tree is shorter, the files in
-/// its archive are not.
+/// Windows limits most paths to 260 characters. The top of this work tree is shorter, its database
+/// and the files in its archive are not.
 #[test]
 fn the_path_of_the_work_tree_may_be_long() {
     let repo = Repo::new(&["a.js"]);
     let parent = TempDir::new().unwrap();
     let length = parent.path().to_str().unwrap().len();
-    let long = parent.path().join("d".repeat(214 - length));
+    // 240 with the separator, or more if the temporary directory already has a long path.
+    let long = parent
+        .path()
+        .join("d".repeat(239_usize.saturating_sub(length).max(1)));
     fs::create_dir(&long).unwrap();
     // git has the same limit, so its files are elsewhere.
     let git_dir = TempDir::new().unwrap();
@@ -716,6 +721,10 @@ fn the_path_of_the_work_tree_may_be_long() {
     let ids = archive.runs().unwrap();
     assert_eq!(ids.len(), 1);
     assert!(archive.path(&ids[0]).to_str().unwrap().len() > 260);
+    // Without the `\\?\` of a canonical path.
+    let db = Path::new(long).join(".mutrends/history.db");
+    assert!(db.exists());
+    assert!(db.to_str().unwrap().len() > 260);
 }
 
 #[test]

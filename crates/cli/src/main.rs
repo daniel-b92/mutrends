@@ -9,7 +9,7 @@ use std::process::ExitCode;
 
 use clap::builder::NonEmptyStringValueParser;
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use mutrends_archive::{Archive, Mode, Origin};
+use mutrends_archive::{Archive, Mode, Origin, shown};
 use mutrends_ingest::git::Commits;
 use mutrends_ingest::ingest::{CiBranch, IngestError, Outcome, Request, Stored, ingest};
 use mutrends_store::{RebuildError, Summary, rebuild};
@@ -249,7 +249,7 @@ fn run_rebuild(main: &str) -> Result<(), Box<dyn Error>> {
     let root = commits.root().ok_or_else(|| {
         format!(
             "{} is in a bare repository, which has no archive",
-            current_dir.display()
+            shown(&current_dir)
         )
     })?;
     // Windows limits the length of paths that are not canonical.
@@ -283,6 +283,14 @@ fn run_rebuild(main: &str) -> Result<(), Box<dyn Error>> {
             count(summary.unreadable.len(), "commit"),
             first.commit,
             first.reason
+        );
+    }
+    if let Some(leftover) = &summary.leftover {
+        let _ = writeln!(
+            io::stderr(),
+            "warning: the old database was replaced but could not be deleted. What is left of it \
+             is in {}, which you can delete.",
+            shown(leftover)
         );
     }
     Ok(())

@@ -41,9 +41,10 @@
 //!   conditions that [`mutrends_ingest::matching`] lists.
 //! - A rebuild that fails or is interrupted leaves the old database as it was. The one exception:
 //!   if SQLite left files next to it, such as after a crash of a tool that wrote to it, they are
-//!   moved away together with it, since they would damage the new one. If the rebuild is stopped at
-//!   that moment, or can't move them back after an error, the old database is in a directory
-//!   `.tmp-*` next to where it was. The error names it.
+//!   moved away together with it, since they would damage the new one. If the rebuild then fails and
+//!   can't move the old database back, it is in a directory `.tmp-*` next to where it was, with
+//!   those files, and the error names the directory. It is also there if the rebuild is killed at
+//!   that moment, but then nothing names it.
 //!
 //! A run that is damaged or can't be read stops the rebuild: a history with a silent gap would be
 //! worse. So do runs whose commits are their own ancestors, according to their parents. A single
@@ -122,7 +123,8 @@ const _: () = assert!(mutrends_ingest::fingerprint::VERSION == 1);
 
 const SCHEMA: &str = include_str!("schema.sql");
 
-/// Why the database could not be rebuilt. The old one is left as it was.
+/// Why the database could not be rebuilt. The old one is left as it was, except if the error says
+/// that it could not be moved back (see the guarantees in the module docs).
 #[derive(Debug, thiserror::Error)]
 pub enum RebuildError {
     #[error("no runs in {}: add one with `mutrends ingest`", shown(dir))]
@@ -172,6 +174,8 @@ pub struct Summary {
     /// The commits whose parents were needed but that the repository can't read, by id. The
     /// histories can be less precise there.
     pub unreadable: Vec<Unreadable>,
+    /// The directory with what is left of the old database, if it could not be deleted.
+    pub leftover: Option<PathBuf>,
 }
 
 impl Summary {
@@ -298,11 +302,14 @@ pub fn rebuild(
     connection.close().map_err(|(_, source)| database(source))?;
 
     temp.as_file().sync_all().map_err(io)?;
-    replace(db, dir, temp).map_err(io)?;
+    let leftover = replace(db, dir, temp).map_err(io)?;
     // Makes the new name survive a power failure. The database is in place even if this fails.
     #[cfg(unix)]
     let _ = File::open(dir).and_then(|dir| dir.sync_all());
-    Ok(summary)
+    Ok(Summary {
+        leftover,
+        ..summary
+    })
 }
 
 /// Whether later runs continue this one. The others are only compared with the history.
@@ -315,11 +322,13 @@ fn in_history(run: &RunMetadata, main: &str) -> bool {
 }
 
 /// Gives the database in `temp` the name `db`, which is in `dir`. If that fails, the old database is
-/// still there.
-fn replace(db: &Path, dir: &Path, temp: NamedTempFile) -> io::Result<()> {
+/// still there, or the error says where it is.
+///
+/// Returns the directory with the old database if it was replaced but could not be deleted.
+fn replace(db: &Path, dir: &Path, temp: NamedTempFile) -> io::Result<Option<PathBuf>> {
     let side_files = side_files(db)?;
     if side_files.is_empty() {
-        return temp.persist(db).map(drop).map_err(|e| e.error);
+        return temp.persist(db).map(|_| None).map_err(|e| e.error);
     }
     // SQLite would apply the side files to the new database. They are only deleted once that is in
     // place, together with `aside`.
@@ -341,20 +350,35 @@ fn replace(db: &Path, dir: &Path, temp: NamedTempFile) -> io::Result<()> {
         temp.persist(db).map(drop).map_err(|e| e.error)
     };
     let Err(error) = try_replace() else {
-        return Ok(());
+        let path = aside.path().to_path_buf();
+        return Ok(aside.close().is_err().then_some(path));
     };
-    for (from, to) in moved.iter().rev() {
-        if let Err(e) = fs::rename(to, from) {
-            return Err(io::Error::new(
-                error.kind(),
-                format!(
-                    "{error}. The old database could not be moved back ({e}), it is in {}",
-                    shown(&aside.keep())
-                ),
-            ));
-        }
+    if let Err(e) = move_back(&moved) {
+        return Err(io::Error::new(
+            error.kind(),
+            format!(
+                "{error}. The old database could not be moved back ({e}), it is in {}",
+                shown(&aside.keep())
+            ),
+        ));
     }
     Err(error)
+}
+
+/// Undoes the moves in `moved`, given as from and to, the last one first. If one can't be undone,
+/// those already undone are made again: the old database can be damaged without its side files, so
+/// they stay together.
+fn move_back(moved: &[(&Path, PathBuf)]) -> io::Result<()> {
+    for (i, (from, to)) in moved.iter().enumerate().rev() {
+        if let Err(error) = fs::rename(to, from) {
+            for (from, to) in &moved[i + 1..] {
+                // They were just moved the other way. If this fails too, nothing else can be done.
+                let _ = fs::rename(from, to);
+            }
+            return Err(error);
+        }
+    }
+    Ok(())
 }
 
 /// The files that SQLite left next to the database, if there are any.
@@ -637,4 +661,41 @@ fn temp_file(dir: &Path) -> io::Result<NamedTempFile> {
     #[cfg(unix)]
     builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666));
     builder.tempfile_in(dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_database_that_cannot_be_moved_back_keeps_its_side_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let aside = dir.path().join("aside");
+        fs::create_dir(&aside).unwrap();
+        let names = ["history.db", "history.db-journal", "history.db-wal"];
+        let paths = names.map(|name| dir.path().join(name));
+        let mut moved = Vec::new();
+        for (name, from) in names.iter().zip(&paths) {
+            let to = aside.join(name);
+            fs::write(&to, name).unwrap();
+            moved.push((from.as_path(), to));
+        }
+        // A file can't take the place of a directory.
+        fs::create_dir(&paths[0]).unwrap();
+
+        move_back(&moved).unwrap_err();
+
+        for (name, (from, to)) in names.iter().zip(&moved) {
+            assert_eq!(fs::read_to_string(to).unwrap(), *name);
+            assert!(!from.is_file(), "{name}");
+        }
+
+        fs::remove_dir(&paths[0]).unwrap();
+        move_back(&moved).unwrap();
+
+        for (name, (from, to)) in names.iter().zip(&moved) {
+            assert_eq!(fs::read_to_string(from).unwrap(), *name);
+            assert!(!to.exists(), "{name}");
+        }
+    }
 }

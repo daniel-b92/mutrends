@@ -221,6 +221,33 @@ fn a_side_file_that_cannot_be_moved_leaves_the_old_database() {
     assert_eq!(temporary_files(history.dir.path()), 0);
 }
 
+/// On Windows, that can happen while another program has the old database open.
+#[cfg(unix)]
+#[test]
+fn an_old_database_that_cannot_be_deleted_is_named() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let history = some_history();
+    assert_eq!(history.try_rebuild().unwrap().leftover, None);
+    // Can be moved, but only root can delete the file in it.
+    let wal = history.dir.path().join("history.db-wal");
+    let locked = wal.join("locked");
+    fs::create_dir_all(&locked).unwrap();
+    fs::write(locked.join("file"), "").unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o500)).unwrap();
+
+    let summary = history.try_rebuild().unwrap();
+
+    assert!(!wal.exists());
+    let Some(leftover) = summary.leftover else {
+        eprintln!("skipped: the directory was deleted, running as root?");
+        return;
+    };
+    let locked = leftover.join("history.db-wal/locked");
+    assert!(locked.exists());
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
 #[test]
 fn a_report_that_does_not_parse_stops_the_rebuild() {
     let history = History::new();

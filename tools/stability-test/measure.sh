@@ -27,7 +27,8 @@ pairs=()
 for ((i = 1; i < ${#commits[@]}; i++)); do pairs+=("$((i - 1)) $i"); done
 pairs+=("0 $((${#commits[@]} - 1))")
 
-printf '%-27s %8s %8s %8s %10s %9s %9s %8s\n' pair before after matched same-path only-old only-new outside
+printf '%-27s %8s %8s %8s %10s %9s %9s %8s %8s\n' \
+    pair before after matched same-path only-old only-new skipped outside
 for pair in "${pairs[@]}"; do
     read -r a b <<<"$pair"
     before=$results/reports/$(name "$a").json
@@ -49,12 +50,14 @@ for pair in "${pairs[@]}"; do
     "$match" "$before" "$after" "$base.diff" >"$base.txt"
 
     field() { sed -n "s/^$1: *\([0-9]*\).*/\1/p" "$base.txt"; }
-    printf '%-27s %8s %8s %8s %10s %9s %9s %8s\n' "$(name "$a")..$(name "$b")" \
+    printf '%-27s %8s %8s %8s %10s %9s %9s %8s %8s\n' "$(name "$a")..$(name "$b")" \
         "$(field 'mutants before')" "$(field 'mutants after')" "$(field matched)" \
         "$(sed -n 's/^matched at the same path: *\([0-9.]*%\).*/\1/p' "$base.txt")" \
         "$(field 'in a file only before')" "$(field 'in a file only after')" \
+        "$(grep -c '^skipped ' "$base.txt" || true)" \
         "$(field 'unmatched outside the hunks')"
 done
 echo
 echo "same-path: matched mutants of the old report's files that the new one still has."
+echo "skipped:   files that can't be fingerprinted; each is listed in its .txt file."
 echo "outside:   unmatched mutants outside every changed hunk; each is listed in its .txt file."

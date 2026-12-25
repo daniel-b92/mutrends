@@ -111,6 +111,37 @@ fn a_damaged_run_stops_the_rebuild_and_leaves_the_old_database() {
     assert_eq!(temporary_files(history.dir.path()), 0);
 }
 
+/// SQLite doesn't let Windows replace a database that it has open.
+#[test]
+fn a_database_that_is_open_elsewhere_is_replaced_except_on_windows() {
+    let history = some_history();
+    history.rebuild();
+    let old = fs::read(history.db_path()).unwrap();
+    history.add(run("4", "3"), &[file("a.js", "")]);
+    let reader = Connection::open(history.db_path()).unwrap();
+    let runs = || {
+        reader
+            .query_row("SELECT count(*) FROM runs", [], |row| row.get::<_, i64>(0))
+            .unwrap()
+    };
+    assert_eq!(runs(), 4);
+
+    let result = history.try_rebuild();
+
+    if cfg!(windows) {
+        let error = result.unwrap_err();
+        assert!(matches!(error, RebuildError::Io { .. }), "{error}");
+        assert_eq!(fs::read(history.db_path()).unwrap(), old);
+    } else {
+        assert_eq!(result.unwrap().runs, 5);
+    }
+    // The reader keeps the database it opened.
+    assert_eq!(runs(), 4);
+    assert_eq!(temporary_files(history.dir.path()), 0);
+    drop(reader);
+    assert_eq!(history.try_rebuild().unwrap().runs, 5);
+}
+
 #[test]
 fn files_sqlite_left_next_to_the_old_database_do_not_get_into_the_new_one() {
     let history = some_history();
@@ -135,11 +166,107 @@ fn files_sqlite_left_next_to_the_old_database_do_not_get_into_the_new_one() {
     for suffix in ["-wal", "-shm", "-journal"] {
         assert!(!beside(suffix).exists(), "{suffix}");
     }
+    assert_eq!(temporary_files(history.dir.path()), 0);
     let rebuilt = common::Db {
         connection: Connection::open(&db).unwrap(),
         summary: Default::default(),
     };
     assert_eq!(rebuilt.dump(), expected);
+}
+
+/// Such a file can't be moved while another program has it open on Windows, e.g. a virus scanner.
+#[test]
+fn a_side_file_that_cannot_be_moved_leaves_the_old_database() {
+    let history = some_history();
+    history.rebuild();
+    let old = fs::read(history.db_path()).unwrap();
+    let journal = history.dir.path().join("history.db-journal");
+    let wal = history.dir.path().join("history.db-wal");
+    fs::write(&journal, "old").unwrap();
+    #[cfg(windows)]
+    let open = {
+        use std::os::windows::fs::OpenOptionsExt;
+        fs::write(&wal, "old").unwrap();
+        let mut options = fs::OpenOptions::new();
+        options.read(true).share_mode(0).open(&wal).unwrap()
+    };
+    // Elsewhere, a directory that isn't writable can't be moved into another one, except by root.
+    #[cfg(unix)]
+    let set_mode = |mode| {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&wal, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    #[cfg(unix)]
+    {
+        fs::create_dir(&wal).unwrap();
+        set_mode(0o500);
+    }
+
+    let result = history.try_rebuild();
+
+    #[cfg(windows)]
+    drop(open);
+    #[cfg(unix)]
+    if result.is_ok() {
+        eprintln!("skipped: the directory was moved, running as root?");
+        return;
+    }
+    #[cfg(unix)]
+    set_mode(0o700);
+    let error = result.unwrap_err();
+    assert!(matches!(error, RebuildError::Io { .. }), "{error}");
+    assert_eq!(fs::read(history.db_path()).unwrap(), old);
+    assert_eq!(fs::read(&journal).unwrap(), b"old");
+    assert!(wal.exists());
+    assert_eq!(temporary_files(history.dir.path()), 0);
+}
+
+/// On Windows, that can happen while another program has the old database open.
+#[cfg(unix)]
+#[test]
+fn an_old_database_that_cannot_be_deleted_is_named() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let history = some_history();
+    assert_eq!(history.try_rebuild().unwrap().leftover, None);
+    // Can be moved, but only root can delete the file in it.
+    let wal = history.dir.path().join("history.db-wal");
+    let locked = wal.join("locked");
+    fs::create_dir_all(&locked).unwrap();
+    fs::write(locked.join("file"), "").unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o500)).unwrap();
+
+    let summary = history.try_rebuild().unwrap();
+
+    assert!(!wal.exists());
+    let Some(leftover) = summary.leftover else {
+        eprintln!("skipped: the directory was deleted, running as root?");
+        return;
+    };
+    let locked = leftover.join("history.db-wal/locked");
+    assert!(locked.exists());
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+/// Libraries can add the path of a temporary file, as Windows writes it.
+#[cfg(unix)]
+#[test]
+fn a_directory_that_is_not_writable_gives_the_error_of_the_system() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let history = some_history();
+    let dir = history.dir.path().join("locked");
+    fs::create_dir(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+
+    let result = rebuild(&history.archive, None, "main", &dir.join("history.db"));
+
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    match result {
+        Ok(_) => eprintln!("skipped: the database was written, running as root?"),
+        Err(RebuildError::Io { source, .. }) => assert!(source.raw_os_error().is_some()),
+        Err(error) => panic!("{error}"),
+    }
 }
 
 #[test]

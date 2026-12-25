@@ -13,7 +13,17 @@ env:
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    strategy:
+      # A failure on one system says nothing about the others.
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        # PowerShell, the default on Windows, goes on after a failed command and splits
+        # `rustfmt,clippy` into two arguments.
+        shell: bash
     steps:
       - uses: actions/checkout@v7
       - name: Install Rust
@@ -21,8 +31,11 @@ jobs:
           rustup toolchain install stable --profile minimal --component rustfmt,clippy
           rustup default stable
       - name: Format
+        if: runner.os == 'Linux'
         run: cargo fmt --all --check
+      # Windows too, since it builds other code than Unix.
       - name: Lint
+        if: runner.os != 'macOS'
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Test
         run: cargo test --workspace --locked

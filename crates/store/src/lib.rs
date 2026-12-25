@@ -40,15 +40,25 @@
 //! - Between a run and its base, a mutant on an unchanged line keeps its history, under the
 //!   conditions that [`mutrends_ingest::matching`] lists.
 //! - A rebuild that fails or is interrupted leaves the old database as it was. The one exception:
-//!   if SQLite left files next to it, such as after a crash of a tool that wrote to it, a rebuild
-//!   that is stopped while it replaces the database can leave none. Those files would damage the
-//!   new one.
+//!   if SQLite left files next to it, such as after a crash of a tool that wrote to it, they are
+//!   moved away together with it, since they would damage the new one. If the rebuild then fails and
+//!   can't move the old database back, it is in a directory `.tmp-*` next to where it was, with
+//!   those files, and the error names the directory and any file that is not in it. It is also
+//!   there if the rebuild is killed at that moment, but then nothing names it, and some of those
+//!   files can still be where they were. The next rebuild deletes them there, so move them to the
+//!   old database first to keep it.
 //!
 //! A run that is damaged or can't be read stops the rebuild: a history with a silent gap would be
 //! worse. So do runs whose commits are their own ancestors, according to their parents. A single
 //! source file that can't be fingerprinted is skipped.
 //!
 //! # Known limitations
+//!
+//! - On Windows, a rebuild fails while another program has the database open, such as a SQLite
+//!   browser: Windows doesn't let it be replaced. The old database is left as it was.
+//! - If SQLite left files next to the old database, a power failure while it is replaced can leave
+//!   no database, where a directory can't be synced (on Windows and some network file systems) or
+//!   the file system has no journal. Another rebuild creates it.
 //!
 //! What the history covers:
 //!
@@ -94,16 +104,15 @@ mod history;
 mod lineage;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs;
-#[cfg(unix)]
-use std::fs::File;
+use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 
-use mutrends_archive::{Archive, ArchiveError, Mode, Origin, RunId, RunMetadata};
+use mutrends_archive::{Archive, ArchiveError, Mode, Origin, RunId, RunMetadata, shown, shown_in};
 use mutrends_ingest::git::Commits;
 use mutrends_ingest::report::{MutantStatus, Report, ReportError};
 use rusqlite::{Connection, Transaction, params};
+use tempfile::NamedTempFile;
 
 use crate::history::{History, Placed};
 use crate::lineage::{Cycle, Lineage, Node, lineage};
@@ -117,14 +126,15 @@ const _: () = assert!(mutrends_ingest::fingerprint::VERSION == 1);
 
 const SCHEMA: &str = include_str!("schema.sql");
 
-/// Why the database could not be rebuilt. The old one is left as it was.
+/// Why the database could not be rebuilt. The old one is left as it was, except if the error says
+/// that it could not be moved back (see the guarantees in the module docs).
 #[derive(Debug, thiserror::Error)]
 pub enum RebuildError {
-    #[error("no runs in {}: add one with `mutrends ingest`", dir.display())]
+    #[error("no runs in {}: add one with `mutrends ingest`", shown(dir))]
     NoRuns { dir: PathBuf },
     #[error(transparent)]
     Archive(#[from] ArchiveError),
-    #[error("{}: {source}", path.display())]
+    #[error("{}: {source}", shown(path))]
     Report { path: PathBuf, source: ReportError },
     /// The runs whose commits would be their own ancestors.
     #[error(
@@ -133,19 +143,24 @@ pub enum RebuildError {
         list(runs)
     )]
     Cycle { runs: Vec<PathBuf> },
-    #[error("writing {} failed: {source}", path.display())]
+    // SQLite names the temporary file, which is in the same directory.
+    #[error(
+        "writing {} failed: {}",
+        shown(path),
+        shown_in(source, path.parent().unwrap_or(path))
+    )]
     Database {
         path: PathBuf,
         source: rusqlite::Error,
     },
-    #[error("writing {} failed: {source}", path.display())]
+    #[error("writing {} failed: {source}", shown(path))]
     Io { path: PathBuf, source: io::Error },
-    #[error("writing {} failed: its references are inconsistent", path.display())]
+    #[error("writing {} failed: its references are inconsistent", shown(path))]
     Inconsistent { path: PathBuf },
 }
 
 fn list(paths: &[PathBuf]) -> String {
-    let paths: Vec<_> = paths.iter().map(|p| p.display().to_string()).collect();
+    let paths: Vec<_> = paths.iter().map(|p| shown(p)).collect();
     paths.join(", ")
 }
 
@@ -167,6 +182,8 @@ pub struct Summary {
     /// The commits whose parents were needed but that the repository can't read, by id. The
     /// histories can be less precise there.
     pub unreadable: Vec<Unreadable>,
+    /// The directory with what is left of the old database, if it could not be deleted.
+    pub leftover: Option<PathBuf>,
 }
 
 impl Summary {
@@ -293,12 +310,11 @@ pub fn rebuild(
     connection.close().map_err(|(_, source)| database(source))?;
 
     temp.as_file().sync_all().map_err(io)?;
-    remove_side_files(db).map_err(io)?;
-    temp.persist(db).map_err(|e| io(e.error))?;
-    // Makes the new name survive a power failure. The database is in place even if this fails.
-    #[cfg(unix)]
-    let _ = File::open(dir).and_then(|dir| dir.sync_all());
-    Ok(summary)
+    let leftover = replace(db, dir, temp).map_err(io)?;
+    Ok(Summary {
+        leftover,
+        ..summary
+    })
 }
 
 /// Whether later runs continue this one. The others are only compared with the history.
@@ -310,9 +326,93 @@ fn in_history(run: &RunMetadata, main: &str) -> bool {
     has_all_mutants && !run.is_ephemeral() && run.branch.as_deref() == Some(main)
 }
 
-/// Removes the files that SQLite left next to the old database, if there are any: it would apply
-/// them to the new one. The old database goes first, since it can be damaged without them.
-fn remove_side_files(db: &Path) -> io::Result<()> {
+/// Gives the database in `temp` the name `db`, which is in `dir`. If that fails, the old database is
+/// still there, or the error says where it is.
+///
+/// Returns the directory with the old database if it was replaced but could not be deleted.
+fn replace(db: &Path, dir: &Path, temp: NamedTempFile) -> io::Result<Option<PathBuf>> {
+    let side_files = side_files(db)?;
+    if side_files.is_empty() {
+        temp.persist(db).map_err(|e| e.error)?;
+        sync_dir(dir);
+        return Ok(None);
+    }
+    // SQLite would apply the side files to the new database. They are only deleted once that is in
+    // place, together with `aside`.
+    let aside = temp.path().with_extension("old");
+    fs::create_dir(&aside)?;
+    let mut moved = Vec::new();
+    let try_replace = || {
+        // The old database goes first and comes back last, since it can be damaged without them.
+        for from in std::iter::once(db).chain(side_files.iter().map(PathBuf::as_path)) {
+            let Some(name) = from.file_name() else {
+                continue;
+            };
+            let to = aside.join(name);
+            match fs::rename(from, &to) {
+                Ok(()) => moved.push((from, to)),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        temp.persist(db).map(drop).map_err(|e| e.error)
+    };
+    let Err(error) = try_replace() else {
+        // Before the old database is deleted, so that a power failure leaves one of the two.
+        sync_dir(dir);
+        return Ok(fs::remove_dir_all(&aside).is_err().then_some(aside));
+    };
+    if let Err(NotMovedBack { source, apart }) = move_back(&moved, |from, to| fs::rename(from, to))
+    {
+        let mut message = format!(
+            "{error}. The old database could not be moved back ({source}), it is in {}",
+            shown(&aside)
+        );
+        if !apart.is_empty() {
+            message += &format!(
+                ". These files belong to it, but could not be moved there: {}. Move them there \
+                 before the next rebuild, which deletes them",
+                list(&apart)
+            );
+        }
+        return Err(io::Error::new(error.kind(), message));
+    }
+    // Empty again.
+    let _ = fs::remove_dir(&aside);
+    Err(error)
+}
+
+/// Why the old database is not back at its place.
+#[derive(Debug)]
+struct NotMovedBack {
+    source: io::Error,
+    /// Its side files that are back, since they could not be moved away again.
+    apart: Vec<PathBuf>,
+}
+
+/// Undoes the moves in `moved`, given as from and to, the last one first. If one can't be undone,
+/// those already undone are made again: the old database can be damaged without its side files, so
+/// they stay together. `rename` is [`fs::rename`], except in tests.
+fn move_back(
+    moved: &[(&Path, PathBuf)],
+    mut rename: impl FnMut(&Path, &Path) -> io::Result<()>,
+) -> Result<(), NotMovedBack> {
+    for (i, (from, to)) in moved.iter().enumerate().rev() {
+        if let Err(source) = rename(to, from) {
+            let mut apart = Vec::new();
+            for (from, to) in &moved[i + 1..] {
+                if rename(from, to).is_err() {
+                    apart.push(from.to_path_buf());
+                }
+            }
+            return Err(NotMovedBack { source, apart });
+        }
+    }
+    Ok(())
+}
+
+/// The files that SQLite left next to the database, if there are any.
+fn side_files(db: &Path) -> io::Result<Vec<PathBuf>> {
     let mut left = Vec::new();
     for suffix in ["-journal", "-wal", "-shm"] {
         let mut path = db.as_os_str().to_owned();
@@ -322,16 +422,7 @@ fn remove_side_files(db: &Path) -> io::Result<()> {
             left.push(path);
         }
     }
-    if left.is_empty() {
-        return Ok(());
-    }
-    for path in std::iter::once(db).chain(left.iter().map(PathBuf::as_path)) {
-        match fs::remove_file(path) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-            _ => {}
-        }
-    }
-    Ok(())
+    Ok(left)
 }
 
 /// Places every run of the archive in the history and writes it.
@@ -593,11 +684,84 @@ fn status_name(status: MutantStatus) -> &'static str {
 }
 
 /// A temporary file in `dir`, removed on drop.
-fn temp_file(dir: &Path) -> io::Result<tempfile::NamedTempFile> {
-    let mut builder = tempfile::Builder::new();
-    builder.prefix(".tmp-");
-    // Like any new file, limited by the umask. Temporary files are private by default.
-    #[cfg(unix)]
-    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666));
-    builder.tempfile_in(dir)
+fn temp_file(dir: &Path) -> io::Result<NamedTempFile> {
+    // Opened here, so that it gets the permissions of any new file and that errors are those of the
+    // system. `tempfile_in` makes it private, and adds its path to the errors.
+    tempfile::Builder::new()
+        .prefix(".tmp-")
+        .make_in(dir, |path| {
+            File::options()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(path)
+        })
+}
+
+/// Makes new names in `dir` survive a power failure, where a directory can be synced.
+fn sync_dir(dir: &Path) {
+    // Only Unix can open a directory.
+    if cfg!(unix) {
+        let _ = File::open(dir).and_then(|dir| dir.sync_all());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_database_that_cannot_be_moved_back_keeps_its_side_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let aside = dir.path().join("aside");
+        fs::create_dir(&aside).unwrap();
+        let names = ["history.db", "history.db-journal", "history.db-wal"];
+        let paths = names.map(|name| dir.path().join(name));
+        let mut moved = Vec::new();
+        for (name, from) in names.iter().zip(&paths) {
+            let to = aside.join(name);
+            fs::write(&to, name).unwrap();
+            moved.push((from.as_path(), to));
+        }
+        // A file can't take the place of a directory.
+        fs::create_dir(&paths[0]).unwrap();
+
+        let error = move_back(&moved, |from, to| fs::rename(from, to)).unwrap_err();
+
+        assert_eq!(error.apart, Vec::<PathBuf>::new());
+
+        for (name, (from, to)) in names.iter().zip(&moved) {
+            assert_eq!(fs::read_to_string(to).unwrap(), *name);
+            assert!(!from.is_file(), "{name}");
+        }
+
+        fs::remove_dir(&paths[0]).unwrap();
+        move_back(&moved, |from, to| fs::rename(from, to)).unwrap();
+
+        for (name, (from, to)) in names.iter().zip(&moved) {
+            assert_eq!(fs::read_to_string(from).unwrap(), *name);
+            assert!(!to.exists(), "{name}");
+        }
+    }
+
+    #[test]
+    fn side_files_that_cannot_follow_the_old_database_are_named() {
+        let paths = ["db", "db-journal", "db-wal"].map(PathBuf::from);
+        let moved: Vec<_> = paths
+            .iter()
+            .map(|from| (from.as_path(), Path::new("aside").join(from)))
+            .collect();
+
+        // The database can't be moved back, and then the WAL can't be moved away again.
+        let error = move_back(&moved, |from, _| {
+            if from == moved[0].1 || from == paths[2] {
+                Err(io::ErrorKind::PermissionDenied.into())
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_err();
+
+        assert_eq!(error.apart, [paths[2].clone()]);
+    }
 }

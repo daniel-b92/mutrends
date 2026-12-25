@@ -58,13 +58,27 @@ fn captures_a_clean_root_commit() {
     assert!(!ctx.dirty);
 }
 
+/// Checks that `root` is the directory `dir`, absolute and with symlinks resolved.
+#[track_caller]
+fn assert_is_root(root: &Path, dir: &Path) {
+    let top = dir.canonicalize().unwrap();
+    // As returned, not canonicalized, so a relative or unresolved root fails.
+    #[cfg(unix)]
+    assert_eq!(root, top);
+    // On Windows, `canonicalize` spells it another way: `\\?\C:\…`, with long names for short
+    // ones such as `RUNNER~1`.
+    #[cfg(not(unix))]
+    {
+        assert!(root.is_absolute(), "{}", root.display());
+        assert_eq!(root.canonicalize().unwrap(), top);
+    }
+}
+
 #[test]
 fn the_root_is_the_top_of_the_work_tree_even_from_a_subdirectory() {
-    // `root` is compared as returned, not canonicalized, so a relative or unresolved root fails.
     let dir = repo();
-    let top = dir.path().canonicalize().unwrap();
-    assert_eq!(capture(dir.path()).root, top);
-    assert_eq!(capture(&dir.path().join("src")).root, top);
+    assert_is_root(&capture(dir.path()).root, dir.path());
+    assert_is_root(&capture(&dir.path().join("src")).root, dir.path());
 }
 
 #[cfg(unix)]
@@ -74,9 +88,8 @@ fn the_root_is_resolved_when_the_directory_is_reached_through_a_symlink() {
     let links = TempDir::new().unwrap();
     let link = links.path().join("link");
     std::os::unix::fs::symlink(dir.path(), &link).unwrap();
-    let top = dir.path().canonicalize().unwrap();
-    assert_eq!(capture(&link).root, top);
-    assert_eq!(capture(&link.join("src")).root, top);
+    assert_is_root(&capture(&link).root, dir.path());
+    assert_is_root(&capture(&link.join("src")).root, dir.path());
 }
 
 #[test]
@@ -326,7 +339,7 @@ fn gives_the_parents_of_commits() {
 
     let commits = commits(&dir.path().join("src"));
 
-    assert_eq!(commits.root(), Some(&*dir.path().canonicalize().unwrap()));
+    assert_is_root(commits.root().unwrap(), dir.path());
     assert_eq!(commits.parents(&first).unwrap(), Some(Vec::new()));
     assert_eq!(commits.parents(&side).unwrap(), Some(vec![first]));
     assert_eq!(commits.parents(&merge).unwrap(), Some(vec![main, side]));

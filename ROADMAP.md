@@ -378,12 +378,14 @@ archive nor SQLite.
     shows as changed (see task 10).
 
 **E: Other platforms**
-- [ ] **14. CI on Windows and macOS** – *needs nothing, do it before 11*
-  - Today CI only tests Ubuntu, and `crates/archive` and `crates/store` have code that is only
-    built on Unix. Run the tests on all three systems and Clippy on Windows too.
-  - Some tests probably fail on Windows: they compare the root of the work tree (`C:\…`) with
-    `canonicalize()`, which returns `\\?\C:\…` there.
-  - Check whether `rebuild` fails on Windows while another process has `history.db` open.
+- [x] **14. CI on Windows and macOS** – *needs nothing, do it before 11*
+  - CI runs the tests on Ubuntu, Windows and macOS, and Clippy also on Windows, since
+    `crates/archive` and `crates/store` have code that is only built on Unix.
+  - `.gitattributes` checks out `\n` on every system.
+  - On Windows, `canonicalize()` returns `\\?\C:\…` and `gix` doesn't: canonicalize both sides
+    before comparing paths.
+  - `rebuild` fails on Windows while another process has `history.db` open, and leaves it as it
+    was. That is a known limitation in `crates/store/src/lib.rs`, and the CLI says to close it.
 
 Tasks 6 and 7 don't depend on group A and can be done in parallel.
 

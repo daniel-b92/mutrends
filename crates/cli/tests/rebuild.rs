@@ -3,7 +3,7 @@
 mod common;
 
 use std::fs;
-use std::path::Path;
+use std::path::PathBuf;
 
 use common::*;
 use rusqlite::Connection;
@@ -215,9 +215,13 @@ fn an_archive_without_runs_is_an_error() {
     let out = repo.mutrends("", &["rebuild"]);
 
     let error = failed(&out);
-    // Not the whole path: macOS and Windows can spell the temporary directory in several ways.
-    let name = Path::new(repo.path().file_name().unwrap());
-    let archive = name.join(".mutrends").join("archive");
+    let root = if cfg!(windows) {
+        // Not the whole path: Windows can spell the temporary directory in several ways.
+        PathBuf::from(repo.path().file_name().unwrap())
+    } else {
+        repo.path().canonicalize().unwrap()
+    };
+    let archive = root.join(".mutrends").join("archive");
     assert!(error.contains(archive.to_str().unwrap()), "{error}");
     assert!(!repo.path().join(".mutrends").exists());
 }

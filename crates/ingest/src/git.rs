@@ -17,8 +17,10 @@
 //!   Such a run belongs to no commit and is ephemeral (see the roadmap). `changed` names the files.
 //! - `root`: the work tree's top directory, absolute and with symlinks resolved, however `dir`
 //!   was spelled. A report's paths are relative to the directory the engine ran in, and
-//!   fingerprints need them relative to this one. On Windows, short names (`RUNNER~1`) and the
-//!   case of letters stay as `dir` had them, so canonicalize it before comparing paths.
+//!   fingerprints need them relative to this one. Only symlinks are resolved: where the file
+//!   system ignores the case of letters, as on Windows and macOS by default, it stays as `dir`
+//!   had it, and so do short names on Windows (`RUNNER~1`). Canonicalize it before comparing
+//!   paths.
 //!
 //! A tracked file that can't be read (no permission, a failing stat) is a [`GitError::Read`]
 //! unless another change already makes the tree dirty: the tree is never called clean when it
@@ -57,17 +59,18 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use gix::index::entry::Mode;
+use mutrends_archive::shown;
 
 /// Why the git state could not be captured.
 #[derive(Debug, thiserror::Error)]
 pub enum GitError {
-    #[error("no git repository found at or above {}: {reason}", dir.display())]
+    #[error("no git repository found at or above {}: {reason}", shown(dir))]
     NotARepository { dir: PathBuf, reason: String },
-    #[error("{} is a bare repository and has no work tree", .0.display())]
+    #[error("{} is a bare repository and has no work tree", shown(.0))]
     Bare(PathBuf),
-    #[error("the repository at {} has no commit yet", .0.display())]
+    #[error("the repository at {} has no commit yet", shown(.0))]
     NoCommits(PathBuf),
-    #[error("reading the git repository at {} failed: {reason}", root.display())]
+    #[error("reading the git repository at {} failed: {reason}", shown(root))]
     Read { root: PathBuf, reason: String },
     #[error(
         "{name:?} doesn't name a commit of the repository ({reason}). CI jobs often have no local \

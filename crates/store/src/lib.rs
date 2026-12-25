@@ -40,9 +40,10 @@
 //! - Between a run and its base, a mutant on an unchanged line keeps its history, under the
 //!   conditions that [`mutrends_ingest::matching`] lists.
 //! - A rebuild that fails or is interrupted leaves the old database as it was. The one exception:
-//!   if SQLite left files next to it, such as after a crash of a tool that wrote to it, a rebuild
-//!   that is stopped while it replaces the database can leave none. Those files would damage the
-//!   new one.
+//!   if SQLite left files next to it, such as after a crash of a tool that wrote to it, they are
+//!   moved away together with it, since they would damage the new one. If the rebuild is stopped at
+//!   that moment, or can't move them back after an error, the old database is in a directory
+//!   `.tmp-*` next to where it was. The error names it.
 //!
 //! A run that is damaged or can't be read stops the rebuild: a history with a silent gap would be
 //! worse. So do runs whose commits are their own ancestors, according to their parents. A single
@@ -103,10 +104,11 @@ use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use mutrends_archive::{Archive, ArchiveError, Mode, Origin, RunId, RunMetadata};
+use mutrends_archive::{Archive, ArchiveError, Mode, Origin, RunId, RunMetadata, shown};
 use mutrends_ingest::git::Commits;
 use mutrends_ingest::report::{MutantStatus, Report, ReportError};
 use rusqlite::{Connection, Transaction, params};
+use tempfile::NamedTempFile;
 
 use crate::history::{History, Placed};
 use crate::lineage::{Cycle, Lineage, Node, lineage};
@@ -123,11 +125,11 @@ const SCHEMA: &str = include_str!("schema.sql");
 /// Why the database could not be rebuilt. The old one is left as it was.
 #[derive(Debug, thiserror::Error)]
 pub enum RebuildError {
-    #[error("no runs in {}: add one with `mutrends ingest`", dir.display())]
+    #[error("no runs in {}: add one with `mutrends ingest`", shown(dir))]
     NoRuns { dir: PathBuf },
     #[error(transparent)]
     Archive(#[from] ArchiveError),
-    #[error("{}: {source}", path.display())]
+    #[error("{}: {source}", shown(path))]
     Report { path: PathBuf, source: ReportError },
     /// The runs whose commits would be their own ancestors.
     #[error(
@@ -136,19 +138,19 @@ pub enum RebuildError {
         list(runs)
     )]
     Cycle { runs: Vec<PathBuf> },
-    #[error("writing {} failed: {source}", path.display())]
+    #[error("writing {} failed: {source}", shown(path))]
     Database {
         path: PathBuf,
         source: rusqlite::Error,
     },
-    #[error("writing {} failed: {source}", path.display())]
+    #[error("writing {} failed: {source}", shown(path))]
     Io { path: PathBuf, source: io::Error },
-    #[error("writing {} failed: its references are inconsistent", path.display())]
+    #[error("writing {} failed: its references are inconsistent", shown(path))]
     Inconsistent { path: PathBuf },
 }
 
 fn list(paths: &[PathBuf]) -> String {
-    let paths: Vec<_> = paths.iter().map(|p| p.display().to_string()).collect();
+    let paths: Vec<_> = paths.iter().map(|p| shown(p)).collect();
     paths.join(", ")
 }
 
@@ -296,8 +298,7 @@ pub fn rebuild(
     connection.close().map_err(|(_, source)| database(source))?;
 
     temp.as_file().sync_all().map_err(io)?;
-    remove_side_files(db).map_err(io)?;
-    temp.persist(db).map_err(|e| io(e.error))?;
+    replace(db, dir, temp).map_err(io)?;
     // Makes the new name survive a power failure. The database is in place even if this fails.
     #[cfg(unix)]
     let _ = File::open(dir).and_then(|dir| dir.sync_all());
@@ -313,9 +314,51 @@ fn in_history(run: &RunMetadata, main: &str) -> bool {
     has_all_mutants && !run.is_ephemeral() && run.branch.as_deref() == Some(main)
 }
 
-/// Removes the files that SQLite left next to the old database, if there are any: it would apply
-/// them to the new one. The old database goes first, since it can be damaged without them.
-fn remove_side_files(db: &Path) -> io::Result<()> {
+/// Gives the database in `temp` the name `db`, which is in `dir`. If that fails, the old database is
+/// still there.
+fn replace(db: &Path, dir: &Path, temp: NamedTempFile) -> io::Result<()> {
+    let side_files = side_files(db)?;
+    if side_files.is_empty() {
+        return temp.persist(db).map(drop).map_err(|e| e.error);
+    }
+    // SQLite would apply the side files to the new database. They are only deleted once that is in
+    // place, together with `aside`.
+    let aside = tempfile::Builder::new().prefix(".tmp-").tempdir_in(dir)?;
+    let mut moved = Vec::new();
+    let try_replace = || {
+        // The old database goes first and comes back last, since it can be damaged without them.
+        for from in std::iter::once(db).chain(side_files.iter().map(PathBuf::as_path)) {
+            let Some(name) = from.file_name() else {
+                continue;
+            };
+            let to = aside.path().join(name);
+            match fs::rename(from, &to) {
+                Ok(()) => moved.push((from, to)),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        temp.persist(db).map(drop).map_err(|e| e.error)
+    };
+    let Err(error) = try_replace() else {
+        return Ok(());
+    };
+    for (from, to) in moved.iter().rev() {
+        if let Err(e) = fs::rename(to, from) {
+            return Err(io::Error::new(
+                error.kind(),
+                format!(
+                    "{error}. The old database could not be moved back ({e}), it is in {}",
+                    shown(&aside.keep())
+                ),
+            ));
+        }
+    }
+    Err(error)
+}
+
+/// The files that SQLite left next to the database, if there are any.
+fn side_files(db: &Path) -> io::Result<Vec<PathBuf>> {
     let mut left = Vec::new();
     for suffix in ["-journal", "-wal", "-shm"] {
         let mut path = db.as_os_str().to_owned();
@@ -325,16 +368,7 @@ fn remove_side_files(db: &Path) -> io::Result<()> {
             left.push(path);
         }
     }
-    if left.is_empty() {
-        return Ok(());
-    }
-    for path in std::iter::once(db).chain(left.iter().map(PathBuf::as_path)) {
-        match fs::remove_file(path) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-            _ => {}
-        }
-    }
-    Ok(())
+    Ok(left)
 }
 
 /// Places every run of the archive in the history and writes it.
@@ -596,7 +630,7 @@ fn status_name(status: MutantStatus) -> &'static str {
 }
 
 /// A temporary file in `dir`, removed on drop.
-fn temp_file(dir: &Path) -> io::Result<tempfile::NamedTempFile> {
+fn temp_file(dir: &Path) -> io::Result<NamedTempFile> {
     let mut builder = tempfile::Builder::new();
     builder.prefix(".tmp-");
     // Like any new file, limited by the umask. Temporary files are private by default.

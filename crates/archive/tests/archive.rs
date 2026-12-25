@@ -8,9 +8,22 @@ use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use mutrends_archive::{
-    Archive, ArchiveError, Engine, LineRange, Mode, Origin, RunId, RunMetadata, ScopedFile,
+    Archive, ArchiveError, Engine, LineRange, Mode, Origin, RunId, RunMetadata, ScopedFile, shown,
 };
 use tempfile::TempDir;
+
+#[test]
+fn paths_are_shown_as_users_write_them() {
+    for (path, expected) in [
+        (r"\\?\C:\repo\a.js", r"C:\repo\a.js"),
+        (r"\\?\UNC\server\share\repo", r"\\server\share\repo"),
+        (r"\\?\Volume{1}\repo", r"\\?\Volume{1}\repo"),
+        (r"C:\repo", r"C:\repo"),
+        ("/repo/a.js", "/repo/a.js"),
+    ] {
+        assert_eq!(shown(Path::new(path)), expected);
+    }
+}
 
 fn metadata(recorded_at_ms: u64) -> RunMetadata {
     RunMetadata {

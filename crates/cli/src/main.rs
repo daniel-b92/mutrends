@@ -4,7 +4,7 @@ use std::env;
 use std::error::Error;
 use std::fs;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::builder::NonEmptyStringValueParser;
@@ -252,11 +252,16 @@ fn run_rebuild(main: &str) -> Result<(), Box<dyn Error>> {
             current_dir.display()
         )
     })?;
-    let archive = Archive::in_work_tree(root);
-    let db = root.join(DATABASE);
+    // Windows limits the length of paths that are not canonical.
+    let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let archive = Archive::in_work_tree(&root);
+    // Part by part, so that Windows doesn't show it with both separators.
+    let mut db = root;
+    db.extend(Path::new(DATABASE));
     let summary = rebuild(&archive, Some(&commits), main, &db).map_err(|error| match error {
         RebuildError::Io { ref source, .. } if may_be_in_use(source) && db.exists() => format!(
-            "{error}. If another program has the database open, close it and rebuild again."
+            "{error}. If another program has the database open, close it and rebuild again. \
+             Otherwise, check that you may write to the database and its directory."
         )
         .into(),
         error => Box::<dyn Error>::from(error),
@@ -283,8 +288,8 @@ fn run_rebuild(main: &str) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// Whether Windows may have refused this because another program has the file open. Elsewhere,
-/// an open file can be replaced.
+/// Whether Windows may have refused this because another program has the file open. It can also be
+/// a missing permission, which has the same error. Elsewhere, an open file can be replaced.
 fn may_be_in_use(error: &io::Error) -> bool {
     const SHARING_VIOLATION: i32 = 32;
     cfg!(windows)

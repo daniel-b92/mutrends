@@ -101,7 +101,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use mutrends_archive::{Archive, ArchiveError, Engine, Mode, Origin, RunId, RunMetadata};
+use mutrends_archive::{Archive, ArchiveError, Engine, Mode, Origin, RunId, RunMetadata, shown};
 
 use crate::git::{self, GitContext, GitError, Tracking};
 use crate::report::{MutantStatus, Report, ReportError};
@@ -201,30 +201,30 @@ pub enum IngestError {
     Git(#[from] GitError),
     #[error(transparent)]
     Archive(#[from] ArchiveError),
-    #[error("{}: {source}", path.display())]
+    #[error("{}: {source}", shown(path))]
     Io { path: PathBuf, source: io::Error },
     #[error(
         "the run directory {} is not inside the work tree {}",
-        run_dir.display(),
-        root.display()
+        shown(run_dir),
+        shown(root)
     )]
     RunDirOutside { run_dir: PathBuf, root: PathBuf },
     #[error(
         "the report was made in {}, which belongs to another work tree than {}",
-        project_root.display(),
-        root.display()
+        shown(project_root),
+        shown(root)
     )]
     OtherWorkTree {
         project_root: PathBuf,
         root: PathBuf,
     },
-    #[error("the run directory {} is not valid UTF-8", .0.display())]
+    #[error("the run directory {} is not valid UTF-8", shown(.0))]
     RunDirNotUtf8(PathBuf),
     #[error("the report's path {0:?} is absolute or leads out of the work tree")]
     UnusablePath(String),
     #[error(
         "the report's file {path:?} is not in the run directory {}: is the run directory right?",
-        run_dir.display()
+        shown(run_dir)
     )]
     MissingFile { path: String, run_dir: PathBuf },
     #[error(
@@ -353,7 +353,8 @@ pub fn ingest(json: &[u8], request: &Request) -> Result<Outcome, IngestError> {
         None => (None, None),
     };
 
-    let archive = Archive::in_work_tree(&context.root);
+    // In the canonical form, since Windows limits the length of other paths.
+    let archive = Archive::in_work_tree(&root);
     let mut ephemeral_before = None;
     if !request.again {
         let mut earlier = archive.with_report(json)?;

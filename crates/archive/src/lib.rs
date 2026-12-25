@@ -174,19 +174,36 @@ pub struct Run {
     pub report: Vec<u8>,
 }
 
+/// `path` as an error message shows it: without the `\\?\` that canonical paths have on Windows.
+/// Users don't type it, and many programs don't accept it.
+pub fn shown(path: &Path) -> String {
+    let path = path.display().to_string();
+    let Some(rest) = path.strip_prefix(r"\\?\") else {
+        return path;
+    };
+    if let Some(share) = rest.strip_prefix(r"UNC\") {
+        format!(r"\\{share}")
+    } else if rest.as_bytes().get(1) == Some(&b':') {
+        rest.to_string()
+    } else {
+        // Others, such as `\\?\Volume{…}\`, have no shorter form.
+        path
+    }
+}
+
 /// Why the archive could not be written or read.
 #[derive(Debug, thiserror::Error)]
 pub enum ArchiveError {
-    #[error("{}: {source}", path.display())]
+    #[error("{}: {source}", shown(path))]
     Io { path: PathBuf, source: io::Error },
     #[error("run {0} is already in the archive")]
     AlreadyArchived(RunId),
     #[error(
         "{} has archive format {format}, newer than {FORMAT}: update mutrends",
-        path.display()
+        shown(path)
     )]
     UnsupportedFormat { path: PathBuf, format: u32 },
-    #[error("{} is not a valid run file: {reason}", path.display())]
+    #[error("{} is not a valid run file: {reason}", shown(path))]
     Corrupt { path: PathBuf, reason: String },
 }
 

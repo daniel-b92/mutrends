@@ -166,11 +166,59 @@ fn files_sqlite_left_next_to_the_old_database_do_not_get_into_the_new_one() {
     for suffix in ["-wal", "-shm", "-journal"] {
         assert!(!beside(suffix).exists(), "{suffix}");
     }
+    assert_eq!(temporary_files(history.dir.path()), 0);
     let rebuilt = common::Db {
         connection: Connection::open(&db).unwrap(),
         summary: Default::default(),
     };
     assert_eq!(rebuilt.dump(), expected);
+}
+
+/// Such a file can't be moved while another program has it open on Windows, e.g. a virus scanner.
+#[test]
+fn a_side_file_that_cannot_be_moved_leaves_the_old_database() {
+    let history = some_history();
+    history.rebuild();
+    let old = fs::read(history.db_path()).unwrap();
+    let journal = history.dir.path().join("history.db-journal");
+    let wal = history.dir.path().join("history.db-wal");
+    fs::write(&journal, "old").unwrap();
+    #[cfg(windows)]
+    let open = {
+        use std::os::windows::fs::OpenOptionsExt;
+        fs::write(&wal, "old").unwrap();
+        let mut options = fs::OpenOptions::new();
+        options.read(true).share_mode(0).open(&wal).unwrap()
+    };
+    // Elsewhere, a directory that isn't writable can't be moved into another one, except by root.
+    #[cfg(unix)]
+    let set_mode = |mode| {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&wal, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    #[cfg(unix)]
+    {
+        fs::create_dir(&wal).unwrap();
+        set_mode(0o500);
+    }
+
+    let result = history.try_rebuild();
+
+    #[cfg(windows)]
+    drop(open);
+    #[cfg(unix)]
+    if result.is_ok() {
+        eprintln!("skipped: the directory was moved, running as root?");
+        return;
+    }
+    #[cfg(unix)]
+    set_mode(0o700);
+    let error = result.unwrap_err();
+    assert!(matches!(error, RebuildError::Io { .. }), "{error}");
+    assert_eq!(fs::read(history.db_path()).unwrap(), old);
+    assert_eq!(fs::read(&journal).unwrap(), b"old");
+    assert!(wal.exists());
+    assert_eq!(temporary_files(history.dir.path()), 0);
 }
 
 #[test]

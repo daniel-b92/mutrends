@@ -248,6 +248,27 @@ fn an_old_database_that_cannot_be_deleted_is_named() {
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
+/// Libraries can add the path of a temporary file, as Windows writes it.
+#[cfg(unix)]
+#[test]
+fn a_directory_that_is_not_writable_gives_the_error_of_the_system() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let history = some_history();
+    let dir = history.dir.path().join("locked");
+    fs::create_dir(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+
+    let result = rebuild(&history.archive, None, "main", &dir.join("history.db"));
+
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    match result {
+        Ok(_) => eprintln!("skipped: the database was written, running as root?"),
+        Err(RebuildError::Io { source, .. }) => assert!(source.raw_os_error().is_some()),
+        Err(error) => panic!("{error}"),
+    }
+}
+
 #[test]
 fn a_report_that_does_not_parse_stops_the_rebuild() {
     let history = History::new();

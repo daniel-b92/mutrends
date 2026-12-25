@@ -44,9 +44,8 @@
 //!   right after an append can lose the new run. This is not reported.
 //! - The content isn't checked: whether the report parses is up to whoever appends it.
 
-use std::fs;
-#[cfg(unix)]
-use std::fs::File;
+use std::fmt::Display;
+use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -189,6 +188,17 @@ pub fn shown(path: &Path) -> String {
         // Others, such as `\\?\Volume{…}\`, have no shorter form.
         path
     }
+}
+
+/// The text of `error`, with `path` and the paths below it as [`shown`] shows them. For errors of
+/// libraries that name the file themselves.
+pub fn shown_in(error: &(impl Display + ?Sized), path: &Path) -> String {
+    let quoted = |path: &str| format!("{path:?}").trim_matches('"').to_string();
+    let (from, to) = (path.display().to_string(), shown(path));
+    error
+        .to_string()
+        .replace(&from, &to)
+        .replace(&quoted(&from), &quoted(&to))
 }
 
 /// Why the archive could not be written or read.
@@ -358,10 +368,23 @@ impl Archive {
     }
 
     fn create_dir(&self) -> Result<(), ArchiveError> {
+        let missing: Vec<&Path> = self
+            .dir
+            .ancestors()
+            .take_while(|dir| !dir.as_os_str().is_empty() && !dir.exists())
+            .collect();
         fs::create_dir_all(&self.dir).map_err(|source| ArchiveError::Io {
             path: self.dir.clone(),
             source,
         })?;
+        // Syncing a directory doesn't sync its own name, which is in its parent.
+        for parent in missing.iter().filter_map(|dir| dir.parent()) {
+            sync_dir(if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            });
+        }
         self.keep_out_of_git()
     }
 
@@ -382,7 +405,8 @@ impl Archive {
         // Complete or not there at all: a file that is there is never written again.
         let write = || {
             let mut file = temp_file(ignored)?;
-            file.write_all(b"*\n")?;
+            // Not through `file`, which adds its path to errors.
+            file.as_file_mut().write_all(b"*\n")?;
             file.as_file().sync_all()?;
             match file.persist_noclobber(&path) {
                 Err(e) if e.error.kind() != io::ErrorKind::AlreadyExists => Err(e.error),
@@ -445,12 +469,25 @@ fn parse_header(path: &Path, line: &[u8]) -> Result<RunMetadata, ArchiveError> {
 /// A temporary file in `dir`, where it will get its final name: that way, naming it doesn't copy
 /// it. Removed on drop.
 fn temp_file(dir: &Path) -> io::Result<tempfile::NamedTempFile> {
-    let mut builder = tempfile::Builder::new();
-    builder.prefix(".tmp-");
-    // Like any new file, limited by the umask. Temporary files are private by default.
-    #[cfg(unix)]
-    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666));
-    builder.tempfile_in(dir)
+    // Opened here, so that it gets the permissions of any new file and that errors are those of the
+    // system. `tempfile_in` makes it private, and adds its path to the errors.
+    tempfile::Builder::new()
+        .prefix(".tmp-")
+        .make_in(dir, |path| {
+            File::options()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(path)
+        })
+}
+
+/// Makes new names in `dir` survive a power failure, where a directory can be synced.
+fn sync_dir(dir: &Path) {
+    // Only Unix can open a directory.
+    if cfg!(unix) {
+        let _ = File::open(dir).and_then(|dir| dir.sync_all());
+    }
 }
 
 /// The first line of a run file, with its `\n`.

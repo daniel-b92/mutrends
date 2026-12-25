@@ -43,8 +43,10 @@
 //!   if SQLite left files next to it, such as after a crash of a tool that wrote to it, they are
 //!   moved away together with it, since they would damage the new one. If the rebuild then fails and
 //!   can't move the old database back, it is in a directory `.tmp-*` next to where it was, with
-//!   those files, and the error names the directory. It is also there if the rebuild is killed at
-//!   that moment, but then nothing names it.
+//!   those files, and the error names the directory and any file that is not in it. It is also
+//!   there if the rebuild is killed at that moment, but then nothing names it, and some of those
+//!   files can still be where they were. The next rebuild deletes them there, so move them to the
+//!   old database first to keep it.
 //!
 //! A run that is damaged or can't be read stops the rebuild: a history with a silent gap would be
 //! worse. So do runs whose commits are their own ancestors, according to their parents. A single
@@ -54,6 +56,9 @@
 //!
 //! - On Windows, a rebuild fails while another program has the database open, such as a SQLite
 //!   browser: Windows doesn't let it be replaced. The old database is left as it was.
+//! - If SQLite left files next to the old database, a power failure while it is replaced can leave
+//!   no database, where a directory can't be synced (on Windows and some network file systems) or
+//!   the file system has no journal. Another rebuild creates it.
 //!
 //! What the history covers:
 //!
@@ -99,13 +104,11 @@ mod history;
 mod lineage;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs;
-#[cfg(unix)]
-use std::fs::File;
+use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 
-use mutrends_archive::{Archive, ArchiveError, Mode, Origin, RunId, RunMetadata, shown};
+use mutrends_archive::{Archive, ArchiveError, Mode, Origin, RunId, RunMetadata, shown, shown_in};
 use mutrends_ingest::git::Commits;
 use mutrends_ingest::report::{MutantStatus, Report, ReportError};
 use rusqlite::{Connection, Transaction, params};
@@ -140,7 +143,12 @@ pub enum RebuildError {
         list(runs)
     )]
     Cycle { runs: Vec<PathBuf> },
-    #[error("writing {} failed: {source}", shown(path))]
+    // SQLite names the temporary file, which is in the same directory.
+    #[error(
+        "writing {} failed: {}",
+        shown(path),
+        shown_in(source, path.parent().unwrap_or(path))
+    )]
     Database {
         path: PathBuf,
         source: rusqlite::Error,
@@ -303,9 +311,6 @@ pub fn rebuild(
 
     temp.as_file().sync_all().map_err(io)?;
     let leftover = replace(db, dir, temp).map_err(io)?;
-    // Makes the new name survive a power failure. The database is in place even if this fails.
-    #[cfg(unix)]
-    let _ = File::open(dir).and_then(|dir| dir.sync_all());
     Ok(Summary {
         leftover,
         ..summary
@@ -328,11 +333,14 @@ fn in_history(run: &RunMetadata, main: &str) -> bool {
 fn replace(db: &Path, dir: &Path, temp: NamedTempFile) -> io::Result<Option<PathBuf>> {
     let side_files = side_files(db)?;
     if side_files.is_empty() {
-        return temp.persist(db).map(|_| None).map_err(|e| e.error);
+        temp.persist(db).map_err(|e| e.error)?;
+        sync_dir(dir);
+        return Ok(None);
     }
     // SQLite would apply the side files to the new database. They are only deleted once that is in
     // place, together with `aside`.
-    let aside = tempfile::Builder::new().prefix(".tmp-").tempdir_in(dir)?;
+    let aside = temp.path().with_extension("old");
+    fs::create_dir(&aside)?;
     let mut moved = Vec::new();
     let try_replace = || {
         // The old database goes first and comes back last, since it can be damaged without them.
@@ -340,7 +348,7 @@ fn replace(db: &Path, dir: &Path, temp: NamedTempFile) -> io::Result<Option<Path
             let Some(name) = from.file_name() else {
                 continue;
             };
-            let to = aside.path().join(name);
+            let to = aside.join(name);
             match fs::rename(from, &to) {
                 Ok(()) => moved.push((from, to)),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -350,32 +358,54 @@ fn replace(db: &Path, dir: &Path, temp: NamedTempFile) -> io::Result<Option<Path
         temp.persist(db).map(drop).map_err(|e| e.error)
     };
     let Err(error) = try_replace() else {
-        let path = aside.path().to_path_buf();
-        return Ok(aside.close().is_err().then_some(path));
+        // Before the old database is deleted, so that a power failure leaves one of the two.
+        sync_dir(dir);
+        return Ok(fs::remove_dir_all(&aside).is_err().then_some(aside));
     };
-    if let Err(e) = move_back(&moved) {
-        return Err(io::Error::new(
-            error.kind(),
-            format!(
-                "{error}. The old database could not be moved back ({e}), it is in {}",
-                shown(&aside.keep())
-            ),
-        ));
+    if let Err(NotMovedBack { source, apart }) = move_back(&moved, |from, to| fs::rename(from, to))
+    {
+        let mut message = format!(
+            "{error}. The old database could not be moved back ({source}), it is in {}",
+            shown(&aside)
+        );
+        if !apart.is_empty() {
+            message += &format!(
+                ". These files belong to it, but could not be moved there: {}. Move them there \
+                 before the next rebuild, which deletes them",
+                list(&apart)
+            );
+        }
+        return Err(io::Error::new(error.kind(), message));
     }
+    // Empty again.
+    let _ = fs::remove_dir(&aside);
     Err(error)
+}
+
+/// Why the old database is not back at its place.
+#[derive(Debug)]
+struct NotMovedBack {
+    source: io::Error,
+    /// Its side files that are back, since they could not be moved away again.
+    apart: Vec<PathBuf>,
 }
 
 /// Undoes the moves in `moved`, given as from and to, the last one first. If one can't be undone,
 /// those already undone are made again: the old database can be damaged without its side files, so
-/// they stay together.
-fn move_back(moved: &[(&Path, PathBuf)]) -> io::Result<()> {
+/// they stay together. `rename` is [`fs::rename`], except in tests.
+fn move_back(
+    moved: &[(&Path, PathBuf)],
+    mut rename: impl FnMut(&Path, &Path) -> io::Result<()>,
+) -> Result<(), NotMovedBack> {
     for (i, (from, to)) in moved.iter().enumerate().rev() {
-        if let Err(error) = fs::rename(to, from) {
+        if let Err(source) = rename(to, from) {
+            let mut apart = Vec::new();
             for (from, to) in &moved[i + 1..] {
-                // They were just moved the other way. If this fails too, nothing else can be done.
-                let _ = fs::rename(from, to);
+                if rename(from, to).is_err() {
+                    apart.push(from.to_path_buf());
+                }
             }
-            return Err(error);
+            return Err(NotMovedBack { source, apart });
         }
     }
     Ok(())
@@ -655,12 +685,25 @@ fn status_name(status: MutantStatus) -> &'static str {
 
 /// A temporary file in `dir`, removed on drop.
 fn temp_file(dir: &Path) -> io::Result<NamedTempFile> {
-    let mut builder = tempfile::Builder::new();
-    builder.prefix(".tmp-");
-    // Like any new file, limited by the umask. Temporary files are private by default.
-    #[cfg(unix)]
-    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666));
-    builder.tempfile_in(dir)
+    // Opened here, so that it gets the permissions of any new file and that errors are those of the
+    // system. `tempfile_in` makes it private, and adds its path to the errors.
+    tempfile::Builder::new()
+        .prefix(".tmp-")
+        .make_in(dir, |path| {
+            File::options()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(path)
+        })
+}
+
+/// Makes new names in `dir` survive a power failure, where a directory can be synced.
+fn sync_dir(dir: &Path) {
+    // Only Unix can open a directory.
+    if cfg!(unix) {
+        let _ = File::open(dir).and_then(|dir| dir.sync_all());
+    }
 }
 
 #[cfg(test)]
@@ -683,7 +726,9 @@ mod tests {
         // A file can't take the place of a directory.
         fs::create_dir(&paths[0]).unwrap();
 
-        move_back(&moved).unwrap_err();
+        let error = move_back(&moved, |from, to| fs::rename(from, to)).unwrap_err();
+
+        assert_eq!(error.apart, Vec::<PathBuf>::new());
 
         for (name, (from, to)) in names.iter().zip(&moved) {
             assert_eq!(fs::read_to_string(to).unwrap(), *name);
@@ -691,11 +736,32 @@ mod tests {
         }
 
         fs::remove_dir(&paths[0]).unwrap();
-        move_back(&moved).unwrap();
+        move_back(&moved, |from, to| fs::rename(from, to)).unwrap();
 
         for (name, (from, to)) in names.iter().zip(&moved) {
             assert_eq!(fs::read_to_string(from).unwrap(), *name);
             assert!(!to.exists(), "{name}");
         }
+    }
+
+    #[test]
+    fn side_files_that_cannot_follow_the_old_database_are_named() {
+        let paths = ["db", "db-journal", "db-wal"].map(PathBuf::from);
+        let moved: Vec<_> = paths
+            .iter()
+            .map(|from| (from.as_path(), Path::new("aside").join(from)))
+            .collect();
+
+        // The database can't be moved back, and then the WAL can't be moved away again.
+        let error = move_back(&moved, |from, _| {
+            if from == moved[0].1 || from == paths[2] {
+                Err(io::ErrorKind::PermissionDenied.into())
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_err();
+
+        assert_eq!(error.apart, [paths[2].clone()]);
     }
 }

@@ -59,7 +59,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use gix::index::entry::Mode;
-use mutrends_archive::shown;
+use mutrends_archive::{shown, shown_in};
 
 /// Why the git state could not be captured.
 #[derive(Debug, thiserror::Error)]
@@ -121,7 +121,7 @@ impl GitContext {
         let root = root(&repo)?.ok_or_else(|| GitError::Bare(repo.git_dir().to_path_buf()))?;
         let read = |e: &dyn std::fmt::Display| GitError::Read {
             root: root.clone(),
-            reason: e.to_string(),
+            reason: shown_in(e, &root),
         };
 
         let head = repo.head().map_err(|e| read(&e))?;
@@ -153,9 +153,7 @@ fn discover(dir: &Path) -> Result<gix::Repository, GitError> {
     gix::discover(dir).map_err(|e| GitError::NotARepository {
         dir: dir.to_path_buf(),
         // It repeats the path.
-        reason: e
-            .to_string()
-            .replace(&dir.display().to_string(), &shown(dir)),
+        reason: shown_in(&e, dir),
     })
 }
 
@@ -177,7 +175,7 @@ fn root(repo: &gix::Repository) -> Result<Option<PathBuf>, GitError> {
         .map(Some)
         .map_err(|e| GitError::Read {
             root: workdir.to_path_buf(),
-            reason: e.to_string(),
+            reason: shown_in(&e, workdir),
         })
 }
 
@@ -298,12 +296,10 @@ impl Commits {
     }
 
     fn read_error(&self, error: &dyn std::fmt::Display) -> GitError {
+        let root = self.root().unwrap_or_else(|| self.repo.git_dir());
         GitError::Read {
-            root: self
-                .root
-                .clone()
-                .unwrap_or_else(|| self.repo.git_dir().to_path_buf()),
-            reason: error.to_string(),
+            root: root.to_path_buf(),
+            reason: shown_in(error, root),
         }
     }
 }
@@ -330,11 +326,11 @@ pub(crate) fn base(
 ) -> Result<Base, GitError> {
     let read = |e: &dyn std::fmt::Display| GitError::Read {
         root: root.to_path_buf(),
-        reason: e.to_string(),
+        reason: shown_in(e, root),
     };
     let unknown = |e: &dyn std::fmt::Display| GitError::UnknownBase {
         name: name.to_string(),
-        reason: e.to_string(),
+        reason: shown_in(e, root),
     };
     let repo = gix::open(root).map_err(|e| read(&e))?;
     let named = repo
@@ -408,7 +404,7 @@ pub(crate) enum Tracking {
 pub(crate) fn tracking(root: &Path, paths: &[String]) -> Result<Vec<Tracking>, GitError> {
     let read = |e: &dyn std::fmt::Display| GitError::Read {
         root: root.to_path_buf(),
-        reason: e.to_string(),
+        reason: shown_in(e, root),
     };
     let repo = gix::open(root).map_err(|e| read(&e))?;
     let index = repo.index_or_empty().map_err(|e| read(&e))?;
@@ -450,7 +446,7 @@ pub(crate) fn work_tree(dir: &Path) -> Option<PathBuf> {
 pub(crate) fn untracked(root: &Path) -> Result<Vec<String>, GitError> {
     list_untracked(root).map_err(|e| GitError::Read {
         root: root.to_path_buf(),
-        reason: e.to_string(),
+        reason: shown_in(&e, root),
     })
 }
 

@@ -155,15 +155,13 @@ impl History {
         let mut current = read_files(&metadata.run_dir, report, known, &mut skipped);
         let mut taken = find_in_base(&mut current, known, changes);
         for file in &mut current {
-            // What a partial report leaves out may still be there.
-            let left_out: HashSet<usize> = match (metadata.mode, known.get(file.path.as_str())) {
-                (Mode::Diff, Some(known)) => {
-                    let mutants = known.mutants.iter().copied();
-                    mutants.filter(|mutant| !taken.contains(mutant)).collect()
-                }
+            // A mutant of the base that a partial report leaves out may still be there, on another
+            // line than in the earlier run.
+            let in_base: HashSet<usize> = match (metadata.mode, known.get(file.path.as_str())) {
+                (Mode::Diff, Some(known)) => known.mutants.iter().copied().collect(),
                 _ => HashSet::new(),
             };
-            self.find_by_source(file, engine, &left_out, &mut taken);
+            self.find_by_source(file, engine, &in_base, &mut taken);
         }
 
         let mut new_mutants = Vec::new();
@@ -218,12 +216,12 @@ impl History {
     /// Looks for the mutants the base doesn't know in the last run in the history that had the file
     /// with the same source. That finds those again that a revert brings back.
     ///
-    /// No mutant is found that is in `taken` or in `left_out`.
+    /// No mutant is found that is in `taken` or in `not_these`.
     fn find_by_source(
         &self,
         file: &mut Current,
         engine: &str,
-        left_out: &HashSet<usize>,
+        not_these: &HashSet<usize>,
         taken: &mut HashSet<usize>,
     ) {
         if file.mutants.iter().all(Option::is_some) {
@@ -236,7 +234,7 @@ impl History {
         for (mutant, fingerprint) in file.mutants.iter_mut().zip(file.fingerprints.iter()) {
             if mutant.is_none()
                 && let Some(&found) = known.get(&fingerprint.same_source_key)
-                && !left_out.contains(&found)
+                && !not_these.contains(&found)
                 && taken.insert(found)
             {
                 *mutant = Some(found);

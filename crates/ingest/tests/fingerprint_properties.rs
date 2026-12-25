@@ -15,7 +15,7 @@ use proptest::prelude::*;
 use proptest::sample::{Index, select};
 use serde_json::json;
 
-use mutrends_ingest::fingerprint::{Fingerprint, MutantId, fingerprint_file, match_mutants};
+use mutrends_ingest::fingerprint::{Fingerprint, MutantId, fingerprint_file};
 use mutrends_ingest::locate::{MutatedNode, SourceFile};
 use mutrends_ingest::matching::{Mutants, Source, match_files, match_same_source};
 use mutrends_ingest::report::{FileResult, Location, Mutant, Position, Report};
@@ -337,27 +337,25 @@ fn check_line_endings(path: &str, file: &FileResult, lines: &[bool]) -> Result<(
             _ => line.to_string(),
         })
         .collect();
-    let lf = fingerprints(path, file);
-    let crlf = fingerprints(path, &crlf);
-    // Byte offsets move with the `\r`, the IDs must not.
-    let keys = |f: &[Fingerprint]| f.iter().map(|f| (f.id, f.fuzzy_key)).collect::<Vec<_>>();
-    prop_assert_eq!(keys(&lf), keys(&crlf));
-    let identity: Vec<_> = (0..lf.len()).map(Some).collect();
-    prop_assert_eq!(match_mutants(&lf, &crlf), identity);
+    let keys = |file: &FileResult| -> Vec<_> {
+        let fingerprints = fingerprints(path, file).into_iter();
+        fingerprints.map(|f| (f.id, f.fuzzy_key)).collect()
+    };
+    prop_assert_eq!(keys(file), keys(&crlf));
+    let identity: Vec<_> = (0..file.mutants.len()).map(Some).collect();
+    prop_assert_eq!(matches(path, file, &crlf), identity);
     Ok(())
 }
 
 /// Must hold: the same file matches itself, also in another order.
 fn check_matches_itself(path: &str, file: &FileResult, seed: u64) -> Result<(), TestCaseError> {
-    let before = fingerprints(path, file);
-    let identity: Vec<_> = (0..before.len()).map(Some).collect();
-    prop_assert_eq!(match_mutants(&before, &before), identity);
+    let identity: Vec<_> = (0..file.mutants.len()).map(Some).collect();
+    prop_assert_eq!(matches(path, file, file), identity);
 
     let order = permutation(file.mutants.len(), seed);
     let shuffled = reordered(file, &order);
-    let after = fingerprints(path, &shuffled);
-    let matches = match_mutants(&before, &after);
-    let mut taken = vec![false; before.len()];
+    let matches = matches(path, file, &shuffled);
+    let mut taken = vec![false; file.mutants.len()];
     for (a, b) in matches.iter().enumerate() {
         let Some(b) = *b else {
             return Err(TestCaseError::fail(format!(
@@ -457,10 +455,10 @@ fn matches(path: &str, before: &FileResult, after: &FileResult) -> Vec<Option<us
         .collect()
 }
 
-/// Must hold: a mutant only pairs with one of another function if its lines read the same, if the
-/// tokens around the two are the same, if such a pair ties the two functions together, or if the
-/// old function is gone and the other one is new.
-fn check_unrelated_functions(
+/// Must hold: a mutant on a changed line is new. So the lines of two partners read the same, and both
+/// are the same mutant at the same place in them. Partners also follow each other in the same order,
+/// and the mutants of one line stay together on one line.
+fn check_changed_lines(
     path: &str,
     file: &FileResult,
     new_source: &str,
@@ -468,53 +466,33 @@ fn check_unrelated_functions(
     let mut after = file_result(path, new_source, &[]);
     with_mutants_in(path, file, &mut after, 0..new_source.len());
 
-    /// What decides about the partner of a mutant.
-    struct Place {
-        function: Option<String>,
-        tokens: [Vec<String>; 2],
-        lines: Vec<String>,
-    }
-    let places = |file: &FileResult| -> Vec<Place> {
-        let source = SourceFile::parse(path, &file.source).unwrap();
-        let lines: Vec<&str> = file.source.lines().collect();
-        let mutants = file.mutants.iter();
-        mutants
-            .map(|mutant| {
-                let node = source.locate(mutant.location).unwrap();
-                let tokens = source.tokens_around(node.range, 4);
-                let line = |position: Position| position.line.get() as usize;
-                let its_lines = &lines[line(mutant.location.start) - 1..line(mutant.location.end)];
-                Place {
-                    function: node.function.map(|name| name.to_string()),
-                    tokens: tokens.map(|side| side.into_iter().map(str::to_string).collect()),
-                    lines: its_lines.iter().map(|line| line.to_string()).collect(),
-                }
-            })
-            .collect()
+    // The lines of a mutant, where it is in them, and what it does.
+    let in_its_lines = |file: &FileResult, mutant: &Mutant| {
+        let (first, start, last, end, mutator, replacement, description) = key(mutant);
+        let lines = file.source.lines().skip(first as usize - 1);
+        let lines: Vec<String> = lines
+            .take((last - first) as usize + 1)
+            .map(str::to_string)
+            .collect();
+        (lines, start, end, mutator, replacement, description)
     };
-    let (old_places, new_places) = (places(file), places(&after));
-    let functions = |places: &[Place]| -> HashSet<Option<String>> {
-        places.iter().map(|place| place.function.clone()).collect()
-    };
-    let (old_functions, new_functions) = (functions(&old_places), functions(&new_places));
-    let pairs: Vec<_> = matches(path, file, &after)
+    let line = |mutant: &Mutant| mutant.location.start.line;
+    let mut pairs: Vec<_> = matches(path, file, &after)
         .into_iter()
-        .enumerate()
-        .filter_map(|(a, partner)| Some((&old_places[partner?], &new_places[a])))
-        .collect();
-    let tied: HashSet<_> = pairs
-        .iter()
-        .filter(|(b, a)| b.tokens == a.tokens || b.lines == a.lines)
-        .map(|(b, a)| (&b.function, &a.function))
+        .zip(&after.mutants)
+        .filter_map(|(partner, mutant)| Some((&file.mutants[partner?], mutant)))
         .collect();
     for (b, a) in &pairs {
-        prop_assert!(
-            b.function == a.function
-                || tied.contains(&(&b.function, &a.function))
-                || (!new_functions.contains(&b.function) && !old_functions.contains(&a.function)),
-            "a mutant of {:?} took over one of {:?}",
-            a.function,
-            b.function
+        prop_assert_eq!(in_its_lines(file, b), in_its_lines(&after, a));
+    }
+    pairs.sort_by_key(|(b, a)| (line(b), line(a)));
+    prop_assert!(pairs.is_sorted_by_key(|(_, a)| line(a)), "partners cross");
+    for pair in pairs.windows(2) {
+        let [(b1, a1), (b2, a2)] = [pair[0], pair[1]];
+        prop_assert_eq!(
+            line(b1) == line(b2),
+            line(a1) == line(a2),
+            "a line was split, or two were joined"
         );
     }
     Ok(())
@@ -525,6 +503,10 @@ fn check_unrelated_functions(
 /// history. Also the other way round, if a report has only some of the mutants, and with other line
 /// endings.
 ///
+/// At least one of the new lines is one that the file doesn't have. The others can be copies of its
+/// lines, but then neither the new lines nor the replaced ones may read like the line right above or
+/// below them.
+///
 /// The new lines have mutants like those of `file`. Mutants whose node type changed, since the new
 /// code is parsed in another way, are left out: their `fuzzy_key` is another one. Each report is
 /// checked for that itself. The new lines can break the syntax, and then the line endings can change
@@ -533,7 +515,7 @@ fn check_unchanged_lines(
     path: &str,
     file: &FileResult,
     (from, to): (Index, Index),
-    new_lines: usize,
+    new_lines: &[Option<Index>],
     keep: &[bool],
 ) -> Result<(), TestCaseError> {
     let lines: Vec<&str> = file.source.split_inclusive('\n').collect();
@@ -542,10 +524,27 @@ fn check_unchanged_lines(
     if from > 0 && !lines[from - 1].ends_with('\n') {
         return Ok(());
     }
-    // No other line reads the same, but the code in them is that of other lines.
-    let inserted: String = (0..new_lines)
-        .map(|i| format!("  if (v > 0) a(); else h{i}(a + b);\n"))
+    let text = |line: usize| lines[line].trim_end_matches(['\r', '\n']);
+    // No other line reads like one that isn't a copy, but the code in it is that of other lines.
+    let inserted: String = (0..)
+        .zip(new_lines)
+        .map(|(i, copy)| match copy {
+            Some(copy) if !lines.is_empty() => format!("{}\n", text(copy.index(lines.len()))),
+            _ => format!("  if (v > 0) a(); else h{i}(a + b);\n"),
+        })
         .collect();
+    // Known limitation: if one of the changed lines reads like the line right above or below them, the
+    // diff can take either for the unchanged one. That is no problem if no new line is a copy.
+    if new_lines.iter().any(Option::is_some) {
+        // After the last `\n`, there is an empty line.
+        let above = from.checked_sub(1).map(text);
+        let below = (to < lines.len()).then(|| text(to)).or(Some(""));
+        let mut changed = inserted.lines().chain((from..to).map(text));
+        if changed.any(|line| [above, below].contains(&Some(line))) {
+            return Ok(());
+        }
+    }
+    let new_lines = new_lines.len();
     let start = lines[..from].concat().len();
     let mut after = file.clone();
     after.source = format!(
@@ -622,20 +621,18 @@ fn check_unchanged_lines(
     Ok(())
 }
 
-/// Must hold: a new function between two others, or at the start or the end of the file,
-/// changes no other mutant's `id`, also if it has mutants like theirs.
+/// Must hold: a new function between two others, or at the start or the end of the file, changes no
+/// other mutant's `id`. This also holds if the new function has mutants like theirs.
 ///
-/// Best effort, checked if `matches`: the mutants match, unless the new function gives one of them
-/// the tokens around it that an identical one had before. Then these and those identical to them
-/// can be mixed up. With `new_mutants` it can fail for others too. Both are known limitations of
-/// `match_mutants`: outside functions, the tokens around a mutant can be those of the function
-/// next to it.
+/// Best effort: each of the other mutants pairs with itself, and those of the new function are new.
+/// The docs of `matching` don't guarantee that, since the new function often ends with a copy of the
+/// line above it, `}`. The line diff only gets it right because it prefers blocks that start and end
+/// at a low indentation.
 fn check_new_function(
     path: &str,
     file: &FileResult,
     at: Index,
     new_mutants: bool,
-    matches: bool,
 ) -> Result<(), TestCaseError> {
     const NEW: &str = "function inserted(v) {\n  if (v > 0) a();\n  h(a + b);\n  if (v > 0) {\n    a();\n  }\n}\n";
     let mut source = file.source.clone();
@@ -667,59 +664,28 @@ fn check_new_function(
     if new_mutants {
         with_mutants_in(path, file, &mut after, start..start + NEW.len());
     }
-    let around = |file: &FileResult| -> Vec<[Vec<String>; 2]> {
-        let source = SourceFile::parse(path, &file.source).unwrap();
-        let mutants = file.mutants.iter();
-        mutants
-            .map(|mutant| {
-                let range = source.locate(mutant.location).unwrap().range;
-                let tokens = source.tokens_around(range, 4);
-                tokens.map(|side| side.into_iter().map(str::to_string).collect())
-            })
-            .collect()
+    let ids = |file: &FileResult| -> Vec<_> {
+        let fingerprints = fingerprints(path, file).into_iter();
+        fingerprints.map(|f| f.id).collect()
     };
-    let (around_before, around_after) = (around(file), around(&after));
-    let before = fingerprints(path, file);
-    let after = fingerprints(path, &after);
-    let ids = |f: &[Fingerprint]| f.iter().map(|f| f.id).collect::<Vec<_>>();
+    let old = file.mutants.len();
     prop_assert_eq!(
-        ids(&before),
-        ids(&after[..before.len()]),
+        &ids(file)[..],
+        &ids(&after)[..old],
         "function inserted before line {}",
         line + 1
     );
-    if matches {
-        // The keys of the mutants whose tokens changed to those an identical one had.
-        let mixed_up: HashSet<MutantId> = (0..before.len())
-            .filter(|&j| around_after[j] != around_before[j])
-            .filter(|&j| {
-                (0..before.len()).any(|i| {
-                    i != j
-                        && before[i].fuzzy_key == before[j].fuzzy_key
-                        && around_before[i] == around_after[j]
-                })
-            })
-            .map(|j| before[j].fuzzy_key)
-            .collect();
-        for (a, found) in match_mutants(&before, &after).into_iter().enumerate() {
-            if !mixed_up.contains(&after[a].fuzzy_key) {
-                let expected = (a < before.len()).then_some(a);
-                prop_assert_eq!(found, expected, "match of mutant {}", a);
-            }
-        }
-    }
+    let expected: Vec<_> = (0..after.mutants.len())
+        .map(|a| (a < old).then_some(a))
+        .collect();
+    prop_assert_eq!(matches(path, file, &after), expected);
     Ok(())
 }
 
 /// Inserting `statement` after line `line` (from 0) of `file`, indented one more than that line.
 /// The mutants keep their places. Mutants that span the new statement, whose code changed, are
-/// left out of the result, which has the positions of the others and the range of the new
-/// statement.
-fn with_inserted(
-    file: &FileResult,
-    line: usize,
-    statement: &str,
-) -> (FileResult, Vec<usize>, Range<usize>) {
+/// left out of the result, which has the positions of the others.
+fn with_inserted(file: &FileResult, line: usize, statement: &str) -> (FileResult, Vec<usize>) {
     let lines: Vec<&str> = file.source.split_inclusive('\n').collect();
     let pad: String = lines[line].chars().take_while(|c| *c == ' ').collect();
     let inserted: String = statement.lines().map(|l| format!("{pad}  {l}\n")).collect();
@@ -745,7 +711,7 @@ fn with_inserted(
             }
         }
     }
-    (after, kept, start..start + inserted.len())
+    (after, kept)
 }
 
 /// The places before `node` that count for it: the same text, node type and function, sitting
@@ -764,22 +730,17 @@ fn places_before(source: &SourceFile, node: &MutatedNode) -> usize {
         .count()
 }
 
-/// For the `id`, best effort with a precise rule: a statement inserted into a function body
-/// changes the `id` of a mutant only if it changes the number of places before the mutant
-/// that count for it, by adding one or by changing one. Code that only contains the mutant's
-/// text, such as `max > 0` for `x > 0`, changes nothing.
+/// Best effort with a precise rule: a statement inserted into a function body changes the `id` of a
+/// mutant only if it changes the number of places before the mutant that count for it, by adding one
+/// or by changing one. Code that only contains the mutant's text, such as `max > 0` for `x > 0`,
+/// changes nothing.
 ///
-/// For matching, best effort too: every mutant whose code did not change matches itself, also
-/// if its `id` shifted, unless an identical mutant had the same tokens around it. Then the two
-/// cannot be told apart, and if the other one's code changed, the history can go either way.
-/// With `new_mutants`, the new statement has mutants like the others, as in a real report. Then
-/// this fails, see the known limitations of `match_mutants`.
+/// [`check_unchanged_lines`] checks which mutants pair after an insertion.
 fn check_inserted_statement(
     path: &str,
     file: &FileResult,
     at: Index,
     statement: &str,
-    new_mutants: bool,
 ) -> Result<(), TestCaseError> {
     // Lines that open a body, but not that of a class.
     let opening: Vec<usize> = file
@@ -793,31 +754,13 @@ fn check_inserted_statement(
         return Ok(());
     }
     let line = opening[at.index(opening.len())];
-    let (mut after, kept, inserted) = with_inserted(file, line, statement);
-    if new_mutants {
-        with_mutants_in(path, file, &mut after, inserted);
-    }
+    let (after, kept) = with_inserted(file, line, statement);
     let (old_source, new_source) = (
         SourceFile::parse(path, &file.source).unwrap(),
         SourceFile::parse(path, &after.source).unwrap(),
     );
     let old = fingerprints(path, file);
     let new = fingerprints(path, &after);
-    let matches = match_mutants(&old, &new);
-    let around = |i: usize| {
-        let range = old_source.locate(file.mutants[i].location).unwrap().range;
-        old_source.tokens_around(range, 4)
-    };
-    let around_new = |k: usize| {
-        let range = new_source.locate(after.mutants[k].location).unwrap().range;
-        new_source.tokens_around(range, 4)
-    };
-    let ambiguous = |i: usize| {
-        (0..old.len())
-            .any(|j| j != i && old[j].fuzzy_key == old[i].fuzzy_key && around(j) == around(i))
-            || (old.len()..new.len())
-                .any(|k| new[k].fuzzy_key == old[i].fuzzy_key && around_new(k) == around(i))
-    };
 
     for i in kept {
         let old_node = old_source.locate(file.mutants[i].location).unwrap();
@@ -829,15 +772,6 @@ fn check_inserted_statement(
                 old[i].id,
                 new[i].id,
                 "id of mutant {} at {:?}",
-                i,
-                new_node.range
-            );
-        }
-        if !ambiguous(i) {
-            prop_assert_eq!(
-                matches[i],
-                Some(i),
-                "match of mutant {} at {:?}",
                 i,
                 new_node.range
             );
@@ -857,8 +791,8 @@ fn check_all(
     check_order(&path, &file, seed)?;
     check_line_endings(&path, &file, &lines)?;
     check_matches_itself(&path, &file, seed)?;
-    check_new_function(&path, &file, at, false, true)?;
-    check_new_function(&path, &file, at, true, false)?;
+    check_new_function(&path, &file, at, false)?;
+    check_new_function(&path, &file, at, true)?;
     check_subset(&path, &file, &keep)?;
     check_same_source(&path, &file, seed, &keep)?;
     Ok(())
@@ -866,6 +800,13 @@ fn check_all(
 
 fn flags() -> impl Strategy<Value = Vec<bool>> {
     prop::collection::vec(any::<bool>(), 1..8)
+}
+
+/// Lines for [`check_unchanged_lines`]: copies of the file's lines, and at least one that it doesn't
+/// have.
+fn new_lines() -> impl Strategy<Value = Vec<Option<Index>>> {
+    prop::collection::vec(prop::option::of(any::<Index>()), 1..5)
+        .prop_filter("one line is new", |lines| lines.iter().any(Option::is_none))
 }
 
 proptest! {
@@ -888,49 +829,33 @@ proptest! {
     }
 
     #[test]
-    fn mutants_stay_out_of_unrelated_functions(
+    fn mutants_on_changed_lines_are_new(
         (path, file) in generated(), new_source in source(),
     ) {
-        check_unrelated_functions(&path, &file, &new_source)?;
+        check_changed_lines(&path, &file, &new_source)?;
     }
 
     #[test]
     fn mutants_on_unchanged_lines_keep_their_history(
-        (path, file) in generated(), lines in any::<(Index, Index)>(), new_lines in 1..4usize,
+        (path, file) in generated(), lines in any::<(Index, Index)>(), new_lines in new_lines(),
         keep in flags(),
     ) {
-        check_unchanged_lines(&path, &file, lines, new_lines, &keep)?;
+        check_unchanged_lines(&path, &file, lines, &new_lines, &keep)?;
     }
 
     #[test]
     fn mutants_on_unchanged_lines_of_real_files_keep_their_history(
-        (path, file) in fixture(), lines in any::<(Index, Index)>(), new_lines in 1..4usize,
+        (path, file) in fixture(), lines in any::<(Index, Index)>(), new_lines in new_lines(),
         keep in flags(),
     ) {
-        check_unchanged_lines(&path, &file, lines, new_lines, &keep)?;
+        check_unchanged_lines(&path, &file, lines, &new_lines, &keep)?;
     }
 
     #[test]
     fn inserted_statements_keep_the_guarantees(
         (path, file) in generated(), at in any::<Index>(), statement in select(STATEMENTS),
     ) {
-        check_inserted_statement(&path, &file, at, statement, false)?;
-    }
-
-    /// Best effort and known to fail, so it does not block: run it with `--ignored`.
-    #[test]
-    #[ignore = "best effort, fails: see the known limitations of `match_mutants`"]
-    fn inserted_statements_with_mutants_match(
-        (path, file) in generated(), at in any::<Index>(), statement in select(STATEMENTS),
-    ) {
-        check_inserted_statement(&path, &file, at, statement, true)?;
-    }
-
-    /// Best effort and known to fail, so it does not block: run it with `--ignored`.
-    #[test]
-    #[ignore = "best effort, fails: see the known limitations of `match_mutants`"]
-    fn new_functions_with_mutants_match((path, file) in generated(), at in any::<Index>()) {
-        check_new_function(&path, &file, at, true, true)?;
+        check_inserted_statement(&path, &file, at, statement)?;
     }
 
     #[test]

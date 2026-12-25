@@ -38,7 +38,7 @@ The report still has each file's source and each mutant's location, mutator and 
 | `results/reports/<nn>-<sha>.json` | The Stryker report of commit `nn` in `commits.txt` |
 | `results/reports/<nn>-<sha>.meta.json` | Versions, run time, number of files and mutants, statuses |
 | `results/measure/<a>..<b>.txt` | Output of `match_reports`: the counts, then every unmatched mutant outside the diff hunks |
-| `results/measure/<a>..<b>.diff` | `git diff -U0 --no-renames` of the mutate scope, which `match_reports` reads |
+| `results/measure/<a>..<b>.diff` | `git diff --histogram -U0` of the mutate scope, which `match_reports` reads (all options are in `measure.sh`) |
 | `results/measure/<a>..<b>.renames` | The renames that `git diff -M` detects, for the split by path |
 
 `measure.sh` prints one line per pair. The **same-path** rate decides the checkpoint: the path is
@@ -64,42 +64,48 @@ belong to a rename.
 Run on 2026-12-22: StrykerJS 10.2.0, TypeScript 6.0.3, concurrency 10, about 2.5 minutes per
 commit (4.5 for the first one). Every report is complete: 22,831 to 23,153 mutants in 604 to
 638 files, all `Survived`. The matches were measured again on the same reports on 2026-12-24,
-after `match_files` got its line diff.
+after `match_files` was reduced to a line diff: a mutant on a changed line is a new one.
 
 **The checkpoint is met.** The Dependabot commits (#560–#562) don't touch the source, so
-anything below 100% there would be a bug in mutrends: they match 100%. Neither of the two misses
-outside the diff hunks is a bug.
+anything below 100% there would be a bug in mutrends: they match 100%. No miss is outside the diff
+hunks.
 
 | Pair    | PR    | Before | After  | Matched | Same path | Only old | Only new | Outside |
 |---------|-------|-------:|-------:|--------:|----------:|---------:|---------:|--------:|
 | 00..01  | #552  | 22,831 | 22,833 | 22,141  | 96.98%    | 0        | 665      | 0       |
 | 01..02  | #555  | 22,833 | 22,843 | 22,830  | 99.99%    | 0        | 10       | 0       |
-| 02..03  | #556  | 22,843 | 22,850 | 22,510  | 98.54%    | 0        | 297      | 0       |
-| 03..04  | #542  | 22,850 | 22,828 | 22,764  | 99.62%    | 0        | 0        | 0       |
-| 04..05  | #557  | 22,828 | 22,853 | 22,614  | 99.06%    | 0        | 39       | 0       |
-| 05..06  | #558  | 22,853 | 23,108 | 22,595  | 99.39%    | 120      | 357      | 0       |
+| 02..03  | #556  | 22,843 | 22,850 | 22,504  | 98.52%    | 0        | 297      | 0       |
+| 03..04  | #542  | 22,850 | 22,828 | 22,752  | 99.57%    | 0        | 0        | 0       |
+| 04..05  | #557  | 22,828 | 22,853 | 22,598  | 98.99%    | 0        | 39       | 0       |
+| 05..06  | #558  | 22,853 | 23,108 | 22,591  | 99.38%    | 120      | 357      | 0       |
 | 06..07  | #560  | 23,108 | 23,108 | 23,108  | 100.00%   | 0        | 0        | 0       |
 | 07..08  | #561  | 23,108 | 23,108 | 23,108  | 100.00%   | 0        | 0        | 0       |
 | 08..09  | #562  | 23,108 | 23,108 | 23,108  | 100.00%   | 0        | 0        | 0       |
-| 09..10  | #563  | 23,108 | 23,105 | 23,072  | 99.84%    | 0        | 0        | 0       |
-| 10..11  | #564  | 23,105 | 23,073 | 22,229  | 98.95%    | 640      | 782      | 0       |
+| 09..10  | #563  | 23,108 | 23,105 | 23,071  | 99.84%    | 0        | 0        | 0       |
+| 10..11  | #564  | 23,105 | 23,073 | 22,216  | 98.89%    | 640      | 782      | 0       |
 | 11..12  | #565  | 23,073 | 23,080 | 22,898  | 99.24%    | 0        | 181      | 0       |
-| 12..13  | #567  | 23,080 | 23,153 | 23,034  | 99.80%    | 0        | 54       | 2       |
-| 00..13  | all   | 22,831 | 23,153 | 20,300  | 91.98%    | 760      | 2,396    | 2       |
+| 12..13  | #567  | 23,080 | 23,153 | 23,021  | 99.74%    | 0        | 54       | 0       |
+| 00..13  | all   | 22,831 | 23,153 | 20,259  | 91.79%    | 760      | 2,396    | 0       |
 
 - *Same path*: the share of the old report's mutants, in files that the new report still has,
   that matched.
 - *Only old* / *only new*: mutants in files that only the old or only the new report has.
-- *Outside*: unmatched mutants that start outside every diff hunk. Each one is explained below.
+- *Outside*: unmatched mutants that start outside every diff hunk. Each one would need a look.
   Unmatched mutants inside the hunks are expected.
 
 ### Same path, outside the hunks
 
-2 misses in 13 steps, in one place, and the same 2 in `00..13`:
+None, in all 13 steps and in `00..13`. `measure.sh` has to use `git diff --histogram` for that, the
+algorithm of `match_files`. With git's default one, there were 4 in #567, and the same 4 in `00..13`,
+since it takes other lines for unchanged:
 
 - **`shared/fileSystem/util/collectionRootFolderHelper.ts`, #567** (line 241 before, 199 after):
   the block of an `if` was rewritten. Its first line, `) {`, is the same, so it starts outside the
   hunks, but the code in it isn't. Leaving the two unmatched is right.
+- **`shared/fileParsing/external/shared/getCollectionRootFileSections.ts`, #567** (line 22 before, 15
+  after): the block of a `catch`. #567 moved most of `getBrunoJsonSection` into a new function above
+  it. Git's default diff takes the lines of the `catch` for unchanged. `git diff --histogram` shows
+  the whole new function as added and the old body as removed.
 
 Before `match_files` compared the lines, there were 8 others, which match now:
 
@@ -117,14 +123,14 @@ Before `match_files` compared the lines, there were 8 others, which match now:
 
 ### Moved functions and renames
 
-Moved functions mostly go unmatched, and every time because they moved to another file: the path
-is part of every fingerprint (known limitation). None of the losses come from a function name or
-an occurrence index.
+Moved functions go unmatched, nearly always because they moved to another file: the path is part of
+every fingerprint (known limitation). Moving within a file loses the history too, but is rare here.
+A renamed function only affects the mutants on the line with its name.
 
-- **#552**: 690 mutants removed inside hunks, 663 of them in
+- **#552**: 690 mutants removed inside hunks, all of them in
   `client/src/treeView/internal/collectionExplorer.ts` (−1,746 lines). 665 are in the 13 new
   files under `client/src/treeView/internal/explorer/`.
-- **#556**: 333 removed, 295 of them in `shared/fileSystemCache/external/collectionItemProvider.ts`.
+- **#556**: 339 removed, 331 of them in `shared/fileSystemCache/external/collectionItemProvider.ts`.
   297 are in 5 new files, such as `collectionFileChangeHandler.ts`.
 - **#558**: 120 mutants in 2 deleted files (`fileSystemCacheSyncingHelper.ts`,
   `waitForFilesFromFolderToBeInSync.ts`), 357 in 5 new ones (`collectionModelMirror.ts`,
@@ -139,11 +145,11 @@ in the new files of the same commit (a multiset comparison, so an upper bound fo
 
 | PR   | Lost | Same mutant in a new file |
 |------|-----:|--------------------------:|
-| #552 | 683  | 416 (61%)                 |
-| #556 | 329  | 197 (60%)                 |
+| #552 | 690  | 416 (60%)                 |
+| #556 | 331  | 197 (60%)                 |
 | #558 | 120  | 11 (9%)                   |
 
-Over the whole range, 91.98% of the mutants at the same path keep their history, and 88.91% of
+Over the whole range, 91.79% of the mutants at the same path keep their history, and 88.73% of
 all mutants. Most of the losses come from code that moved into new files, not from renames. To
 keep that history, matching has to follow mutants across files, not only through git's renames
 (task 13 of the roadmap). In #552 and #556 that could be worth up to about 60% of the lost

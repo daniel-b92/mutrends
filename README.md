@@ -115,24 +115,28 @@ mutrends show survivors --age
 Engines don't keep their mutant IDs stable from run to run, so mutrends computes its own. They
 are based on the file path, the enclosing function, the mutated code and the kind of mutation.
 Each run is compared with an earlier one on the main branch, normally that of the nearest earlier
-commit. Between the two, a mutant keeps its history when its lines don't change, even if lines are
-added, removed or changed around it. The file is compared the way `git diff` does it, so in rare
-cases, such as identical lines next to each other, the diff can take one line for another. A merge
-is compared with its first parent, so mutants that only came in through the other one can show up
-as new.
-
-If its lines do change, or its function is renamed, it usually keeps its history too: mutrends
-then compares the code around it.
+commit. Between the two, a mutant normally keeps its history when its lines don't change, even if
+lines are added, removed or changed around it. The unchanged lines are nearly always those that
+`git diff --histogram` shows, but in code with many repeated lines, the two can pick different ones.
+Plain `git diff` uses another algorithm and can differ more often. In rare cases, such as identical
+lines next to each other, the diff can take one line for another. A merge is compared with its first
+parent, so mutants that only came in through the other one can show up as new.
 
 It loses its history and shows up as a new mutant when:
 
+- one of its lines changes, even if only the formatting or the indentation does,
+- its code moves to another place in the file, or into another file,
 - its file is renamed,
-- its code moves into another file,
-- its code moves into another function and the code around it changes.
+- in rare cases, new code before it changes how its line is parsed, for example after a syntax error.
 
-Rarely, a mutant's history goes to the wrong mutant: when a function has identical mutants on
-changed lines, such as two copies of `items?.map(...) ?? []`, or when a function is deleted and a
-new one next to it has some of the same lines.
+mutrends doesn't guess whether a mutant on a changed line is still the same one: a lost history is
+better than one that belongs to another mutant. If a commit is reverted and a file has exactly the
+source of an earlier run again, its mutants get their old history back. Only if some of them are
+identical, one of these can still count as new.
+
+Rarely, a mutant's history goes to the wrong mutant: when some lines read the same and one of them is
+deleted, moved or a new copy, or when a function is deleted and a new one next to it has some of the
+same lines.
 
 **Measured** on 14 consecutive commits of one TypeScript project, with about 23,000 mutants
 each and several large refactorings: in files that kept their path, 97–100% of the mutants

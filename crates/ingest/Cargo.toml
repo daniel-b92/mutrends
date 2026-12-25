@@ -23,3 +23,8 @@ tree-sitter-typescript = "=0.23.2"
 [dev-dependencies]
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 tempfile = "3.27.0"
+
+# It has tests, which `cargo test` skips in examples otherwise.
+[[example]]
+name = "match_reports"
+test = true

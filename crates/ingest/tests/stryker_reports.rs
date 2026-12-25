@@ -4,9 +4,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use mutrends_archive::Mode;
-use mutrends_ingest::fingerprint::{MutantId, fingerprint_file, match_mutants};
+use mutrends_ingest::fingerprint::{MutantId, fingerprint_file};
 use mutrends_ingest::locate::{MutatedNode, SourceFile};
-use mutrends_ingest::report::{Mutant, MutantStatus, Report};
+use mutrends_ingest::matching::{Mutants, Source, match_files};
+use mutrends_ingest::report::{FileResult, Mutant, MutantStatus, Report};
 use mutrends_ingest::scope::Reuse;
 
 const FIXTURES: [&str; 4] = [
@@ -205,6 +206,24 @@ fn by_id(report: &Report) -> BTreeMap<MutantId, (String, String)> {
     all
 }
 
+/// For each mutant of `after`, the position of its partner in `before`, another version of the file.
+fn partners(path: &str, before: &FileResult, after: &FileResult) -> Vec<Option<usize>> {
+    let sources = [before, after].map(|file| Source::new(&file.source));
+    let fingerprints = [before, after].map(|file| fingerprint_file(path, file).unwrap());
+    let [before, after] = [0, 1].map(|i| {
+        let mutants = Mutants {
+            source: &sources[i],
+            fingerprints: &fingerprints[i],
+        };
+        BTreeMap::from([(path, mutants)])
+    });
+    let partners = &match_files(&before, &after, None)[path];
+    partners
+        .iter()
+        .map(|partner| partner.map(|partner| partner.position))
+        .collect()
+}
+
 #[test]
 fn fingerprints_are_unique_within_a_file() {
     for name in FIXTURES {
@@ -216,7 +235,7 @@ fn fingerprints_are_unique_within_a_file() {
             assert_eq!(ids.len(), file.mutants.len(), "{name} {path}");
             // Matching a file with itself pairs every mutant with itself.
             let identity: Vec<_> = (0..file.mutants.len()).map(Some).collect();
-            assert_eq!(match_mutants(&fingerprints, &fingerprints), identity);
+            assert_eq!(partners(path, file, file), identity, "{name} {path}");
         }
     }
 }
@@ -253,10 +272,10 @@ fn only_the_mutants_of_changed_code_get_new_fingerprints() {
     }
 }
 
-/// Renaming `sizeLabel` gives its mutants new IDs, but they still match their old selves. The new name is as
-/// long as the old one, so the locations still fit.
+/// Renaming `sizeLabel` gives its mutants new IDs, but those on the other lines still match their old
+/// selves. The new name is as long as the old one, so the locations still fit.
 #[test]
-fn renaming_a_function_keeps_the_matches() {
+fn renaming_a_function_only_loses_the_matches_on_the_line_with_its_name() {
     let report = fixture("full.json");
     let file = &report.files["src/pricing.js"];
     let mut renamed = file.clone();
@@ -265,8 +284,19 @@ fn renaming_a_function_keeps_the_matches() {
     let before = fingerprint_file("src/pricing.js", file).unwrap();
     let after = fingerprint_file("src/pricing.js", &renamed).unwrap();
 
-    let identity: Vec<_> = (0..file.mutants.len()).map(Some).collect();
-    assert_eq!(match_mutants(&before, &after), identity);
+    let lines: Vec<&str> = file.source.lines().collect();
+    let expected: Vec<_> = file
+        .mutants
+        .iter()
+        .enumerate()
+        .map(|(i, mutant)| {
+            let line = lines[mutant.location.start.line.get() as usize - 1];
+            (!line.contains("sizeLabel")).then_some(i)
+        })
+        .collect();
+    // Only the body of the function starts there.
+    assert_eq!(expected.iter().filter(|m| m.is_none()).count(), 1);
+    assert_eq!(partners("src/pricing.js", file, &renamed), expected);
 
     let source = SourceFile::parse("src/pricing.js", &file.source).unwrap();
     let mut in_size_label = 0;

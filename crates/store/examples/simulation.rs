@@ -11,8 +11,9 @@
 //!
 //! Both see the same histories, since these only depend on their case and seed. `save` takes the
 //! number of histories per case as another argument, 300 if left out, and `compare` uses the same
-//! number. The comparison names some histories that got worse. To look at one, with the number
-//! each mutant got:
+//! number. It refuses a file that was saved with other [`RULES`]. Then save it again with the
+//! matching before the change, but this version of the simulation. The comparison names some
+//! histories that got worse. To look at one, with the number each mutant got:
 //!
 //! ```sh
 //! cargo run --release -p mutrends-store --example simulation -- \
@@ -31,6 +32,8 @@
 //!
 //! # What a result can be
 //!
+//! A mutant on a changed line is another mutant, as in the matching.
+//!
 //! - *lost*: a mutant that an earlier run on `main` had counts as new. One that only runs of the pull
 //!   request had may count as new: they are not part of the history,
 //! - *wrong*: it has the number that another mutant had first. This counts again in every later
@@ -41,8 +44,13 @@
 //! - Only the comparison means something. The edits are much harsher than real ones, so the totals
 //!   say nothing about how often mutants are lost in practice.
 //! - Rare bugs may not come up at all. So this doesn't replace a test of the example.
-//! - Some of the "wrong" results can't be avoided: nothing in the reports tells a changed mutant
-//!   from a deleted one with a similar one next to it.
+//! - Some of the "wrong" results can't be avoided: nothing in the reports tells which of two lines
+//!   that read the same is the one that stayed. So there are none if every line is `unique`.
+//! - Even if every line is `unique`, some results of `Linear` are lost. There is no repository, so a
+//!   later push of a pull request is compared with the last run on `main`, also if that is newer than
+//!   what the pull request is based on.
+//! - If a line changes back to what it was, it has its old mutant again. The matching only finds that
+//!   one if the whole file is the same again, so it can count as lost.
 //! - There are no reverts, merge commits on `main`, runs of several engines, reruns of a commit or
 //!   lines with more than one mutant.
 
@@ -62,6 +70,10 @@ const PATHS: [&str; 2] = ["a/x.js", "b/x.js"];
 
 /// How many histories that got worse are named per case.
 const EXAMPLES: usize = 4;
+
+/// The first line of a saved file. Raise the number when the histories or what counts as lost or wrong
+/// change: results from before that can't be compared.
+const RULES: &str = "simulation rules 1";
 
 const USAGE: &str = "usage: simulation save FILE [HISTORIES]
        simulation compare FILE
@@ -96,15 +108,25 @@ fn save(path: &str, histories: &str) -> Result<(), String> {
         .iter()
         .map(|((case, seed), outcome)| format!("{case} {seed} {outcome}\n"))
         .collect();
-    fs::write(path, lines.concat()).map_err(|error| format!("{path}: {error}"))?;
+    let text = format!("{RULES}\n{}", lines.concat());
+    fs::write(path, text).map_err(|error| format!("{path}: {error}"))?;
     print_table(&outcomes, None);
     Ok(())
 }
 
 fn compare(path: &str) -> Result<(), String> {
     let text = fs::read_to_string(path).map_err(|error| format!("{path}: {error}"))?;
-    let before: Outcomes = text
-        .lines()
+    let other_version = || {
+        format!(
+            "{path}: not saved by this version of the simulation. Save it again with the matching \
+             before the change, but this version of the simulation"
+        )
+    };
+    let mut lines = text.lines();
+    if lines.next() != Some(RULES) {
+        return Err(other_version());
+    }
+    let before: Outcomes = lines
         .map(|line| {
             // A history without results has an empty outcome.
             let mut parts = line.split(' ');
@@ -122,9 +144,7 @@ fn compare(path: &str) -> Result<(), String> {
             .iter()
             .all(|(key, outcome)| before.get(key).is_some_and(|b| b.len() == outcome.len()));
     if !same_histories {
-        return Err(format!(
-            "{path}: saved with another version of the simulation, save it again"
-        ));
+        return Err(other_version());
     }
     print_table(&outcomes, Some(&before));
     Ok(())
@@ -343,14 +363,23 @@ impl Display for Case {
     }
 }
 
-/// A line of a function. Its `id` stays the same however it is edited: that is the truth the
-/// matching is judged by.
+/// A line of a function. Its `id` stays the same however it is edited, so that edits find it again.
 #[derive(Clone, PartialEq)]
 struct Line {
     id: u32,
     is_mutant: bool,
     text: String,
 }
+
+impl Line {
+    /// Which mutant the line has. That is the truth the matching is judged by: the same line has the
+    /// same mutant, a changed one has another.
+    fn mutant(&self) -> LineMutant<'_> {
+        (self.id, &self.text)
+    }
+}
+
+type LineMutant<'a> = (u32, &'a str);
 
 #[derive(Clone, PartialEq)]
 struct Function {
@@ -391,13 +420,10 @@ fn mutants(source: &Source) -> BTreeMap<i64, &Line> {
 
 /// The mutants of `source` that `old` doesn't have or that read differently there.
 fn changed(source: &Source, old: &Source) -> HashSet<i64> {
-    let old: HashMap<u32, &str> = mutants(old)
-        .values()
-        .map(|line| (line.id, line.text.as_str()))
-        .collect();
+    let old: HashSet<LineMutant> = mutants(old).values().map(|line| line.mutant()).collect();
     mutants(source)
         .into_iter()
-        .filter(|(_, line)| old.get(&line.id) != Some(&line.text.as_str()))
+        .filter(|(_, line)| !old.contains(&line.mutant()))
         .map(|(number, _)| number)
         .collect()
 }
@@ -606,9 +632,9 @@ impl Simulated {
     fn judge(&self) -> Vec<Judged> {
         let db = self.history.rebuild();
         // The mutant that had each number first.
-        let mut owners: HashMap<i64, u32> = HashMap::new();
+        let mut owners: HashMap<i64, LineMutant> = HashMap::new();
         // Those `main` had.
-        let mut seen: HashSet<u32> = HashSet::new();
+        let mut seen: HashSet<LineMutant> = HashSet::new();
         let mut judged = Vec::new();
         for (i, run) in self.runs.iter().enumerate() {
             let truth = [mutants(&run.tree[0]), mutants(&run.tree[1])];
@@ -620,14 +646,14 @@ impl Simulated {
             let mut new = Vec::new();
             for ((path, line), number) in results {
                 let file = PATHS.iter().position(|p| *p == path).unwrap();
-                let id = truth[file][&line].id;
+                let mutant = truth[file][&line].mutant();
                 let outcome = match owners.get(&number) {
-                    Some(owner) if *owner == id => RIGHT,
+                    Some(owner) if *owner == mutant => RIGHT,
                     Some(_) => WRONG,
-                    None if seen.contains(&id) => LOST,
+                    None if seen.contains(&mutant) => LOST,
                     None => RIGHT,
                 };
-                new.push((number, id));
+                new.push((number, mutant));
                 judged.push(Judged {
                     run: i,
                     path,
@@ -636,10 +662,10 @@ impl Simulated {
                     outcome,
                 });
             }
-            for (number, id) in new {
-                owners.entry(number).or_insert(id);
+            for (number, mutant) in new {
+                owners.entry(number).or_insert(mutant);
                 if run.on_main {
-                    seen.insert(id);
+                    seen.insert(mutant);
                 }
             }
         }

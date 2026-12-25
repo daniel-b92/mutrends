@@ -8,10 +8,19 @@
 //! The reports' keys must be relative to the repository root. Mutants in a file that only one
 //! report has (added, deleted, renamed or moved) cannot match, so they are counted apart.
 //!
-//! `DIFF` is optional: the output of `git diff -U0 --no-renames BEFORE AFTER`. With it, the
-//! mutants that stay unmatched are split
-//! into those inside a changed hunk, which are expected, and those outside every hunk, which
-//! are listed one by one: each of them is worth a look.
+//! `DIFF` is optional: the output of
+//!
+//! ```text
+//! git diff --histogram -U0 --inter-hunk-context=0 --src-prefix=a/ --dst-prefix=b/ --no-renames \
+//!     BEFORE AFTER
+//! ```
+//!
+//! With it, the mutants that stay unmatched are split into those inside a changed hunk, which are
+//! expected, and those outside every hunk, which are listed one by one: each of them is worth a
+//! look. Without `--histogram`, git can take other lines for unchanged than `match_files` does. With
+//! it, that is rare, but still possible if many lines repeat. The options after `-U0` override the
+//! user's git config: joined hunks would count the unchanged lines between them as changed, and
+//! paths need their prefixes.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::process::ExitCode;
@@ -20,13 +29,17 @@ use mutrends_ingest::fingerprint::{Fingerprint, fingerprint_file};
 use mutrends_ingest::matching::{Mutants, Source, match_files};
 use mutrends_ingest::report::{FileResult, Mutant, Report};
 
+const USAGE: &str = "usage: match_reports BEFORE.json AFTER.json [DIFF]
+       DIFF: output of `git diff --histogram -U0 --inter-hunk-context=0 \
+--src-prefix=a/ --dst-prefix=b/ --no-renames BEFORE AFTER`";
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (before, after, diff) = match args.as_slice() {
         [before, after] => (before, after, None),
         [before, after, diff] => (before, after, Some(diff)),
         _ => {
-            eprintln!("usage: match_reports BEFORE.json AFTER.json [GIT-DIFF-U0]");
+            eprintln!("{USAGE}");
             return ExitCode::from(2);
         }
     };
@@ -188,7 +201,7 @@ impl Totals {
         );
         println!("in a file only before:       {}", self.only_before);
         println!("in a file only after:        {}", self.only_after);
-        println!("id alone would pair wrongly: {}", self.id_disagrees);
+        println!("id alone would differ:       {}", self.id_disagrees);
         if with_hunks {
             println!("removed inside a hunk:       {}", self.removed_inside);
             println!("added inside a hunk:         {}", self.added_inside);
@@ -232,19 +245,37 @@ struct FileHunks {
     new: Vec<(u32, u32)>,
 }
 
-/// Parses the hunk headers of `git diff -U0 --no-renames`, keyed by path.
+/// Parses the hunk headers of the `git diff` in the docs of this example, keyed by path.
 fn parse_diff(diff: &str) -> BTreeMap<&str, FileHunks> {
     let mut files: BTreeMap<&str, FileHunks> = BTreeMap::new();
     let mut old_path = None;
     let mut current = None;
+    // How many old and new lines of the hunk are left. They can look like headers.
+    let (mut old_left, mut new_left) = (0u32, 0u32);
     for line in diff.lines() {
-        if let Some(path) = line.strip_prefix("--- ") {
-            old_path = path.strip_prefix("a/");
+        if old_left > 0 || new_left > 0 {
+            let (old, new) = match line.bytes().next() {
+                Some(b'-') => (1, 0),
+                Some(b'+') => (0, 1),
+                // `\ No newline at end of file` doesn't count.
+                Some(b'\\') => (0, 0),
+                // Without `--inter-hunk-context=0`, git can join close hunks despite `-U0`. The
+                // unchanged lines between them are on both sides.
+                _ => (1, 1),
+            };
+            old_left = old_left.saturating_sub(old);
+            new_left = new_left.saturating_sub(new);
+        } else if let Some(path) = line.strip_prefix("--- ") {
+            old_path = strip_side(path, "a/");
         } else if let Some(path) = line.strip_prefix("+++ ") {
             // A deleted file only has an old path, an added one only a new one.
-            current = path.strip_prefix("b/").or(old_path);
+            current = strip_side(path, "b/").or(old_path);
         } else if let Some(header) = line.strip_prefix("@@ ") {
-            let (Some(path), Some((old, new))) = (current, parse_hunk_header(header)) else {
+            let Some((old, new)) = parse_hunk_header(header) else {
+                continue;
+            };
+            (old_left, new_left) = (old.1, new.1);
+            let Some(path) = current else {
                 continue;
             };
             let hunks = files.entry(path).or_default();
@@ -253,6 +284,21 @@ fn parse_diff(diff: &str) -> BTreeMap<&str, FileHunks> {
         }
     }
     files
+}
+
+/// The path in a `---` or `+++` line without the prefix of its side, or `None` if the file doesn't
+/// exist there.
+///
+/// Another prefix is an error (`diff.noprefix`, `diff.mnemonicPrefix`): without its hunks, all
+/// unmatched mutants of the file would count as outside of them.
+fn strip_side<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
+    let stripped = path.strip_prefix(prefix);
+    // Quoted paths are not supported.
+    assert!(
+        stripped.is_some() || path == "/dev/null" || path.starts_with('"'),
+        "the path {path:?} in the diff doesn't start with {prefix:?}\n{USAGE}"
+    );
+    stripped
 }
 
 /// Parses `-a,b +c,d @@ ...`, where a missing count means 1.
@@ -279,4 +325,91 @@ fn touches(ranges: &[(u32, u32)], mutant: &Mutant) -> bool {
             start <= last && first < start + count
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn changed_lines_that_look_like_headers_are_no_headers() {
+        let diff = "\
+diff --git a/a.js b/a.js
+index 1111111..2222222 100644
+--- a/a.js
++++ b/a.js
+@@ -2 +2 @@ function f() {
+--- i;
++++ i;
+@@ -5,2 +4,0 @@ function f() {
+-@@ -1 +1 @@
+--- a/c.js
+@@ -9 +7 @@ function f() {
+-old
+\\ No newline at end of file
++++ b/c.js
+\\ No newline at end of file
+diff --git a/b.js b/b.js
+deleted file mode 100644
+index 3333333..0000000
+--- a/b.js
++++ /dev/null
+@@ -1 +0,0 @@
+-b();
+";
+
+        let files = parse_diff(diff);
+
+        let hunks: Vec<_> = files
+            .iter()
+            .map(|(path, hunks)| (*path, hunks.old.as_slice(), hunks.new.as_slice()))
+            .collect();
+        assert_eq!(
+            hunks,
+            [
+                (
+                    "a.js",
+                    &[(2, 1), (5, 2), (9, 1)][..],
+                    &[(2, 1), (4, 0), (7, 1)][..]
+                ),
+                ("b.js", &[(1, 1)][..], &[(0, 0)][..]),
+            ]
+        );
+    }
+
+    #[test]
+    fn headers_after_unchanged_lines_are_found() {
+        // The second unchanged line is empty, with `diff.suppressBlankEmpty`.
+        let diff = "\
+--- a/a.js
++++ b/a.js
+@@ -2,4 +2,4 @@
+-a();
++b();
+ same();
+
+-c();
++d();
+@@ -10 +10 @@
+-e();
++f();
+--- a/b.js
++++ b/b.js
+@@ -1 +1 @@
+-g();
++h();
+";
+
+        let files = parse_diff(diff);
+
+        assert_eq!(files["a.js"].old, [(2, 4), (10, 1)]);
+        assert_eq!(files["a.js"].new, [(2, 4), (10, 1)]);
+        assert_eq!(files["b.js"].old, [(1, 1)]);
+    }
+
+    #[test]
+    #[should_panic(expected = r#"the path "a.js" in the diff doesn't start with "a/""#)]
+    fn paths_without_prefix_are_an_error() {
+        parse_diff("--- a.js\n+++ a.js\n@@ -1 +1 @@\n-a();\n+b();\n");
+    }
 }

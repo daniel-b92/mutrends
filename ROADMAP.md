@@ -466,12 +466,27 @@ a small mapping layer – the ingest core is untouched.
 
 **CLI**
 - [ ] Compare two runs or two commits
-- [ ] `--json` output for every command
+- [ ] `--json` output for every command, with a version of the format: other surfaces, such as
+      the editor extension, depend on it
+
+**Distribution** (install without a Rust toolchain)
+- [ ] Run CI on Windows and macOS too: today it only tests Ubuntu, and `crates/archive` and
+      `crates/store` have code that is only built on Unix
+- [ ] Release binaries for Linux, macOS and Windows on GitHub when a tag is pushed
+  - Linux: link statically with musl, so that they also run on Alpine and older distributions.
+  - Either `dist` (check first how actively it is maintained) or an own build matrix.
+- [ ] npm package from the same binaries (`npx mutrends`), since users of StrykerJS have Node
+      already: a small main package with one package per platform as `optionalDependencies`, so
+      that it needs no postinstall script
+
+The first two depend on nothing else here and can be done earlier. The npm package can wait until
+there are commands to query the history.
 
 **Avoid:** per-author metrics. Per-module and per-PR are the useful levels.
 
 **Done when:** regressions, flaky mutants and survivor age are visible for a real
-project across many commits, and two runs can be compared.
+project across many commits, two runs can be compared, and the CLI can be installed without a
+Rust toolchain.
 
 ---
 
@@ -482,6 +497,16 @@ project across many commits, and two runs can be compared.
 - [ ] PR comment: new survivors, test regressions, old debt
 - [ ] Editor integration: check the **Mutation Server Protocol (MSP)** used by
       Stryker's VS Code plugin before building an own protocol
+- [ ] VS Code extension with the CLI bundled – *needs the release binaries and `--json` (phase 3)*
+  - One package per platform (`vsce package --target …`), each with its release binary. Package
+    on Linux or macOS: on Windows, the binary can lose its executable bit.
+  - Only call the CLI with `--json`, never read `history.db`: its schema changes with `DB_VERSION`.
+  - Run where the repository is (`"extensionKind": ["workspace"]`), for SSH, WSL and containers.
+  - A setting for another binary, with `"scope": "machine"`, so that a cloned repository can't
+    choose which program runs.
+  - The bundled CLI and one installed in the project can have different versions: detect a
+    database of another version and offer a `rebuild`.
+  - Publish to the Marketplace and to Open VSX.
 - [ ] Show trends and survivor age inline
 
 **Revert mutants** (small own engine)
@@ -501,6 +526,8 @@ project across many commits, and two runs can be compared.
   to run likely survivors first
 - Adaptive operator selection: suggest skipping mutation kinds that are always killed
 - Hosted HTML report with history views (reuse mutation-testing-elements web components)
+- More ways to install, all from the release binaries: PyPI wheel (for users of irradiate),
+  Homebrew, Scoop, winget, `cargo binstall`
 
 ---
 
@@ -522,3 +549,5 @@ project across many commits, and two runs can be compared.
 - bough (comparison, tree-sitter based): https://github.com/CodeEnPlace/bough
 - mewt (comparison, Trail of Bits): https://blog.trailofbits.com/2026/04/01/mutation-testing-for-the-agentic-era/
 - Meta ACH (LLM equivalence detection): https://arxiv.org/abs/2501.12862
+- dist (release binaries and installers): https://github.com/axodotdev/cargo-dist
+- Shipping a CLI's binaries through npm: https://blog.sentry.io/publishing-binaries-on-npm/

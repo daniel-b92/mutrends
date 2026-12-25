@@ -456,7 +456,8 @@ fn matches(path: &str, before: &FileResult, after: &FileResult) -> Vec<Option<us
 }
 
 /// Must hold: a mutant on a changed line is new. So the lines of two partners read the same, and both
-/// are the same mutant at the same place in them. Partners also follow each other in the same order.
+/// are the same mutant at the same place in them. Partners also follow each other in the same order,
+/// and the mutants of one line stay together on one line.
 fn check_changed_lines(
     path: &str,
     file: &FileResult,
@@ -486,6 +487,14 @@ fn check_changed_lines(
     }
     pairs.sort_by_key(|(b, a)| (line(b), line(a)));
     prop_assert!(pairs.is_sorted_by_key(|(_, a)| line(a)), "partners cross");
+    for pair in pairs.windows(2) {
+        let [(b1, a1), (b2, a2)] = [pair[0], pair[1]];
+        prop_assert_eq!(
+            line(b1) == line(b2),
+            line(a1) == line(a2),
+            "a line was split, or two were joined"
+        );
+    }
     Ok(())
 }
 
@@ -613,8 +622,12 @@ fn check_unchanged_lines(
 }
 
 /// Must hold: a new function between two others, or at the start or the end of the file, changes no
-/// other mutant's `id`, and each of them pairs with itself. This also holds if the new function has
-/// mutants like theirs, and those are new.
+/// other mutant's `id`. This also holds if the new function has mutants like theirs.
+///
+/// Best effort: each of the other mutants pairs with itself, and those of the new function are new.
+/// The docs of `matching` don't guarantee that, since the new function often ends with a copy of the
+/// line above it, `}`. The line diff only gets it right because it prefers blocks that start and end
+/// at a low indentation.
 fn check_new_function(
     path: &str,
     file: &FileResult,

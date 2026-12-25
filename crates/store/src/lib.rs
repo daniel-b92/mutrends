@@ -84,9 +84,11 @@
 //! - In a `diff` run, a mutant that isn't on an unchanged line is never taken for one that the base
 //!   has. If a revert moves a line back to where it was, its mutant can count as new there, although
 //!   a full run would find it by the source. This only affects the results of that run.
-//! - If a revert brings back the exact source of a file, its mutants are those of the last
-//!   processed run in the history with that source. If the file had it more than once, identical
-//!   mutants can get each other's history.
+//! - If a revert brings back the exact source of a file, the mutants that the base doesn't have are
+//!   those of the last processed run in the history with that source. If the file had it more than
+//!   once, identical mutants can get each other's history. Matches with the base come first, so if
+//!   the base has only some of several identical mutants, one can get the history of another, which
+//!   then counts as new.
 
 mod history;
 mod lineage;

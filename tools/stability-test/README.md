@@ -38,7 +38,7 @@ The report still has each file's source and each mutant's location, mutator and 
 | `results/reports/<nn>-<sha>.json` | The Stryker report of commit `nn` in `commits.txt` |
 | `results/reports/<nn>-<sha>.meta.json` | Versions, run time, number of files and mutants, statuses |
 | `results/measure/<a>..<b>.txt` | Output of `match_reports`: the counts, then every unmatched mutant outside the diff hunks |
-| `results/measure/<a>..<b>.diff` | `git diff --histogram -U0 --no-renames` of the mutate scope, which `match_reports` reads |
+| `results/measure/<a>..<b>.diff` | `git diff --histogram -U0` of the mutate scope, which `match_reports` reads (all options are in `measure.sh`) |
 | `results/measure/<a>..<b>.renames` | The renames that `git diff -M` detects, for the split by path |
 
 `measure.sh` prints one line per pair. The **same-path** rate decides the checkpoint: the path is

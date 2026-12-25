@@ -11,8 +11,9 @@
 //!
 //! Both see the same histories, since these only depend on their case and seed. `save` takes the
 //! number of histories per case as another argument, 300 if left out, and `compare` uses the same
-//! number. It refuses a file that was saved with other [`RULES`]. The comparison names some histories
-//! that got worse. To look at one, with the number each mutant got:
+//! number. It refuses a file that was saved with other [`RULES`]. Then save it again with the
+//! matching before the change, but this version of the simulation. The comparison names some
+//! histories that got worse. To look at one, with the number each mutant got:
 //!
 //! ```sh
 //! cargo run --release -p mutrends-store --example simulation -- \
@@ -115,8 +116,12 @@ fn save(path: &str, histories: &str) -> Result<(), String> {
 
 fn compare(path: &str) -> Result<(), String> {
     let text = fs::read_to_string(path).map_err(|error| format!("{path}: {error}"))?;
-    let other_version =
-        || format!("{path}: not saved by this version of the simulation, save it again");
+    let other_version = || {
+        format!(
+            "{path}: not saved by this version of the simulation. Save it again with the matching \
+             before the change, but this version of the simulation"
+        )
+    };
     let mut lines = text.lines();
     if lines.next() != Some(RULES) {
         return Err(other_version());

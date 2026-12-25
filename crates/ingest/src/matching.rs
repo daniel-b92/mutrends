@@ -45,6 +45,8 @@
 //!   such as other indentation, a reformatted line or a new comment at its end. A mutant that spans
 //!   several lines loses it if one of them changes: renaming a function does that to the mutant of
 //!   its body, which starts on the line with the name.
+//! - New code can change how the unchanged lines after it are parsed, for example if it breaks the
+//!   syntax. A mutant whose node type changes that way loses its history.
 //! - Code that moves within a file loses its history, since a diff shows it as deleted and added.
 //! - Lines that swap places, or that are deleted next to identical ones, are ambiguous: a diff can
 //!   take either of two lines for the one that stays. If a line is deleted on one side of a

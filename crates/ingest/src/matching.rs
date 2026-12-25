@@ -28,16 +28,16 @@
 //!   of the new lines takes its history. This also holds if a report has only some of the file's
 //!   mutants. Three conditions:
 //!   - The new lines include one that the file didn't have before.
-//!   - None of the new or replaced lines reads the same as the line right above or right below the
-//!     changed block.
+//!   - If another new line is a copy of one that the file had before, none of the new or replaced
+//!     lines reads the same as the line right above or right below the changed block.
 //!   - The mutants keep their node type (new code can change how the lines after it are parsed).
 //! - **A mutant on a changed line has no partner.** The lines of two partners read the same, and
 //!   both mutants are at the same place in them.
 //! - LF and CRLF are the same, if the file has no syntax errors. Else they can change node types,
 //!   see the limitations of [`fingerprint`](crate::fingerprint).
 //!
-//! With several changed blocks, the line diff decides which lines are unchanged. That is what
-//! `git diff --histogram` shows too, but no test can say that it is what the author did.
+//! With several changed blocks, the line diff decides which lines are unchanged. That is nearly always
+//! what `git diff --histogram` shows too, but no test can say that it is what the author did.
 //!
 //! # Known limitations
 //!

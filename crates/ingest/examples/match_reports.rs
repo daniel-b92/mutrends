@@ -11,7 +11,8 @@
 //! `DIFF` is optional: the output of `git diff --histogram -U0 --no-renames BEFORE AFTER`. With it,
 //! the mutants that stay unmatched are split into those inside a changed hunk, which are expected,
 //! and those outside every hunk, which are listed one by one: each of them is worth a look. Without
-//! `--histogram`, git can take other lines for unchanged than `match_files` does.
+//! `--histogram`, git can take other lines for unchanged than `match_files` does. With it, that is
+//! rare, but still possible if many lines repeat.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::process::ExitCode;
@@ -20,13 +21,16 @@ use mutrends_ingest::fingerprint::{Fingerprint, fingerprint_file};
 use mutrends_ingest::matching::{Mutants, Source, match_files};
 use mutrends_ingest::report::{FileResult, Mutant, Report};
 
+const USAGE: &str = "usage: match_reports BEFORE.json AFTER.json [DIFF]
+       DIFF: output of `git diff --histogram -U0 --no-renames BEFORE AFTER`";
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (before, after, diff) = match args.as_slice() {
         [before, after] => (before, after, None),
         [before, after, diff] => (before, after, Some(diff)),
         _ => {
-            eprintln!("usage: match_reports BEFORE.json AFTER.json [GIT-DIFF-U0]");
+            eprintln!("{USAGE}");
             return ExitCode::from(2);
         }
     };
@@ -237,14 +241,21 @@ fn parse_diff(diff: &str) -> BTreeMap<&str, FileHunks> {
     let mut files: BTreeMap<&str, FileHunks> = BTreeMap::new();
     let mut old_path = None;
     let mut current = None;
-    // How many removed and added lines of the hunk are left. They can look like headers.
-    let mut changed_lines = 0;
+    // How many old and new lines of the hunk are left. They can look like headers.
+    let (mut old_left, mut new_left) = (0u32, 0u32);
     for line in diff.lines() {
-        if changed_lines > 0 {
-            // `\ No newline at end of file` doesn't count.
-            if !line.starts_with('\\') {
-                changed_lines -= 1;
-            }
+        if old_left > 0 || new_left > 0 {
+            let (old, new) = match line.bytes().next() {
+                Some(b'-') => (1, 0),
+                Some(b'+') => (0, 1),
+                // `\ No newline at end of file` doesn't count.
+                Some(b'\\') => (0, 0),
+                // Git can join close hunks despite `-U0` (`diff.interHunkContext`). The unchanged
+                // lines between them are on both sides.
+                _ => (1, 1),
+            };
+            old_left = old_left.saturating_sub(old);
+            new_left = new_left.saturating_sub(new);
         } else if let Some(path) = line.strip_prefix("--- ") {
             old_path = path.strip_prefix("a/");
         } else if let Some(path) = line.strip_prefix("+++ ") {
@@ -254,7 +265,7 @@ fn parse_diff(diff: &str) -> BTreeMap<&str, FileHunks> {
             let Some((old, new)) = parse_hunk_header(header) else {
                 continue;
             };
-            changed_lines = old.1 + new.1;
+            (old_left, new_left) = (old.1, new.1);
             let Some(path) = current else {
                 continue;
             };
@@ -340,5 +351,35 @@ index 3333333..0000000
                 ("b.js", &[(1, 1)][..], &[(0, 0)][..]),
             ]
         );
+    }
+
+    #[test]
+    fn headers_after_unchanged_lines_are_found() {
+        // The second unchanged line is empty, with `diff.suppressBlankEmpty`.
+        let diff = "\
+--- a/a.js
++++ b/a.js
+@@ -2,4 +2,4 @@
+-a();
++b();
+ same();
+
+-c();
++d();
+@@ -10 +10 @@
+-e();
++f();
+--- a/b.js
++++ b/b.js
+@@ -1 +1 @@
+-g();
++h();
+";
+
+        let files = parse_diff(diff);
+
+        assert_eq!(files["a.js"].old, [(2, 4), (10, 1)]);
+        assert_eq!(files["a.js"].new, [(2, 4), (10, 1)]);
+        assert_eq!(files["b.js"].old, [(1, 1)]);
     }
 }

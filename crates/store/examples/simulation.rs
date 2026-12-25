@@ -11,8 +11,8 @@
 //!
 //! Both see the same histories, since these only depend on their case and seed. `save` takes the
 //! number of histories per case as another argument, 300 if left out, and `compare` uses the same
-//! number. The comparison names some histories that got worse. To look at one, with the number
-//! each mutant got:
+//! number. It refuses a file that was saved with other [`RULES`]. The comparison names some histories
+//! that got worse. To look at one, with the number each mutant got:
 //!
 //! ```sh
 //! cargo run --release -p mutrends-store --example simulation -- \
@@ -70,6 +70,10 @@ const PATHS: [&str; 2] = ["a/x.js", "b/x.js"];
 /// How many histories that got worse are named per case.
 const EXAMPLES: usize = 4;
 
+/// The first line of a saved file. Raise the number when the histories or what counts as lost or wrong
+/// change: results from before that can't be compared.
+const RULES: &str = "simulation rules 1";
+
 const USAGE: &str = "usage: simulation save FILE [HISTORIES]
        simulation compare FILE
        simulation show CASE SEED";
@@ -103,15 +107,21 @@ fn save(path: &str, histories: &str) -> Result<(), String> {
         .iter()
         .map(|((case, seed), outcome)| format!("{case} {seed} {outcome}\n"))
         .collect();
-    fs::write(path, lines.concat()).map_err(|error| format!("{path}: {error}"))?;
+    let text = format!("{RULES}\n{}", lines.concat());
+    fs::write(path, text).map_err(|error| format!("{path}: {error}"))?;
     print_table(&outcomes, None);
     Ok(())
 }
 
 fn compare(path: &str) -> Result<(), String> {
     let text = fs::read_to_string(path).map_err(|error| format!("{path}: {error}"))?;
-    let before: Outcomes = text
-        .lines()
+    let other_version =
+        || format!("{path}: not saved by this version of the simulation, save it again");
+    let mut lines = text.lines();
+    if lines.next() != Some(RULES) {
+        return Err(other_version());
+    }
+    let before: Outcomes = lines
         .map(|line| {
             // A history without results has an empty outcome.
             let mut parts = line.split(' ');
@@ -129,9 +139,7 @@ fn compare(path: &str) -> Result<(), String> {
             .iter()
             .all(|(key, outcome)| before.get(key).is_some_and(|b| b.len() == outcome.len()));
     if !same_histories {
-        return Err(format!(
-            "{path}: saved with another version of the simulation, save it again"
-        ));
+        return Err(other_version());
     }
     print_table(&outcomes, Some(&before));
     Ok(())

@@ -116,10 +116,11 @@ Engines don't keep their mutant IDs stable from run to run, so mutrends computes
 are based on the file path, the enclosing function, the mutated code and the kind of mutation.
 Each run is compared with an earlier one on the main branch, normally that of the nearest earlier
 commit. Between the two, a mutant keeps its history when its lines don't change, even if lines are
-added, removed or changed around it. The file is compared the way `git diff --histogram` does it.
-Plain `git diff` uses another algorithm and can show other lines as unchanged. In rare cases, such as
-identical lines next to each other, the diff can take one line for another. A merge is compared with
-its first parent, so mutants that only came in through the other one can show up as new.
+added, removed or changed around it. The unchanged lines are nearly always those that
+`git diff --histogram` shows, but in code with many repeated lines, the two can pick different ones.
+Plain `git diff` uses another algorithm and can differ more often. In rare cases, such as identical
+lines next to each other, the diff can take one line for another. A merge is compared with its first
+parent, so mutants that only came in through the other one can show up as new.
 
 It loses its history and shows up as a new mutant when:
 

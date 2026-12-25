@@ -39,10 +39,11 @@ for pair in "${pairs[@]}"; do
     fi
     base=$out/$(name "$a")..$(name "$b")
     # With the algorithm of `match_files`. Else lines that only one of the two takes for unchanged
-    # would count as outside the hunks. The other options override the user's git config and
-    # attributes. Keep them in sync with the docs of `match_reports`.
-    git -C "$repo" diff --histogram --indent-heuristic -U0 --inter-hunk-context=0 --src-prefix=a/ \
-        --dst-prefix=b/ --no-renames --no-color --no-ext-diff --no-textconv --text \
+    # would count as outside the hunks. `-U0` can have the same effect. The other options override
+    # the user's git config, attributes and environment. Keep them in sync with the module docs and
+    # `USAGE` of `match_reports`.
+    env -u GIT_DIFF_OPTS git -C "$repo" diff --histogram --indent-heuristic -U1 --no-relative \
+        --src-prefix=a/ --dst-prefix=b/ --no-renames --no-color --no-ext-diff --no-textconv --text \
         "${commits[$a]}" "${commits[$b]}" \
         -- "${scope[@]}" >"$base.diff"
     # Renamed and moved files, for the split by path: the fingerprints lose them (known
@@ -54,13 +55,13 @@ for pair in "${pairs[@]}"; do
     field() { sed -n "s/^$1: *\([0-9]*\).*/\1/p" "$base.txt"; }
     printf '%-27s %8s %8s %8s %10s %9s %9s %8s %8s\n' "$(name "$a")..$(name "$b")" \
         "$(field 'mutants before')" "$(field 'mutants after')" "$(field matched)" \
-        "$(sed -n 's/^matched at the same path: *\([0-9.]*%\).*/\1/p' "$base.txt")" \
+        "$(sed -n 's/^matched at the same path: *\([^ ]*\) of before.*/\1/p' "$base.txt")" \
         "$(field 'in a file only before')" "$(field 'in a file only after')" \
         "$(grep -c '^skipped ' "$base.txt" || true)" \
         "$(field 'unmatched outside the hunks')"
 done
 echo
 echo "same-path: matched mutants of the old report's files that the new one still has, without the"
-echo "           skipped files."
+echo "           skipped files; n/a if those files have no mutants."
 echo "skipped:   files of an unsupported type; each is listed in its .txt file."
 echo "outside:   unmatched mutants outside every changed hunk; each is listed in its .txt file."

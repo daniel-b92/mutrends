@@ -38,7 +38,7 @@ The report still has each file's source and each mutant's location, mutator and 
 | `results/reports/<nn>-<sha>.json` | The Stryker report of commit `nn` in `commits.txt` |
 | `results/reports/<nn>-<sha>.meta.json` | Versions, run time, number of files and mutants, statuses |
 | `results/measure/<a>..<b>.txt` | Output of `match_reports`: the counts, the skipped files, then every unmatched mutant outside the diff hunks |
-| `results/measure/<a>..<b>.diff` | `git diff --histogram -U0` of the mutate scope, which `match_reports` reads (all options are in `measure.sh`) |
+| `results/measure/<a>..<b>.diff` | `git diff --histogram -U1` of the mutate scope, which `match_reports` reads (all options are in `measure.sh`) |
 | `results/measure/<a>..<b>.renames` | The renames that `git diff -M` detects, for the split by path |
 
 `measure.sh` prints one line per pair. The **same-path** rate decides the checkpoint: the path is
@@ -71,26 +71,28 @@ after `match_files` was reduced to a line diff: a mutant on a changed line is a 
 anything below 100% there would be a bug in mutrends: they match 100%. No miss is outside the diff
 hunks.
 
-| Pair    | PR    | Before | After  | Matched | Same path | Only old | Only new | Outside |
-|---------|-------|-------:|-------:|--------:|----------:|---------:|---------:|--------:|
-| 00..01  | #552  | 22,831 | 22,833 | 22,141  | 96.98%    | 0        | 665      | 0       |
-| 01..02  | #555  | 22,833 | 22,843 | 22,830  | 99.99%    | 0        | 10       | 0       |
-| 02..03  | #556  | 22,843 | 22,850 | 22,504  | 98.52%    | 0        | 297      | 0       |
-| 03..04  | #542  | 22,850 | 22,828 | 22,752  | 99.57%    | 0        | 0        | 0       |
-| 04..05  | #557  | 22,828 | 22,853 | 22,598  | 98.99%    | 0        | 39       | 0       |
-| 05..06  | #558  | 22,853 | 23,108 | 22,591  | 99.38%    | 120      | 357      | 0       |
-| 06..07  | #560  | 23,108 | 23,108 | 23,108  | 100.00%   | 0        | 0        | 0       |
-| 07..08  | #561  | 23,108 | 23,108 | 23,108  | 100.00%   | 0        | 0        | 0       |
-| 08..09  | #562  | 23,108 | 23,108 | 23,108  | 100.00%   | 0        | 0        | 0       |
-| 09..10  | #563  | 23,108 | 23,105 | 23,071  | 99.84%    | 0        | 0        | 0       |
-| 10..11  | #564  | 23,105 | 23,073 | 22,216  | 98.89%    | 640      | 782      | 0       |
-| 11..12  | #565  | 23,073 | 23,080 | 22,898  | 99.24%    | 0        | 181      | 0       |
-| 12..13  | #567  | 23,080 | 23,153 | 23,021  | 99.74%    | 0        | 54       | 0       |
-| 00..13  | all   | 22,831 | 23,153 | 20,259  | 91.79%    | 760      | 2,396    | 0       |
+| Pair    | PR    | Before | After  | Matched | Same path | Only old | Only new | Skipped | Outside |
+|---------|-------|-------:|-------:|--------:|----------:|---------:|---------:|--------:|--------:|
+| 00..01  | #552  | 22,831 | 22,833 | 22,141  | 96.98%    | 0        | 665      | 0       | 0       |
+| 01..02  | #555  | 22,833 | 22,843 | 22,830  | 99.99%    | 0        | 10       | 0       | 0       |
+| 02..03  | #556  | 22,843 | 22,850 | 22,504  | 98.52%    | 0        | 297      | 0       | 0       |
+| 03..04  | #542  | 22,850 | 22,828 | 22,752  | 99.57%    | 0        | 0        | 0       | 0       |
+| 04..05  | #557  | 22,828 | 22,853 | 22,598  | 98.99%    | 0        | 39       | 0       | 0       |
+| 05..06  | #558  | 22,853 | 23,108 | 22,591  | 99.38%    | 120      | 357      | 0       | 0       |
+| 06..07  | #560  | 23,108 | 23,108 | 23,108  | 100.00%   | 0        | 0        | 0       | 0       |
+| 07..08  | #561  | 23,108 | 23,108 | 23,108  | 100.00%   | 0        | 0        | 0       | 0       |
+| 08..09  | #562  | 23,108 | 23,108 | 23,108  | 100.00%   | 0        | 0        | 0       | 0       |
+| 09..10  | #563  | 23,108 | 23,105 | 23,071  | 99.84%    | 0        | 0        | 0       | 0       |
+| 10..11  | #564  | 23,105 | 23,073 | 22,216  | 98.89%    | 640      | 782      | 0       | 0       |
+| 11..12  | #565  | 23,073 | 23,080 | 22,898  | 99.24%    | 0        | 181      | 0       | 0       |
+| 12..13  | #567  | 23,080 | 23,153 | 23,021  | 99.74%    | 0        | 54       | 0       | 0       |
+| 00..13  | all   | 22,831 | 23,153 | 20,259  | 91.79%    | 760      | 2,396    | 0       | 0       |
 
 - *Same path*: the share of the old report's mutants, in files that the new report still has and
   that aren't skipped, that matched.
-- *Only old* / *only new*: mutants in files that only the old or only the new report has.
+- *Only old* / *only new*: mutants in files that only the old or only the new report has, without
+  skipped files.
+- *Skipped*: files of an unsupported type.
 - *Outside*: unmatched mutants that no diff hunk touches on any of their lines. Each one would need
   a look. Unmatched mutants that a hunk touches are expected.
 

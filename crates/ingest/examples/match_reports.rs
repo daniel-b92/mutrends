@@ -13,18 +13,22 @@
 //! `DIFF` is optional: the output of
 //!
 //! ```text
-//! git diff --histogram --indent-heuristic -U0 --inter-hunk-context=0 --src-prefix=a/ \
+//! env -u GIT_DIFF_OPTS git diff --histogram --indent-heuristic -U1 --no-relative --src-prefix=a/ \
 //!     --dst-prefix=b/ --no-renames --no-color --no-ext-diff --no-textconv --text BEFORE AFTER
 //! ```
 //!
 //! With it, the mutants that stay unmatched are split into those inside a changed hunk, which are
 //! expected, and those outside every hunk, which are listed one by one: each of them is worth a
 //! look. Without `--histogram`, git can take other lines for unchanged than `match_files` does. With
-//! it, that is rare, but still possible if many lines repeat. The other options override the user's
-//! git config and attributes: without the indent heuristic, git can place a hunk on other lines than
-//! `match_files` does, joined hunks would count the unchanged lines between them as changed, and
-//! paths need their prefixes. With colors, an external diff, a text conversion or a file that git
-//! takes for binary, the hunks would be missing or have other lines.
+//! it, that is rare, but still possible if many lines repeat. The same goes for `-U0`: git then cuts
+//! off the common end of both files before it compares them, and can place a hunk near that cut on
+//! other lines than `match_files` does. More unchanged lines than with `-U1` do no harm.
+//! `GIT_DIFF_OPTS` would override the number.
+//!
+//! The other options override the user's git config and attributes: without the indent heuristic,
+//! git can place a hunk on other lines, too, and paths need their prefixes and must be relative to
+//! the repository root. With colors, an external diff, a text conversion or a file that git takes for
+//! binary, the hunks would be missing or have other lines.
 //!
 //! A listed mutant has the line and column of the report. Git counts other lines if the file has a
 //! carriage return without `\n`, U+2028 or U+2029.
@@ -39,10 +43,12 @@ use mutrends_ingest::locate::{LocateError, line_starts};
 use mutrends_ingest::matching::{Mutants, Source, match_files};
 use mutrends_ingest::report::{FileResult, Mutant, Report};
 
+/// Its git command is also in the module docs and in `tools/stability-test/measure.sh`. Keep
+/// the three in sync.
 const USAGE: &str = "usage: match_reports BEFORE.json AFTER.json [DIFF]
-       DIFF: output of `git diff --histogram --indent-heuristic -U0 --inter-hunk-context=0 \
---src-prefix=a/ --dst-prefix=b/ --no-renames --no-color --no-ext-diff --no-textconv --text \
-BEFORE AFTER`";
+       DIFF: output of `env -u GIT_DIFF_OPTS git diff --histogram --indent-heuristic -U1 \
+--no-relative --src-prefix=a/ --dst-prefix=b/ --no-renames --no-color --no-ext-diff --no-textconv \
+--text BEFORE AFTER`";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -214,9 +220,11 @@ struct Totals {
     other_id: usize,
     removed: usize,
     added: usize,
-    /// Mutants in a file that only the old report has: deleted, renamed or moved.
+    /// Mutants in a file that only the old report has: deleted, renamed or moved. Without those in
+    /// a skipped file.
     only_before: usize,
-    /// Mutants in a file that only the new report has: added, renamed or moved.
+    /// Mutants in a file that only the new report has: added, renamed or moved. Without those in a
+    /// skipped file.
     only_after: usize,
     /// Mutants of the old report in a file of an unsupported type.
     skipped_before: usize,
@@ -230,17 +238,10 @@ struct Totals {
 impl Totals {
     fn print(&self, with_hunks: bool, outside: usize) {
         let matched = self.same_id + self.other_id;
-        let percent = |n: usize, of: usize| {
-            if of == 0 {
-                100.0
-            } else {
-                100.0 * n as f64 / of as f64
-            }
-        };
         println!("mutants before:              {}", self.before);
         println!("mutants after:               {}", self.after);
         println!(
-            "matched:                     {matched} ({:.2}% of before, {:.2}% of after)",
+            "matched:                     {matched} ({} of before, {} of after)",
             percent(matched, self.before),
             percent(matched, self.after)
         );
@@ -251,7 +252,7 @@ impl Totals {
         // The path is part of the fingerprint, so only files at the same path can match: this
         // rate is the one that tells whether the fingerprints are good.
         println!(
-            "matched at the same path:    {:.2}% of before, {:.2}% of after",
+            "matched at the same path:    {} of before, {} of after",
             percent(
                 matched,
                 self.before - self.only_before - self.skipped_before
@@ -268,6 +269,16 @@ impl Totals {
             println!("added inside a hunk:         {}", self.added_inside);
             println!("unmatched outside the hunks: {outside}");
         }
+    }
+}
+
+/// `n` as a share of `of`, or `n/a` if there is nothing to compare: 100% would look like a perfect
+/// result.
+fn percent(n: usize, of: usize) -> String {
+    if of == 0 {
+        "n/a".to_owned()
+    } else {
+        format!("{:.2}%", 100.0 * n as f64 / of as f64)
     }
 }
 
@@ -328,16 +339,19 @@ impl<'a> Lines<'a> {
     }
 }
 
-/// The changed line ranges of one file, as `(start, count)` on each side.
+/// The changed line ranges of one file, as `(start, count)` on each side. As in a hunk header of
+/// `git diff -U0`, a range without lines starts at the line before it.
 #[derive(Default)]
 struct FileHunks {
     old: Vec<(u32, u32)>,
     new: Vec<(u32, u32)>,
 }
 
-/// Parses the hunk headers of the `git diff` in the docs of this example, keyed by path.
+/// Parses the `git diff` in the docs of this example, keyed by path.
 ///
-/// The changed lines can have any encoding, since git copies their bytes.
+/// Lines count as changed by their `-` or `+`, not by the hunk header, which includes the unchanged
+/// lines around them. So each block of changed lines is a hunk of its own here. The changed lines
+/// can have any encoding, since git copies their bytes.
 fn parse_diff(diff: impl AsRef<[u8]>) -> BTreeMap<String, FileHunks> {
     let diff = String::from_utf8_lossy(diff.as_ref());
     let mut files: BTreeMap<String, FileHunks> = BTreeMap::new();
@@ -345,17 +359,42 @@ fn parse_diff(diff: impl AsRef<[u8]>) -> BTreeMap<String, FileHunks> {
     let mut current = None;
     // How many old and new lines of the hunk are left. They can look like headers.
     let (mut old_left, mut new_left) = (0u32, 0u32);
+    // The numbers of the next old and new line.
+    let (mut old_line, mut new_line) = (0u32, 0u32);
+    // Whether the line before is a changed one of the same hunk.
+    let mut in_block = false;
     for line in diff.lines() {
         if old_left > 0 || new_left > 0 {
             let (old, new) = match line.bytes().next() {
                 Some(b'-') => (1, 0),
                 Some(b'+') => (0, 1),
                 // `\ No newline at end of file` doesn't count.
-                Some(b'\\') => (0, 0),
-                // Without `--inter-hunk-context=0`, git can join close hunks despite `-U0`. The
-                // unchanged lines between them are on both sides.
+                Some(b'\\') => continue,
+                // Unchanged, so on both sides. An empty line has no space before it with
+                // `diff.suppressBlankEmpty`.
                 _ => (1, 1),
             };
+            let changed = old != new;
+            if changed && let Some(path) = &current {
+                let hunks: &mut FileHunks = files.entry(String::clone(path)).or_default();
+                if !in_block {
+                    hunks.old.push((old_line - 1, 0));
+                    hunks.new.push((new_line - 1, 0));
+                }
+                let (ranges, at) = if old == 1 {
+                    (&mut hunks.old, old_line)
+                } else {
+                    (&mut hunks.new, new_line)
+                };
+                let range = ranges.last_mut().expect("the range of this block");
+                if range.1 == 0 {
+                    range.0 = at;
+                }
+                range.1 += 1;
+            }
+            in_block = changed;
+            old_line += old;
+            new_line += new;
             old_left = old_left.saturating_sub(old);
             new_left = new_left.saturating_sub(new);
         } else if let Some(path) = line.strip_prefix("--- ") {
@@ -368,12 +407,10 @@ fn parse_diff(diff: impl AsRef<[u8]>) -> BTreeMap<String, FileHunks> {
                 continue;
             };
             (old_left, new_left) = (old.1, new.1);
-            let Some(path) = &current else {
-                continue;
-            };
-            let hunks = files.entry(path.clone()).or_default();
-            hunks.old.push(old);
-            hunks.new.push(new);
+            // A side without lines has the number of the line before it.
+            let first = |(start, count): (u32, u32)| if count == 0 { start + 1 } else { start };
+            (old_line, new_line) = (first(old), first(new));
+            in_block = false;
         }
     }
     files
@@ -514,7 +551,7 @@ index 3333333..0000000
     }
 
     #[test]
-    fn headers_after_unchanged_lines_are_found() {
+    fn unchanged_lines_are_in_no_hunk() {
         // The second unchanged line is empty, with `diff.suppressBlankEmpty`.
         let diff = "\
 --- a/a.js
@@ -538,9 +575,33 @@ index 3333333..0000000
 
         let files = parse_diff(diff);
 
-        assert_eq!(files["a.js"].old, [(2, 4), (10, 1)]);
-        assert_eq!(files["a.js"].new, [(2, 4), (10, 1)]);
+        assert_eq!(files["a.js"].old, [(2, 1), (5, 1), (10, 1)]);
+        assert_eq!(files["a.js"].new, [(2, 1), (5, 1), (10, 1)]);
         assert_eq!(files["b.js"].old, [(1, 1)]);
+    }
+
+    #[test]
+    fn added_and_removed_lines_are_next_to_a_line_of_the_other_side() {
+        let diff = "\
+--- a/a.js
++++ b/a.js
+@@ -4,2 +4,4 @@
+ a();
++b();
++c();
+ d();
+@@ -8,4 +10,2 @@
+ e();
+-f();
+-g();
+ h();
+";
+
+        let files = parse_diff(diff);
+
+        // The same as in the headers with `-U0`: `-4,0 +5,2` and `-9,2 +10,0`.
+        assert_eq!(files["a.js"].old, [(4, 0), (9, 2)]);
+        assert_eq!(files["a.js"].new, [(5, 2), (10, 0)]);
     }
 
     #[test]
@@ -672,6 +733,14 @@ index 3333333..0000000
                 r#"skipped gone.vue: unsupported file type: "gone.vue""#,
             ]
         );
+    }
+
+    #[test]
+    fn a_share_of_nothing_is_no_perfect_result() {
+        assert_eq!(percent(0, 0), "n/a");
+        assert_eq!(percent(0, 3), "0.00%");
+        assert_eq!(percent(2, 3), "66.67%");
+        assert_eq!(percent(3, 3), "100.00%");
     }
 
     #[test]

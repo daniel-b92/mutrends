@@ -25,6 +25,26 @@ pub struct File {
     pub path: String,
     pub source: String,
     pub only: Option<Vec<String>>,
+    /// The status of the mutant of a line, and whether the engine reused it. The others are fresh
+    /// and `Survived`.
+    pub outcomes: BTreeMap<String, (String, bool)>,
+}
+
+impl File {
+    /// With this status for the mutant of the line.
+    pub fn status(mut self, line: &str, status: &str) -> Self {
+        let outcome = (status.to_string(), false);
+        self.outcomes.insert(line.to_string(), outcome);
+        self
+    }
+
+    /// With this status for the mutant of the line, which the engine took over from an earlier
+    /// run. Only an incremental run has such results.
+    pub fn reused(mut self, line: &str, status: &str) -> Self {
+        let outcome = (status.to_string(), true);
+        self.outcomes.insert(line.to_string(), outcome);
+        self
+    }
 }
 
 pub fn file(path: &str, source: &str) -> File {
@@ -32,6 +52,7 @@ pub fn file(path: &str, source: &str) -> File {
         path: path.to_string(),
         source: source.to_string(),
         only: None,
+        outcomes: BTreeMap::new(),
     }
 }
 
@@ -68,8 +89,12 @@ pub fn report(files: &[File]) -> Value {
                 .into_iter()
                 .filter(|(name, ..)| file.only.as_ref().is_none_or(|only| only.contains(name)))
                 .enumerate()
-                .map(|(i, (_, line, column))| {
-                    json!({
+                .map(|(i, (name, line, column))| {
+                    let (status, reused) = match file.outcomes.get(&name) {
+                        Some((status, reused)) => (status.as_str(), *reused),
+                        None => ("Survived", false),
+                    };
+                    let mut mutant = json!({
                         "id": i.to_string(),
                         "mutatorName": "ConditionalExpression",
                         "replacement": "true",
@@ -77,8 +102,13 @@ pub fn report(files: &[File]) -> Value {
                             "start": { "line": line, "column": column },
                             "end": { "line": line, "column": column + TEXT.len() }
                         },
-                        "status": "Survived"
-                    })
+                        "status": status
+                    });
+                    // How StrykerJS marks a result that it carried over.
+                    if reused {
+                        mutant["relativeFileName"] = file.path.clone().into();
+                    }
+                    mutant
                 })
                 .collect();
             let result = json!({
@@ -89,7 +119,8 @@ pub fn report(files: &[File]) -> Value {
             (file.path.clone(), result)
         })
         .collect();
-    json!({ "schemaVersion": "2", "files": files })
+    let framework = json!({ "name": "StrykerJS" });
+    json!({ "schemaVersion": "2", "framework": framework, "files": files })
 }
 
 /// A run to archive.
@@ -128,6 +159,11 @@ impl Run {
 
     pub fn diff(mut self) -> Self {
         self.metadata.mode = Mode::Diff;
+        self
+    }
+
+    pub fn incremental(mut self) -> Self {
+        self.metadata.mode = Mode::Incremental;
         self
     }
 
@@ -259,6 +295,32 @@ impl Db {
             .collect()
     }
 
+    /// The current state by the file and the line of each mutant: its status, and the run that
+    /// tested it.
+    pub fn current(&self) -> BTreeMap<(String, i64), (String, Option<usize>)> {
+        let mut query = self
+            .connection
+            .prepare(
+                "SELECT path, start_line, c.status, tested_run_id FROM current_state c
+                 JOIN results r ON r.run_id = reported_run_id AND r.mutant_id = c.mutant_id
+                 JOIN files ON files.id = file_id",
+            )
+            .unwrap();
+        let rows: Vec<_> = query
+            .query_map([], |row| {
+                let tested: Option<i64> = row.get(3)?;
+                let tested = tested.map(|run| run as usize - 1);
+                Ok(((row.get(0)?, row.get(1)?), (row.get(2)?, tested)))
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let count = rows.len();
+        let current = BTreeMap::from_iter(rows);
+        assert_eq!(current.len(), count, "two mutants on one line");
+        current
+    }
+
     /// All rows of all tables.
     pub fn dump(&self) -> Vec<(String, Vec<Vec<Sql>>)> {
         let tables = [
@@ -269,6 +331,7 @@ impl Db {
             ("mutants", "1"),
             ("results", "1, 2"),
             ("skipped_files", "1, 2, 4"),
+            ("current_state", "1"),
         ];
         tables
             .iter()

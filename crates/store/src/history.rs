@@ -54,6 +54,8 @@ pub(crate) struct SkippedFile {
 
 /// A file as the last run in the history that has it reported it.
 struct Known {
+    /// That run.
+    run: usize,
     source: Rc<Source>,
     fingerprints: Rc<Vec<Fingerprint>>,
     /// What the fingerprints were computed from.
@@ -118,11 +120,12 @@ pub(crate) struct History {
 }
 
 impl History {
-    /// A history of runs with these bases.
-    pub(crate) fn new(bases: &[Option<usize>]) -> Self {
+    /// A history of runs with these bases. The state after `tip` is kept, for
+    /// [`History::mutants_after`].
+    pub(crate) fn new(bases: &[Option<usize>], tip: Option<usize>) -> Self {
         let mut continued_by = vec![0; bases.len()];
-        for base in bases.iter().flatten() {
-            continued_by[*base] += 1;
+        for &base in bases.iter().flatten().chain(&tip) {
+            continued_by[base] += 1;
         }
         Self {
             mutants: 0,
@@ -203,6 +206,13 @@ impl History {
         }
     }
 
+    /// The mutants the history has after the run `tip`, each with the last run in the history that
+    /// reported it. `tip` is the one given to [`History::new`], and it must have been added.
+    pub(crate) fn mutants_after(&self, tip: usize) -> impl Iterator<Item = (usize, usize)> {
+        let files = self.states[&tip].values().flat_map(|files| files.values());
+        files.flat_map(|file| file.mutants.iter().map(|&mutant| (mutant, file.run)))
+    }
+
     fn take_state(&mut self, base: usize) -> Rc<State> {
         self.continued_by[base] -= 1;
         let state = if self.continued_by[base] == 0 {
@@ -254,6 +264,7 @@ impl History {
                 .or_default()
                 .extend(keys.zip(mutants.iter().copied()));
             let known = Known {
+                run,
                 source: file.source,
                 fingerprints: file.fingerprints,
                 shapes: file.shapes,

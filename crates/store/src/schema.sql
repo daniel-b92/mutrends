@@ -71,3 +71,15 @@ CREATE TABLE skipped_files (
   mutants INTEGER NOT NULL,
   reason TEXT NOT NULL
 ) STRICT;
+
+-- What is known about each mutant of the main branch after its last run.
+CREATE TABLE current_state (
+  mutant_id INTEGER PRIMARY KEY REFERENCES mutants,
+  reported_run_id INTEGER NOT NULL,        -- the last run in_history that has it: its result has the
+                                           -- file and the location
+  status TEXT NOT NULL,
+  tested_run_id INTEGER,                   -- the run the status is from, or NULL if no stored run
+                                           -- tested it
+  FOREIGN KEY (reported_run_id, mutant_id) REFERENCES results (run_id, mutant_id),
+  FOREIGN KEY (tested_run_id, mutant_id) REFERENCES results (run_id, mutant_id)
+) STRICT;

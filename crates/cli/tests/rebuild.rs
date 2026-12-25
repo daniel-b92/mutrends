@@ -29,7 +29,8 @@ fn rebuilds_the_database_from_the_runs_of_several_commits() {
         "Rebuilt .mutrends/history.db from 2 runs of 2 commits\n  \
          history:  1 run\n  \
          mutants:  1\n  \
-         results:  2, 1 of them of a mutant seen before\n"
+         results:  2, 1 of them of a mutant seen before\n  \
+         current:  1 mutant: 1 Survived\n"
     );
     let db = Connection::open(repo.path().join(".mutrends/history.db")).unwrap();
     let base: i64 = db
@@ -120,15 +121,17 @@ fn names_ephemeral_runs_and_skipped_files() {
 
     let out = succeeded(&out);
     let lines: Vec<&str> = out.lines().collect();
-    assert_eq!(lines[4], "  ephemeral: 1 run");
-    assert_eq!(lines[5], "Skipped files:");
+    // The only run is not part of the history.
+    assert_eq!(lines[4], "  current:  0 mutants");
+    assert_eq!(lines[5], "  ephemeral: 1 run");
+    assert_eq!(lines[6], "Skipped files:");
     assert!(
-        lines[6].starts_with("  a.vue in 1 run: unsupported file type"),
+        lines[7].starts_with("  a.vue in 1 run: unsupported file type"),
         "{out}"
     );
-    assert!(lines[8].starts_with("  c.vue in 1 run: "), "{out}");
-    assert_eq!(lines[9], "  and 1 more");
-    assert_eq!(lines.len(), 10);
+    assert!(lines[9].starts_with("  c.vue in 1 run: "), "{out}");
+    assert_eq!(lines[10], "  and 1 more");
+    assert_eq!(lines.len(), 11);
 }
 
 #[test]
@@ -182,6 +185,51 @@ fn marks_and_counts_reused_results() {
         .map(Result::unwrap)
         .collect();
     assert_eq!(reused, [false, true]);
+}
+
+#[test]
+fn a_diff_run_on_main_updates_the_current_state() {
+    let repo = Repo::new(&["src/a.js"]);
+    let mut report = report(&["src/a.js"]);
+    succeeded(&repo.ingest(&bytes(&report), &[]));
+    write(repo.path(), "README.md", "read me\n");
+    let second = commit_all(repo.path());
+    report["files"]["src/a.js"]["mutants"][0]["status"] = "Killed".into();
+    succeeded(&repo.ingest(&bytes(&report), &["--mode", "diff"]));
+
+    let summary = succeeded(&repo.mutrends("", &["rebuild"]));
+
+    assert!(
+        summary.contains("  current:  1 mutant: 1 Killed\n"),
+        "{summary}"
+    );
+    assert!(!summary.contains("untested"), "{summary}");
+    let db = Connection::open(repo.path().join(".mutrends/history.db")).unwrap();
+    let tested: String = db
+        .query_row(
+            "SELECT sha FROM current_state
+             JOIN runs ON runs.id = tested_run_id JOIN commits ON commits.id = commit_id",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(tested, second);
+}
+
+#[test]
+fn counts_the_mutants_that_no_stored_run_tested() {
+    let repo = Repo::new(&["src/a.js"]);
+    let mut report = report(&["src/a.js"]);
+    report["files"]["src/a.js"]["mutants"][0]["status"] = "Pending".into();
+    succeeded(&repo.ingest(&bytes(&report), &[]));
+
+    let summary = succeeded(&repo.mutrends("", &["rebuild"]));
+
+    assert!(
+        summary
+            .contains("  current:  1 mutant: 1 Pending\n  untested: 1 of them in no stored run\n"),
+        "{summary}"
+    );
 }
 
 #[cfg(windows)]

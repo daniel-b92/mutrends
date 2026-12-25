@@ -29,6 +29,39 @@
 //! with the same source. That finds them again after a revert, also those on changed lines. The rest
 //! are new.
 //!
+//! # Current state
+//!
+//! `current_state` says what holds now for each mutant of the main branch: its status, and the run,
+//! and so the commit, that tested it last. A `diff` run only has some of the mutants and an
+//! incremental one repeats old results, so neither the last run nor the last result says that.
+//!
+//! **The tip** is the run in the history that was recorded last among those that no other run in the
+//! history continues. **The chain** is the tip, its base, the base of that and so on.
+//!
+//! **Which mutants:** those the history has after the tip, which includes those of the files that
+//! later runs of the chain left out.
+//!
+//! **Which runs count:** those of the chain, and the `diff` runs of clean commits on the main branch
+//! whose base is in the chain. Pull requests, other branches and ephemeral runs never count.
+//!
+//! **Which result wins:** of the results of the runs that count, that of the highest rank, and of
+//! those the one of the latest run.
+//!
+//! | Rank | Results | Sets when it was tested |
+//! |---|---|---|
+//! | observed | all that are not below, also `NoCoverage`, `CompileError` and `Ignored` | yes |
+//! | reused | those marked as `reused` | no |
+//! | untested | `Pending`, and `Ignored` in a `diff` run | no |
+//!
+//! So an observed result wins over any later reused one. Without an observed one, the status is
+//! known and `tested_run_id` is `NULL`. `Ignored` in a `diff` run has a rule of its own, since
+//! Stryker.NET reports every mutant outside its `--since` diff like that.
+//!
+//! **Which run is later** doesn't depend on the order of processing, since a `diff` run can be
+//! ingested late. A run counts at the place of its commit in the chain, a `diff` run at that of its
+//! base: after all runs of that commit if it is of a later one. Runs at the same place count in the
+//! order they were recorded.
+//!
 //! # Guarantees
 //!
 //! - The same archive, repository and main branch give the same rows.
@@ -36,6 +69,10 @@
 //!   [`mutrends_ingest::scope`] can tell.
 //! - Every mutant of every report is in `results`, or counted in `skipped_files`.
 //! - No run has a mutant twice.
+//! - Every mutant that the history has after the tip is in `current_state` once, and no other.
+//! - `tested_run_id` never names a run that reused the result.
+//! - Pull requests, runs of other branches, ephemeral runs and `diff` runs whose base is not in the
+//!   chain change nothing in `current_state`, apart from the row ids.
 //! - Runs outside the history don't change which mutants of the history are the same.
 //! - Between a run and its base, a mutant on an unchanged line keeps its history, under the
 //!   conditions that [`mutrends_ingest::matching`] lists.
@@ -86,6 +123,21 @@
 //!   [`mutrends_ingest::scope`] apply.
 //! - Ingesting a run doesn't update the database. Rebuild it again.
 //!
+//! The current state:
+//!
+//! - Mutants of deleted files, and of lines that only a `diff` run saw change, stay: nothing retires
+//!   them yet.
+//! - Mutants that only a `diff` run has are missing until the next full or incremental run. If that
+//!   one is of a later commit and reuses their result, `tested_run_id` is `NULL`.
+//! - Runs in the history that the tip doesn't lead back to don't count, nor do the `diff` runs that
+//!   are compared with them. Such are the runs that the first parent of a merge leads past.
+//! - `diff` runs with the same base count in the order they were recorded, also if one is of an
+//!   older commit. One of a commit that the main branch dropped still counts if its base is in the
+//!   chain.
+//! - A mutant that a `diff` run really ignores keeps its old status until the next full run.
+//! - What [`mutrends_ingest::scope`] takes for fresh by mistake counts as observed, such as a reused
+//!   `NoCoverage` of StrykerJS.
+//!
 //! Which mutant is which:
 //!
 //! - The limitations of [`mutrends_ingest::matching`] apply. Any change to a line loses the history
@@ -100,6 +152,7 @@
 //!   the base has only some of several identical mutants, one can get the history of another, which
 //!   then counts as new.
 
+mod current;
 mod history;
 mod lineage;
 
@@ -114,12 +167,13 @@ use mutrends_ingest::report::{MutantStatus, Report, ReportError};
 use rusqlite::{Connection, Transaction, params};
 use tempfile::NamedTempFile;
 
+use crate::current::{Kind, Observations, Timeline};
 use crate::history::{History, Placed};
 use crate::lineage::{Cycle, Lineage, Node, lineage};
 
 /// The version of the database. Raise it whenever the schema, the matching or the fingerprints
 /// change, so that readers can ask for a rebuild.
-pub const DB_VERSION: u32 = 3;
+pub const DB_VERSION: u32 = 4;
 
 // New fingerprints give other mutants: raise `DB_VERSION` along with them.
 const _: () = assert!(mutrends_ingest::fingerprint::VERSION == 1);
@@ -177,6 +231,10 @@ pub struct Summary {
     pub results: usize,
     /// How many of the results were reused.
     pub reused: usize,
+    /// How many mutants of the current state have each status, see the module docs.
+    pub current: BTreeMap<MutantStatus, usize>,
+    /// How many of those no run tested.
+    pub never_tested: usize,
     /// The files that runs have but the database doesn't, by path.
     pub skipped: Vec<Skipped>,
     /// The commits whose parents were needed but that the repository can't read, by id. The
@@ -317,6 +375,17 @@ pub fn rebuild(
     })
 }
 
+/// What the current state takes a run for.
+fn kind(run: &RunMetadata, main: &str) -> Kind {
+    if in_history(run, main) {
+        Kind::History
+    } else if run.mode == Mode::Diff && !run.is_ephemeral() && run.branch.as_deref() == Some(main) {
+        Kind::MainDiff
+    } else {
+        Kind::Other
+    }
+}
+
 /// Whether later runs continue this one. The others are only compared with the history.
 fn in_history(run: &RunMetadata, main: &str) -> bool {
     let has_all_mutants = match run.mode {
@@ -425,7 +494,7 @@ fn side_files(db: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(left)
 }
 
-/// Places every run of the archive in the history and writes it.
+/// Places every run of the archive in the history and writes it, and then the current state.
 fn fill(
     writer: &mut Writer,
     archive: &Archive,
@@ -435,7 +504,17 @@ fn fill(
     runs: &[RunMetadata],
     lineage: &Lineage,
 ) -> Result<(), FillError> {
-    let mut history = History::new(&lineage.base);
+    let nodes: Vec<current::Node> = runs
+        .iter()
+        .map(|run| current::Node {
+            commit: &run.commit,
+            kind: kind(run, main),
+        })
+        .collect();
+    let timeline = Timeline::new(&nodes, &lineage.base);
+    let tip = timeline.tip();
+    let mut history = History::new(&lineage.base, tip);
+    let mut observations = Observations::new(timeline);
     for &i in &lineage.order {
         let base = lineage.base[i];
         // Only one report at a time is in memory.
@@ -454,7 +533,11 @@ fn fill(
         };
         let in_history = in_history(&run.metadata, main);
         let placed = history.add(i, in_history, base, &run.metadata, report, changes.as_ref());
+        observations.add(i, &placed);
         writer.write(i, &ids[i], in_history, base, &run.metadata, placed)?;
+    }
+    if let Some(tip) = tip {
+        writer.write_current(history.mutants_after(tip), &observations)?;
     }
     Ok(())
 }
@@ -607,6 +690,33 @@ impl<'a> Writer<'a> {
                 .or_insert_with(|| (BTreeSet::new(), file.reason))
                 .0
                 .insert(run);
+        }
+        Ok(())
+    }
+
+    /// Writes what holds for each of `mutants`, which come with the run that reported them last.
+    /// Their results must have been written.
+    fn write_current(
+        &mut self,
+        mutants: impl Iterator<Item = (usize, usize)>,
+        observations: &Observations,
+    ) -> rusqlite::Result<()> {
+        let mut insert = self.transaction.prepare_cached(
+            "INSERT INTO current_state (mutant_id, reported_run_id, status, tested_run_id)
+             VALUES (?1, ?2, ?3, ?4)",
+        )?;
+        for (mutant, reported) in mutants {
+            let holds = observations
+                .get(mutant)
+                .expect("the run that reported it counts");
+            insert.execute(params![
+                row(mutant),
+                row(reported),
+                status_name(holds.status),
+                holds.tested.map(row),
+            ])?;
+            *self.summary.current.entry(holds.status).or_default() += 1;
+            self.summary.never_tested += usize::from(holds.tested.is_none());
         }
         Ok(())
     }

@@ -9,7 +9,8 @@ kill matrices and risk hotspots.
 **Pitch:** *Mutation testing with memory.*
 
 **Guiding principle:** Four phases, strictly one after another. Each phase must be
-usable on its own before the next one starts.
+usable on its own before the next one starts. Only exception: the release binaries (phase 3) can
+come as soon as others want to try the tool.
 
 ---
 
@@ -394,6 +395,14 @@ archive nor SQLite.
   - In partial reports, a missing file is not a deleted one: match only across files that git
     shows as changed (see task 10).
 
+**E: Other platforms**
+- [ ] **14. CI on Windows and macOS** – *needs nothing, do it before 11*
+  - Today CI only tests Ubuntu, and `crates/archive` and `crates/store` have code that is only
+    built on Unix. Run the tests on all three systems and Clippy on Windows too.
+  - Some tests probably fail on Windows: they compare the root of the work tree (`C:\…`) with
+    `canonicalize()`, which returns `\\?\C:\…` there.
+  - Check whether `rebuild` fails on Windows while another process has `history.db` open.
+
 Tasks 6 and 7 don't depend on group A and can be done in parallel.
 
 **Known limitation:** the file path is part of both the ID and the fuzzy match, so renaming a file
@@ -470,17 +479,22 @@ a small mapping layer – the ingest core is untouched.
       the editor extension, depend on it
 
 **Distribution** (install without a Rust toolchain)
-- [ ] Run CI on Windows and macOS too: today it only tests Ubuntu, and `crates/archive` and
-      `crates/store` have code that is only built on Unix
-- [ ] Release binaries for Linux, macOS and Windows on GitHub when a tag is pushed
+- [ ] Release binaries for Linux, macOS and Windows on GitHub when a tag is pushed – *needs CI on
+      all three (task 14)*
   - Linux: link statically with musl, so that they also run on Alpine and older distributions.
-  - Either `dist` (check first how actively it is maintained) or an own build matrix.
+  - Either `dist` (check first how actively it is maintained) or an own build matrix. The npm
+    installer of `dist` downloads the binary after the install, so it doesn't fit the npm package
+    below: that needs its own build step either way.
+  - `actions/upload-artifact` drops the executable bit by default. Pass the binaries between jobs
+    in a tar archive, and check the bit in every finished package (also npm and VS Code).
 - [ ] npm package from the same binaries (`npx mutrends`), since users of StrykerJS have Node
       already: a small main package with one package per platform as `optionalDependencies`, so
       that it needs no postinstall script
+  - Without optional dependencies (`npm ci --omit=optional`), there is no binary: the main package
+    has to say so in a clear error.
 
-The first two depend on nothing else here and can be done earlier. The npm package can wait until
-there are commands to query the history.
+The release binaries depend on nothing else in this phase. The npm package can wait until there
+are commands to query the history.
 
 **Avoid:** per-author metrics. Per-module and per-PR are the useful levels.
 
@@ -500,12 +514,19 @@ Rust toolchain.
 - [ ] VS Code extension with the CLI bundled – *needs the release binaries and `--json` (phase 3)*
   - One package per platform (`vsce package --target …`), each with its release binary. Package
     on Linux or macOS: on Windows, the binary can lose its executable bit.
+  - Alpine has its own targets (`alpine-x64`, `alpine-arm64`), and VS Code doesn't install the
+    Linux packages there. The static musl binaries fit both.
   - Only call the CLI with `--json`, never read `history.db`: its schema changes with `DB_VERSION`.
   - Run where the repository is (`"extensionKind": ["workspace"]`), for SSH, WSL and containers.
   - A setting for another binary, with `"scope": "machine"`, so that a cloned repository can't
     choose which program runs.
-  - The bundled CLI and one installed in the project can have different versions: detect a
-    database of another version and offer a `rebuild`.
+  - The bundled CLI and one installed in the project can have different versions but share one
+    `history.db`: use the newer of the two, or they keep replacing each other's database. The CLI
+    reports a database or an archive of another version in its `--json` output. For an older
+    database, offer a `rebuild`; for a newer database or archive, offer an update of the CLI.
+  - A `rebuild` needs the name of the main branch, or the history is empty where it isn't `main`.
+    Today it is only an argument (`--main-branch`): store it, in a project setting or in the
+    database.
   - Publish to the Marketplace and to Open VSX.
 - [ ] Show trends and survivor age inline
 
@@ -526,8 +547,9 @@ Rust toolchain.
   to run likely survivors first
 - Adaptive operator selection: suggest skipping mutation kinds that are always killed
 - Hosted HTML report with history views (reuse mutation-testing-elements web components)
-- More ways to install, all from the release binaries: PyPI wheel (for users of irradiate),
-  Homebrew, Scoop, winget, `cargo binstall`
+- More ways to install from the release binaries: PyPI wheel (for users of irradiate), Homebrew,
+  Scoop, winget. `cargo binstall mutrends` also needs the crates on crates.io, and for that, their
+  dependencies on each other need a version, not only a `path`.
 
 ---
 

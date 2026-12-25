@@ -8,9 +8,43 @@ use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use mutrends_archive::{
-    Archive, ArchiveError, Engine, LineRange, Mode, Origin, RunId, RunMetadata, ScopedFile,
+    Archive, ArchiveError, Engine, LineRange, Mode, Origin, RunId, RunMetadata, ScopedFile, shown,
+    shown_in,
 };
 use tempfile::TempDir;
+
+#[test]
+fn paths_are_shown_as_users_write_them() {
+    for (path, expected) in [
+        (r"\\?\C:\repo\a.js", r"C:\repo\a.js"),
+        (r"\\?\UNC\server\share\repo", r"\\server\share\repo"),
+        (r"\\?\Volume{1}\repo", r"\\?\Volume{1}\repo"),
+        (r"C:\repo", r"C:\repo"),
+        ("/repo/a.js", "/repo/a.js"),
+    ] {
+        assert_eq!(shown(Path::new(path)), expected);
+    }
+}
+
+#[test]
+fn paths_in_errors_are_shown_as_users_write_them() {
+    let root = Path::new(r"\\?\C:\repo");
+    for (error, expected) in [
+        (r"can't open \\?\C:\repo\.git", r"can't open C:\repo\.git"),
+        (
+            r#"can't open "\\\\?\\C:\\repo\\.git""#,
+            r#"can't open "C:\\repo\\.git""#,
+        ),
+        ("not found", "not found"),
+    ] {
+        assert_eq!(shown_in(error, root), expected);
+    }
+    assert_eq!(
+        shown_in("in /repo/.git", Path::new("/repo")),
+        "in /repo/.git"
+    );
+    assert_eq!(shown_in("not found", Path::new("")), "not found");
+}
 
 fn metadata(recorded_at_ms: u64) -> RunMetadata {
     RunMetadata {
@@ -430,6 +464,26 @@ fn a_failed_append_has_not_stored_the_run() {
     set_mode(0o700);
     let stored: Vec<_> = result.into_iter().collect();
     assert_eq!(archive.runs().unwrap(), stored);
+}
+
+/// Libraries can add the path of a temporary file, as Windows writes it.
+#[cfg(unix)]
+#[test]
+fn a_directory_that_is_not_writable_gives_the_error_of_the_system() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new().unwrap();
+    let archive = Archive::new(dir.path());
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o500)).unwrap();
+
+    let result = archive.append(&metadata(1), b"report");
+
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    match result {
+        Ok(_) => eprintln!("skipped: the run was stored, running as root?"),
+        Err(ArchiveError::Io { source, .. }) => assert!(source.raw_os_error().is_some()),
+        Err(error) => panic!("{error}"),
+    }
 }
 
 #[test]

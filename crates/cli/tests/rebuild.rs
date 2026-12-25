@@ -3,6 +3,7 @@
 mod common;
 
 use std::fs;
+use std::path::PathBuf;
 
 use common::*;
 use rusqlite::Connection;
@@ -183,6 +184,30 @@ fn marks_and_counts_reused_results() {
     assert_eq!(reused, [false, true]);
 }
 
+#[cfg(windows)]
+#[test]
+fn says_to_close_the_database_if_another_program_has_it_open() {
+    let repo = Repo::new(&["src/a.js"]);
+    succeeded(&repo.ingest(&bytes(&report(&["src/a.js"])), &[]));
+    succeeded(&repo.mutrends("", &["rebuild"]));
+    let db = repo.path().join(".mutrends/history.db");
+
+    // With a WAL file next to it, the rebuild already fails when it removes the old database.
+    for journal_mode in ["DELETE", "WAL"] {
+        let open = Connection::open(&db).unwrap();
+        open.pragma_update(None, "journal_mode", journal_mode)
+            .unwrap();
+        let runs: i64 = open
+            .query_row("SELECT count(*) FROM runs", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(runs, 1);
+
+        let error = failed(&repo.mutrends("", &["rebuild"]));
+
+        assert!(error.contains("close it"), "{journal_mode}: {error}");
+    }
+}
+
 #[test]
 fn an_archive_without_runs_is_an_error() {
     let repo = Repo::new(&["src/a.js"]);
@@ -190,11 +215,13 @@ fn an_archive_without_runs_is_an_error() {
     let out = repo.mutrends("", &["rebuild"]);
 
     let error = failed(&out);
-    let archive = repo
-        .path()
-        .canonicalize()
-        .unwrap()
-        .join(".mutrends/archive");
+    let root = if cfg!(windows) {
+        // Not the whole path: Windows can spell the temporary directory in several ways.
+        PathBuf::from(repo.path().file_name().unwrap())
+    } else {
+        repo.path().canonicalize().unwrap()
+    };
+    let archive = root.join(".mutrends").join("archive");
     assert!(error.contains(archive.to_str().unwrap()), "{error}");
     assert!(!repo.path().join(".mutrends").exists());
 }

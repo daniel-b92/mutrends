@@ -654,6 +654,7 @@ fn a_report_made_in_another_work_tree_is_refused() {
             error.contains("another work tree") && error.contains("--run-dir"),
             "{error}"
         );
+        assert!(!error.contains(r"\\?\"), "{error}");
     }
 
     // The run directory decides, and with it the commit and the archive.
@@ -677,10 +678,53 @@ fn a_wrong_run_directory_is_refused() {
 
     let error = refused(&repo, &repo.ingest(&report, &[]));
     assert!(error.contains("is the run directory right?"), "{error}");
+    // Windows' canonical paths have this.
+    assert!(!error.contains(r"\\?\"), "{error}");
 
     let outside = TempDir::new().unwrap();
     let args = ["--run-dir", outside.path().to_str().unwrap()];
-    refused(&repo, &repo.ingest(&report, &args));
+    let error = refused(&repo, &repo.ingest(&report, &args));
+    assert!(error.contains("no git repository found"), "{error}");
+    assert!(!error.contains(r"\\?\"), "{error}");
+}
+
+/// Windows limits most paths to 260 characters. The top of this work tree is shorter, its database
+/// and the files in its archive are not.
+#[test]
+fn the_path_of_the_work_tree_may_be_long() {
+    let repo = Repo::new(&["a.js"]);
+    let parent = TempDir::new().unwrap();
+    let length = parent.path().to_str().unwrap().len();
+    // 240 with the separator, or more if the temporary directory already has a long path.
+    let long = parent
+        .path()
+        .join("d".repeat(239_usize.saturating_sub(length).max(1)));
+    fs::create_dir(&long).unwrap();
+    // git has the same limit, so its files are elsewhere.
+    let git_dir = TempDir::new().unwrap();
+    let separate = ["init", "-q", "--separate-git-dir"];
+    git(
+        &long,
+        &[&separate[..], &[git_dir.path().to_str().unwrap()]].concat(),
+    );
+    write(&long, "a.js", SOURCE);
+    commit_all(&long);
+    let long = long.to_str().unwrap();
+
+    succeeded(&repo.ingest_in(long, &bytes(&report(&["a.js"])), &[], &[]));
+    // The second one replaces a database.
+    for _ in 0..2 {
+        succeeded(&repo.mutrends(long, &["rebuild"]));
+    }
+
+    let archive = Archive::in_work_tree(&fs::canonicalize(long).unwrap());
+    let ids = archive.runs().unwrap();
+    assert_eq!(ids.len(), 1);
+    assert!(archive.path(&ids[0]).to_str().unwrap().len() > 260);
+    // Without the `\\?\` of a canonical path.
+    let db = Path::new(long).join(".mutrends/history.db");
+    assert!(db.exists());
+    assert!(db.to_str().unwrap().len() > 260);
 }
 
 #[test]
@@ -751,6 +795,28 @@ fn test_files_with_absolute_paths_are_checked_like_others() {
     assert_eq!(dirty, [false, true]);
 }
 
+/// Engines write `C:\…` or `C:/…`, not the `\\?\C:\…` of the test above.
+#[cfg(windows)]
+#[test]
+fn an_absolute_test_path_may_be_spelled_as_engines_do_on_windows() {
+    let repo = Repo::new(&["a.js", "a.test.js"]);
+    let root = repo.path().to_str().unwrap();
+
+    for separator in ["\\", "/"] {
+        for (name, expected) in [
+            ("a.test.js", "a.test.js differs"),
+            ("gone/b.test.js", "b.test.js\" is not in"),
+        ] {
+            let path = format!("{root}/{name}").replace(['\\', '/'], separator);
+            let mut report = report(&["a.js"]);
+            add_test_file(&mut report, &path, "// old\n");
+            // A path that isn't recognized is not compared, and the report would be stored.
+            let error = refused(&repo, &repo.ingest(&bytes(&report), &[]));
+            assert!(error.contains(expected), "{path}: {error}");
+        }
+    }
+}
+
 /// The engine may have been started through a symlink.
 #[cfg(unix)]
 #[test]
@@ -760,10 +826,14 @@ fn an_absolute_test_path_may_reach_the_work_tree_through_a_symlink() {
     let link = elsewhere.path().join("link");
     std::os::unix::fs::symlink(repo.path(), &link).unwrap();
 
-    for name in ["a.test.js", "gone/b.test.js"] {
+    for (name, expected) in [
+        ("a.test.js", "a.test.js differs"),
+        ("gone/b.test.js", "b.test.js\" is not in"),
+    ] {
         let mut report = report(&["a.js"]);
         add_test_file(&mut report, link.join(name).to_str().unwrap(), "// old\n");
-        refused(&repo, &repo.ingest(&bytes(&report), &[]));
+        let error = refused(&repo, &repo.ingest(&bytes(&report), &[]));
+        assert!(error.contains(expected), "{name}: {error}");
     }
 }
 

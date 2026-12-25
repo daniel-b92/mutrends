@@ -17,7 +17,10 @@
 //!   Such a run belongs to no commit and is ephemeral (see the roadmap). `changed` names the files.
 //! - `root`: the work tree's top directory, absolute and with symlinks resolved, however `dir`
 //!   was spelled. A report's paths are relative to the directory the engine ran in, and
-//!   fingerprints need them relative to this one.
+//!   fingerprints need them relative to this one. Only symlinks are resolved: where the file
+//!   system ignores the case of letters, as on Windows and macOS by default, it stays as `dir`
+//!   had it, and so do short names on Windows (`RUNNER~1`). Canonicalize it before comparing
+//!   paths.
 //!
 //! A tracked file that can't be read (no permission, a failing stat) is a [`GitError::Read`]
 //! unless another change already makes the tree dirty: the tree is never called clean when it
@@ -56,17 +59,18 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use gix::index::entry::Mode;
+use mutrends_archive::{shown, shown_in};
 
 /// Why the git state could not be captured.
 #[derive(Debug, thiserror::Error)]
 pub enum GitError {
-    #[error("no git repository found at or above {}: {reason}", dir.display())]
+    #[error("no git repository found at or above {}: {reason}", shown(dir))]
     NotARepository { dir: PathBuf, reason: String },
-    #[error("{} is a bare repository and has no work tree", .0.display())]
+    #[error("{} is a bare repository and has no work tree", shown(.0))]
     Bare(PathBuf),
-    #[error("the repository at {} has no commit yet", .0.display())]
+    #[error("the repository at {} has no commit yet", shown(.0))]
     NoCommits(PathBuf),
-    #[error("reading the git repository at {} failed: {reason}", root.display())]
+    #[error("reading the git repository at {} failed: {reason}", shown(root))]
     Read { root: PathBuf, reason: String },
     #[error(
         "{name:?} doesn't name a commit of the repository ({reason}). CI jobs often have no local \
@@ -113,14 +117,11 @@ impl GitContext {
     ///
     /// `dir` may be any directory inside the work tree, e.g. where the engine runs.
     pub fn capture(dir: &Path) -> Result<Self, GitError> {
-        let repo = gix::discover(dir).map_err(|e| GitError::NotARepository {
-            dir: dir.to_path_buf(),
-            reason: e.to_string(),
-        })?;
+        let repo = discover(dir)?;
         let root = root(&repo)?.ok_or_else(|| GitError::Bare(repo.git_dir().to_path_buf()))?;
         let read = |e: &dyn std::fmt::Display| GitError::Read {
             root: root.clone(),
-            reason: e.to_string(),
+            reason: shown_in(e, &root),
         };
 
         let head = repo.head().map_err(|e| read(&e))?;
@@ -147,6 +148,15 @@ impl GitContext {
     }
 }
 
+/// The repository that contains `dir`.
+fn discover(dir: &Path) -> Result<gix::Repository, GitError> {
+    gix::discover(dir).map_err(|e| GitError::NotARepository {
+        dir: dir.to_path_buf(),
+        // It repeats the path.
+        reason: shown_in(&e, dir),
+    })
+}
+
 /// The top directory of the work tree of `repo`, absolute and with symlinks resolved. `None`
 /// for a bare repository.
 fn root(repo: &gix::Repository) -> Result<Option<PathBuf>, GitError> {
@@ -165,7 +175,7 @@ fn root(repo: &gix::Repository) -> Result<Option<PathBuf>, GitError> {
         .map(Some)
         .map_err(|e| GitError::Read {
             root: workdir.to_path_buf(),
-            reason: e.to_string(),
+            reason: shown_in(&e, workdir),
         })
 }
 
@@ -189,10 +199,7 @@ pub struct Commits {
 impl Commits {
     /// Opens the repository that contains `dir`.
     pub fn open(dir: &Path) -> Result<Self, GitError> {
-        let repo = gix::discover(dir).map_err(|e| GitError::NotARepository {
-            dir: dir.to_path_buf(),
-            reason: e.to_string(),
-        })?;
+        let repo = discover(dir)?;
         let root = root(&repo)?;
         Ok(Self { repo, root })
     }
@@ -289,12 +296,10 @@ impl Commits {
     }
 
     fn read_error(&self, error: &dyn std::fmt::Display) -> GitError {
+        let root = self.root().unwrap_or_else(|| self.repo.git_dir());
         GitError::Read {
-            root: self
-                .root
-                .clone()
-                .unwrap_or_else(|| self.repo.git_dir().to_path_buf()),
-            reason: error.to_string(),
+            root: root.to_path_buf(),
+            reason: shown_in(error, root),
         }
     }
 }
@@ -321,11 +326,11 @@ pub(crate) fn base(
 ) -> Result<Base, GitError> {
     let read = |e: &dyn std::fmt::Display| GitError::Read {
         root: root.to_path_buf(),
-        reason: e.to_string(),
+        reason: shown_in(e, root),
     };
     let unknown = |e: &dyn std::fmt::Display| GitError::UnknownBase {
         name: name.to_string(),
-        reason: e.to_string(),
+        reason: shown_in(e, root),
     };
     let repo = gix::open(root).map_err(|e| read(&e))?;
     let named = repo
@@ -399,7 +404,7 @@ pub(crate) enum Tracking {
 pub(crate) fn tracking(root: &Path, paths: &[String]) -> Result<Vec<Tracking>, GitError> {
     let read = |e: &dyn std::fmt::Display| GitError::Read {
         root: root.to_path_buf(),
-        reason: e.to_string(),
+        reason: shown_in(e, root),
     };
     let repo = gix::open(root).map_err(|e| read(&e))?;
     let index = repo.index_or_empty().map_err(|e| read(&e))?;
@@ -441,7 +446,7 @@ pub(crate) fn work_tree(dir: &Path) -> Option<PathBuf> {
 pub(crate) fn untracked(root: &Path) -> Result<Vec<String>, GitError> {
     list_untracked(root).map_err(|e| GitError::Read {
         root: root.to_path_buf(),
-        reason: e.to_string(),
+        reason: shown_in(&e, root),
     })
 }
 

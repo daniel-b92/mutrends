@@ -4,15 +4,15 @@ use std::env;
 use std::error::Error;
 use std::fs;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::builder::NonEmptyStringValueParser;
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use mutrends_archive::{Archive, Mode, Origin};
+use mutrends_archive::{Archive, Mode, Origin, shown};
 use mutrends_ingest::git::Commits;
 use mutrends_ingest::ingest::{CiBranch, IngestError, Outcome, Request, Stored, ingest};
-use mutrends_store::{Summary, rebuild};
+use mutrends_store::{RebuildError, Summary, rebuild};
 use serde_json::Value;
 
 /// Mutation testing with memory.
@@ -249,11 +249,23 @@ fn run_rebuild(main: &str) -> Result<(), Box<dyn Error>> {
     let root = commits.root().ok_or_else(|| {
         format!(
             "{} is in a bare repository, which has no archive",
-            current_dir.display()
+            shown(&current_dir)
         )
     })?;
-    let archive = Archive::in_work_tree(root);
-    let summary = rebuild(&archive, Some(&commits), main, &root.join(DATABASE))?;
+    // Windows limits the length of paths that are not canonical.
+    let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let archive = Archive::in_work_tree(&root);
+    // Part by part, so that Windows doesn't show it with both separators.
+    let mut db = root;
+    db.extend(Path::new(DATABASE));
+    let summary = rebuild(&archive, Some(&commits), main, &db).map_err(|error| match error {
+        RebuildError::Io { ref source, .. } if may_be_in_use(source) && db.exists() => format!(
+            "{error}. If another program has the database open, close it and rebuild again. \
+             Otherwise, check that you may write to the database and its directory."
+        )
+        .into(),
+        error => Box::<dyn Error>::from(error),
+    })?;
     check_printed(print_rebuilt(&mut io::stdout().lock(), &summary));
     if summary.in_history == 0 {
         let _ = writeln!(
@@ -273,7 +285,24 @@ fn run_rebuild(main: &str) -> Result<(), Box<dyn Error>> {
             first.reason
         );
     }
+    if let Some(leftover) = &summary.leftover {
+        let _ = writeln!(
+            io::stderr(),
+            "warning: the old database was replaced but could not be deleted. What is left of it \
+             is in {}, which you can delete.",
+            shown(leftover)
+        );
+    }
     Ok(())
+}
+
+/// Whether Windows may have refused this because another program has the file open. It can also be
+/// a missing permission, which has the same error. Elsewhere, an open file can be replaced.
+fn may_be_in_use(error: &io::Error) -> bool {
+    const SHARING_VIOLATION: i32 = 32;
+    cfg!(windows)
+        && (error.kind() == io::ErrorKind::PermissionDenied
+            || error.raw_os_error() == Some(SHARING_VIOLATION))
 }
 
 fn print_rebuilt(out: &mut impl Write, summary: &Summary) -> io::Result<()> {

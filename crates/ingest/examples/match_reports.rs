@@ -7,22 +7,24 @@
 //!
 //! The reports' keys must be relative to the repository root. Mutants in a file that only one
 //! report has (added, deleted, renamed or moved) cannot match, so they are counted apart. So are
-//! those in a file that can't be fingerprinted in one of the reports, such as `App.vue`. Each
-//! such file is listed with the error.
+//! those in a file of an unsupported type, such as `App.vue`. Each such file is listed. A mutant
+//! outside its file's source is an error, since the report or `locate` must be wrong.
 //!
 //! `DIFF` is optional: the output of
 //!
 //! ```text
-//! git diff --histogram -U0 --inter-hunk-context=0 --src-prefix=a/ --dst-prefix=b/ --no-renames \
-//!     BEFORE AFTER
+//! git diff --histogram --indent-heuristic -U0 --inter-hunk-context=0 --src-prefix=a/ \
+//!     --dst-prefix=b/ --no-renames --no-color --no-ext-diff --no-textconv --text BEFORE AFTER
 //! ```
 //!
 //! With it, the mutants that stay unmatched are split into those inside a changed hunk, which are
 //! expected, and those outside every hunk, which are listed one by one: each of them is worth a
 //! look. Without `--histogram`, git can take other lines for unchanged than `match_files` does. With
-//! it, that is rare, but still possible if many lines repeat. The options after `-U0` override the
-//! user's git config: joined hunks would count the unchanged lines between them as changed, and
-//! paths need their prefixes.
+//! it, that is rare, but still possible if many lines repeat. The other options override the user's
+//! git config and attributes: without the indent heuristic, git can place a hunk on other lines than
+//! `match_files` does, joined hunks would count the unchanged lines between them as changed, and
+//! paths need their prefixes. With colors, an external diff, a text conversion or a file that git
+//! takes for binary, the hunks would be missing or have other lines.
 //!
 //! A listed mutant has the line and column of the report. Git counts other lines if the file has a
 //! carriage return without `\n`, U+2028 or U+2029.
@@ -33,13 +35,14 @@ use std::num::NonZeroU32;
 use std::process::ExitCode;
 
 use mutrends_ingest::fingerprint::{Fingerprint, fingerprint_file};
-use mutrends_ingest::locate::line_starts;
+use mutrends_ingest::locate::{LocateError, line_starts};
 use mutrends_ingest::matching::{Mutants, Source, match_files};
 use mutrends_ingest::report::{FileResult, Mutant, Report};
 
 const USAGE: &str = "usage: match_reports BEFORE.json AFTER.json [DIFF]
-       DIFF: output of `git diff --histogram -U0 --inter-hunk-context=0 \
---src-prefix=a/ --dst-prefix=b/ --no-renames BEFORE AFTER`";
+       DIFF: output of `git diff --histogram --indent-heuristic -U0 --inter-hunk-context=0 \
+--src-prefix=a/ --dst-prefix=b/ --no-renames --no-color --no-ext-diff --no-textconv --text \
+BEFORE AFTER`";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -53,9 +56,8 @@ fn main() -> ExitCode {
     };
     let before = read_report(before);
     let after = read_report(after);
-    let diff =
-        diff.map(|path| std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{path}: {e}")));
-    let hunks = diff.as_deref().map(parse_diff);
+    let diff = diff.map(|path| std::fs::read(path).unwrap_or_else(|e| panic!("{path}: {e}")));
+    let hunks = diff.map(parse_diff);
 
     let comparison = compare(&before, &after, hunks.as_ref());
     comparison
@@ -69,7 +71,7 @@ fn main() -> ExitCode {
 
 struct Comparison {
     totals: Totals,
-    /// One line per file that can't be fingerprinted.
+    /// One line per file of an unsupported type.
     skipped: Vec<String>,
     /// The unmatched mutants outside every hunk.
     outside: Vec<String>,
@@ -90,13 +92,18 @@ fn compare(
         let count = |file: Option<&FileResult>| file.map_or(0, |file| file.mutants.len());
         totals.before += count(old);
         totals.after += count(new);
-        let fingerprints = |file: Option<&FileResult>| {
-            file.map(|file| fingerprint_file(path, file))
-                .transpose()
-                .map(Option::unwrap_or_default)
+        let fingerprints = |report: &str, file: Option<&FileResult>| {
+            let fingerprints = file.map(|file| fingerprint_file(path, file)).transpose();
+            match fingerprints {
+                Ok(fingerprints) => Ok(fingerprints.unwrap_or_default()),
+                Err(error @ LocateError::UnsupportedFileType(_)) => Err(error),
+                // Skipping the file would hide a bug: the rates leave out skipped files.
+                Err(error) => panic!("{path} in the {report} report: {error}"),
+            }
         };
-        let (old_fp, new_fp) = match (fingerprints(old), fingerprints(new)) {
+        let (old_fp, new_fp) = match (fingerprints("old", old), fingerprints("new", new)) {
             (Ok(old_fp), Ok(new_fp)) => (old_fp, new_fp),
+            // The type only depends on the path, so the error is the same for both reports.
             (Err(error), _) | (_, Err(error)) => {
                 totals.skipped_before += count(old);
                 totals.skipped_after += count(new);
@@ -211,9 +218,9 @@ struct Totals {
     only_before: usize,
     /// Mutants in a file that only the new report has: added, renamed or moved.
     only_after: usize,
-    /// Mutants of the old report in a file that can't be fingerprinted.
+    /// Mutants of the old report in a file of an unsupported type.
     skipped_before: usize,
-    /// Mutants of the new report in a file that can't be fingerprinted.
+    /// Mutants of the new report in a file of an unsupported type.
     skipped_after: usize,
     id_disagrees: usize,
     removed_inside: usize,
@@ -329,7 +336,10 @@ struct FileHunks {
 }
 
 /// Parses the hunk headers of the `git diff` in the docs of this example, keyed by path.
-fn parse_diff(diff: &str) -> BTreeMap<String, FileHunks> {
+///
+/// The changed lines can have any encoding, since git copies their bytes.
+fn parse_diff(diff: impl AsRef<[u8]>) -> BTreeMap<String, FileHunks> {
+    let diff = String::from_utf8_lossy(diff.as_ref());
     let mut files: BTreeMap<String, FileHunks> = BTreeMap::new();
     let mut old_path = None;
     let mut current = None;
@@ -534,8 +544,20 @@ index 3333333..0000000
     }
 
     #[test]
+    fn changed_lines_can_have_any_encoding() {
+        // `// café` in Latin-1.
+        let diff =
+            b"--- a/a.js\n+++ b/a.js\n@@ -1 +1 @@\n-// caf\xE9\n+// tea\n@@ -5 +5 @@\n-a\n+b\n";
+
+        let files = parse_diff(diff);
+
+        assert_eq!(files["a.js"].old, [(1, 1), (5, 1)]);
+        assert_eq!(files["a.js"].new, [(1, 1), (5, 1)]);
+    }
+
+    #[test]
     fn paths_with_spaces_or_escapes_are_found() {
-        // As git writes them for `a b.js`, `ä.js`, `ä b.js` and `q"\\<tab>.js`, and for a new file
+        // As git writes them for `a b.js`, `ä.js`, `ä b.js` and `q"\<tab>.js`, and for a new file
         // `c d.js`.
         let diff = concat!(
             "--- a/a b.js\t\n+++ b/a b.js\t\n@@ -1 +1 @@\n-a\n+b\n",
@@ -623,7 +645,7 @@ index 3333333..0000000
     }
 
     #[test]
-    fn files_that_cannot_be_fingerprinted_are_skipped() {
+    fn files_of_an_unsupported_type_are_skipped() {
         let before = report(&[
             ("App.vue", "1 > 0", 1),
             ("a.js", "1 > 0", 1),
@@ -650,6 +672,16 @@ index 3333333..0000000
                 r#"skipped gone.vue: unsupported file type: "gone.vue""#,
             ]
         );
+    }
+
+    #[test]
+    #[should_panic(expected = "a.js in the new report: ")]
+    fn mutants_outside_the_source_are_an_error() {
+        let before = report(&[("a.js", "\n1 > 0", 2)]);
+        let mut after = report(&[("a.js", "\n1 > 0", 2)]);
+        after.files.get_mut("a.js").unwrap().source = "1 > 0".to_owned();
+
+        compare(&before, &after, None);
     }
 
     #[test]

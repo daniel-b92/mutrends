@@ -39,9 +39,11 @@ for pair in "${pairs[@]}"; do
     fi
     base=$out/$(name "$a")..$(name "$b")
     # With the algorithm of `match_files`. Else lines that only one of the two takes for unchanged
-    # would count as outside the hunks. The other options override the user's git config.
-    git -C "$repo" diff --histogram -U0 --inter-hunk-context=0 --src-prefix=a/ --dst-prefix=b/ \
-        --no-renames "${commits[$a]}" "${commits[$b]}" \
+    # would count as outside the hunks. The other options override the user's git config and
+    # attributes. Keep them in sync with the docs of `match_reports`.
+    git -C "$repo" diff --histogram --indent-heuristic -U0 --inter-hunk-context=0 --src-prefix=a/ \
+        --dst-prefix=b/ --no-renames --no-color --no-ext-diff --no-textconv --text \
+        "${commits[$a]}" "${commits[$b]}" \
         -- "${scope[@]}" >"$base.diff"
     # Renamed and moved files, for the split by path: the fingerprints lose them (known
     # limitation), git rename detection would keep them.
@@ -58,6 +60,7 @@ for pair in "${pairs[@]}"; do
         "$(field 'unmatched outside the hunks')"
 done
 echo
-echo "same-path: matched mutants of the old report's files that the new one still has."
-echo "skipped:   files that can't be fingerprinted; each is listed in its .txt file."
+echo "same-path: matched mutants of the old report's files that the new one still has, without the"
+echo "           skipped files."
+echo "skipped:   files of an unsupported type; each is listed in its .txt file."
 echo "outside:   unmatched mutants outside every changed hunk; each is listed in its .txt file."

@@ -44,8 +44,8 @@ The report still has each file's source and each mutant's location, mutator and 
 `measure.sh` prints one line per pair. The **same-path** rate decides the checkpoint: the path is
 part of every fingerprint, so mutants in a renamed or moved file can't match (known limitation).
 They are counted in `only-old` and `only-new`, and the `.renames` file says how many of them
-belong to a rename. A file that can't be fingerprinted, such as `App.vue`, is skipped: its
-mutants are counted apart, and `skipped` is the number of such files.
+belong to a rename. A file of an unsupported type, such as `App.vue`, is skipped: its mutants are
+counted apart, and `skipped` is the number of such files.
 
 ## Setup
 
@@ -88,11 +88,11 @@ hunks.
 | 12..13  | #567  | 23,080 | 23,153 | 23,021  | 99.74%    | 0        | 54       | 0       |
 | 00..13  | all   | 22,831 | 23,153 | 20,259  | 91.79%    | 760      | 2,396    | 0       |
 
-- *Same path*: the share of the old report's mutants, in files that the new report still has,
-  that matched.
+- *Same path*: the share of the old report's mutants, in files that the new report still has and
+  that aren't skipped, that matched.
 - *Only old* / *only new*: mutants in files that only the old or only the new report has.
-- *Outside*: unmatched mutants that start outside every diff hunk. Each one would need a look.
-  Unmatched mutants inside the hunks are expected.
+- *Outside*: unmatched mutants that no diff hunk touches on any of their lines. Each one would need
+  a look. Unmatched mutants that a hunk touches are expected.
 
 ### Same path, outside the hunks
 
@@ -101,8 +101,9 @@ algorithm of `match_files`. With git's default one, there were 4 in #567, and th
 since it takes other lines for unchanged:
 
 - **`shared/fileSystem/util/collectionRootFolderHelper.ts`, #567** (line 241 before, 199 after):
-  the block of an `if` was rewritten. Its first line, `) {`, is the same, so it starts outside the
-  hunks, but the code in it isn't. Leaving the two unmatched is right.
+  the condition of an `if` was rewritten. Its block, from `) {` to `}`, has the same three lines in
+  both, so git's default diff takes them for unchanged. `git diff --histogram` shows the whole old
+  `if` as removed and the new one as added. Leaving the two unmatched is right.
 - **`shared/fileParsing/external/shared/getCollectionRootFileSections.ts`, #567** (line 22 before, 15
   after): the block of a `catch`. #567 moved most of `getBrunoJsonSection` into a new function above
   it. Git's default diff takes the lines of the `catch` for unchanged. `git diff --histogram` shows

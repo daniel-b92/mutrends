@@ -351,9 +351,10 @@ archive nor SQLite.
     `crates/store/src/current.rs`, and the module docs of `crates/store/src/lib.rs` list them with
     the guarantees and limitations.
   - It has the mutants the history has after the run on main that was recorded last among those
-    nothing continues. `diff` runs on main update them, but don't change which mutant is which. So
-    the fresh results of a `diff` run on changed lines only count once a full or incremental run
-    has the mutant: including them would mean matching `diff` runs with each other.
+    nothing continues, except runs of commits that a merge led past. `diff` runs on main update
+    them, but don't change which mutant is which. So the fresh results of a `diff` run on changed
+    lines only count once a full or incremental run has the mutant: including them would mean
+    matching `diff` runs with each other.
   - The status is that of the latest run that tested the mutant. A `reused` result only counts if
     no run tested it, and doesn't set the tested run.
   - On the 14 reports of task 5: a rebuild still takes 3 s, and the database has 18 MB.

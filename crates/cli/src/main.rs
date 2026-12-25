@@ -40,8 +40,8 @@ enum Command {
 
 #[derive(Args)]
 struct RebuildArgs {
-    /// The branch whose full runs are the history. Runs of other branches, such as those of pull
-    /// requests, and runs with `--mode diff` are only compared with it.
+    /// The branch whose full and incremental runs are the history. Runs of other branches, such as
+    /// those of pull requests, and runs with `--mode diff` are only compared with it.
     #[arg(long, value_name = "BRANCH", default_value = "main",
           value_parser = NonEmptyStringValueParser::new())]
     main_branch: String,
@@ -272,9 +272,9 @@ fn run_rebuild(main: &str) -> Result<(), Box<dyn Error>> {
     if summary.in_history == 0 {
         let _ = writeln!(
             io::stderr(),
-            "warning: none of the runs is a full one of the branch {main} without uncommitted \
-             changes, so there is no history to compare them with. If your main branch has another \
-             name, pass it as --main-branch."
+            "warning: none of the runs is a full or incremental one of the branch {main} without \
+             uncommitted changes, so there is no history to compare them with. If your main branch \
+             has another name, pass it as --main-branch."
         );
     }
     if let Some(first) = summary.unreadable.first() {
@@ -331,7 +331,10 @@ fn print_rebuilt(out: &mut impl Write, summary: &Summary) -> io::Result<()> {
     }
     if summary.never_tested > 0 {
         let untested = summary.never_tested;
-        writeln!(out, "  untested: {untested} of them in no stored run")?;
+        writeln!(
+            out,
+            "  untested: {untested} of them, not tested by any stored run"
+        )?;
     }
     if summary.reused > 0 {
         let results = count(summary.reused, "result");

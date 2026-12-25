@@ -35,14 +35,18 @@
 //! and so the commit, that tested it last. A `diff` run only has some of the mutants and an
 //! incremental one repeats old results, so neither the last run nor the last result says that.
 //!
-//! **The tip** is the run in the history that was recorded last among those that no other run in the
-//! history continues. **The chain** is the tip, its base, the base of that and so on.
+//! **The tip** is one of the runs in the history that no other run in the history continues. Those
+//! whose commit is an ancestor of the commit of another one are left out, such as one that the first
+//! parent of a merge leads past. Of the rest, it is the one recorded last. **The chain** is the tip,
+//! its base, the base of that and so on.
 //!
 //! **Which mutants:** those the history has after the tip, which includes those of the files that
 //! later runs of the chain left out.
 //!
 //! **Which runs count:** those of the chain, and the `diff` runs of clean commits on the main branch
-//! whose base is in the chain. Pull requests, other branches and ephemeral runs never count.
+//! whose base is in the chain. A `diff` run doesn't count if its base is only the last run recorded
+//! before it, since no earlier commit with a run is known: it could be of an older commit than that
+//! one. Pull requests, other branches and ephemeral runs never count.
 //!
 //! **Which result wins:** of the results of the runs that count, that of the highest rank, and of
 //! those the one of the latest run.
@@ -71,8 +75,10 @@
 //! - No run has a mutant twice.
 //! - Every mutant that the history has after the tip is in `current_state` once, and no other.
 //! - `tested_run_id` never names a run that reused the result.
-//! - Pull requests, runs of other branches, ephemeral runs and `diff` runs whose base is not in the
-//!   chain change nothing in `current_state`, apart from the row ids.
+//! - The tip is never of a commit that is an ancestor of that of another run in the history that
+//!   nothing continues, as far as the parents are known.
+//! - Pull requests, runs of other branches, ephemeral runs and `diff` runs that don't count change
+//!   nothing in `current_state`, apart from the row ids.
 //! - Runs outside the history don't change which mutants of the history are the same.
 //! - Between a run and its base, a mutant on an unchanged line keeps its history, under the
 //!   conditions that [`mutrends_ingest::matching`] lists.
@@ -131,12 +137,19 @@
 //!   one is of a later commit and reuses their result, `tested_run_id` is `NULL`.
 //! - Runs in the history that the tip doesn't lead back to don't count, nor do the `diff` runs that
 //!   are compared with them. Such are the runs that the first parent of a merge leads past.
+//! - If the repository doesn't have the commits between two runs, such as in a shallow clone, an old
+//!   commit that a merge led past can still become the tip when it runs again, until the next run on
+//!   the main branch. `diff` runs can then stop counting, until the next full or incremental run.
 //! - `diff` runs with the same base count in the order they were recorded, also if one is of an
 //!   older commit. One of a commit that the main branch dropped still counts if its base is in the
 //!   chain.
 //! - A mutant that a `diff` run really ignores keeps its old status until the next full run.
 //! - What [`mutrends_ingest::scope`] takes for fresh by mistake counts as observed, such as a reused
 //!   `NoCoverage` of StrykerJS.
+//! - What it takes for reused by mistake counts as reused, such as all fresh `Killed` and `Survived`
+//!   results of a StrykerJS test runner that leaves out the `duration`. The older observed status
+//!   then stays until a run whose result counts as observed. So it does if a run that isn't stored or
+//!   doesn't count tested the mutant, and later ones reuse its result.
 //!
 //! Which mutant is which:
 //!
@@ -167,12 +180,14 @@ use mutrends_ingest::report::{MutantStatus, Report, ReportError};
 use rusqlite::{Connection, Transaction, params};
 use tempfile::NamedTempFile;
 
-use crate::current::{Kind, Observations, Timeline};
+use crate::current::{Observations, Timeline};
 use crate::history::{History, Placed};
 use crate::lineage::{Cycle, Lineage, Node, lineage};
 
-/// The version of the database. Raise it whenever the schema, the matching or the fingerprints
-/// change, so that readers can ask for a rebuild.
+/// The version of the database. Raise it whenever the same archive gives another one, so
+/// that readers can ask for a rebuild: if the schema, the matching, the fingerprints, the choice of
+/// the bases, the rules of the current state or those for reused results
+/// ([`mutrends_ingest::scope`]) change.
 pub const DB_VERSION: u32 = 4;
 
 // New fingerprints give other mutants: raise `DB_VERSION` along with them.
@@ -270,7 +285,7 @@ pub struct Unreadable {
 
 /// Creates the database at `db` from the runs in `archive`, replacing the one that is there.
 ///
-/// `main` is the branch whose full runs are the history, see the module docs.
+/// `main` is the branch whose full and incremental runs are the history, see the module docs.
 ///
 /// `commits` is the repository of the runs. Without it, or for commits it doesn't have or can't
 /// read, the runs' own records of their parents are used, which skip no commits without a run.
@@ -375,15 +390,9 @@ pub fn rebuild(
     })
 }
 
-/// What the current state takes a run for.
-fn kind(run: &RunMetadata, main: &str) -> Kind {
-    if in_history(run, main) {
-        Kind::History
-    } else if run.mode == Mode::Diff && !run.is_ephemeral() && run.branch.as_deref() == Some(main) {
-        Kind::MainDiff
-    } else {
-        Kind::Other
-    }
+/// Whether this is a `diff` run of a clean commit on the main branch.
+fn is_main_diff(run: &RunMetadata, main: &str) -> bool {
+    run.mode == Mode::Diff && !run.is_ephemeral() && run.branch.as_deref() == Some(main)
 }
 
 /// Whether later runs continue this one. The others are only compared with the history.
@@ -508,13 +517,11 @@ fn fill(
         .iter()
         .map(|run| current::Node {
             commit: &run.commit,
-            kind: kind(run, main),
+            main_diff: is_main_diff(run, main),
         })
         .collect();
-    let timeline = Timeline::new(&nodes, &lineage.base);
-    let tip = timeline.tip();
-    let mut history = History::new(&lineage.base, tip);
-    let mut observations = Observations::new(timeline);
+    let mut history = History::new(&lineage.base, lineage.tip);
+    let mut observations = Observations::new(Timeline::new(&nodes, lineage));
     for &i in &lineage.order {
         let base = lineage.base[i];
         // Only one report at a time is in memory.
@@ -536,7 +543,7 @@ fn fill(
         observations.add(i, &placed);
         writer.write(i, &ids[i], in_history, base, &run.metadata, placed)?;
     }
-    if let Some(tip) = tip {
+    if let Some(tip) = lineage.tip {
         writer.write_current(history.mutants_after(tip), &observations)?;
     }
     Ok(())

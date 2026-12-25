@@ -226,8 +226,9 @@ fn counts_the_mutants_that_no_stored_run_tested() {
     let summary = succeeded(&repo.mutrends("", &["rebuild"]));
 
     assert!(
-        summary
-            .contains("  current:  1 mutant: 1 Pending\n  untested: 1 of them in no stored run\n"),
+        summary.contains(
+            "  current:  1 mutant: 1 Pending\n  untested: 1 of them, not tested by any stored run\n"
+        ),
         "{summary}"
     );
 }

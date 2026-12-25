@@ -22,7 +22,8 @@ CREATE TABLE runs (
   duration_ms INTEGER,
   branch TEXT,
   ephemeral INTEGER NOT NULL,
-  in_history INTEGER NOT NULL,             -- a clean, full run of the main branch
+  in_history INTEGER NOT NULL,             -- a full or incremental run of a clean commit
+                                           -- on the main branch
   engine TEXT NOT NULL,
   engine_version TEXT,
   mode TEXT NOT NULL,                      -- full, diff or incremental
@@ -75,11 +76,12 @@ CREATE TABLE skipped_files (
 -- What is known about each mutant of the main branch after its last run.
 CREATE TABLE current_state (
   mutant_id INTEGER PRIMARY KEY REFERENCES mutants,
-  reported_run_id INTEGER NOT NULL,        -- the last run in_history that has it: its result has the
-                                           -- file and the location
+  reported_run_id INTEGER NOT NULL,        -- the last run that has it, of those the state is made of
+                                           -- (the chain, see lib.rs): its result has the file and
+                                           -- the location
   status TEXT NOT NULL,
-  tested_run_id INTEGER,                   -- the run the status is from, or NULL if no stored run
-                                           -- tested it
+  tested_run_id INTEGER,                   -- the run the status is from, or NULL if none of the
+                                           -- runs that count observed it (see lib.rs)
   FOREIGN KEY (reported_run_id, mutant_id) REFERENCES results (run_id, mutant_id),
   FOREIGN KEY (tested_run_id, mutant_id) REFERENCES results (run_id, mutant_id)
 ) STRICT;

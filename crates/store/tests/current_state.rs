@@ -110,6 +110,46 @@ fn a_diff_run_that_is_ingested_late_does_not_override_a_later_run() {
 }
 
 #[test]
+fn a_diff_run_of_a_commit_before_all_others_does_not_override_them() {
+    let source = source();
+    let history = History::new();
+    history.add(run("5", "4"), &[file("a.js", &source)]);
+    // No earlier commit has a run, so it is compared with the one of commit 5.
+    let diff = file("a.js", &source).status(A, "Killed");
+    history.add(run("3", "2").diff(), &[diff]);
+
+    let db = history.rebuild();
+
+    assert_eq!(
+        current(&db),
+        [holds(2, "Survived", Some(0)), holds(3, "Survived", Some(0))]
+    );
+}
+
+#[test]
+fn a_run_of_a_commit_that_a_merge_leads_past_does_not_replace_the_state() {
+    let before = function("f", &[A]);
+    let merged = source();
+    let history = History::new();
+    history.add(run("1", ""), &[file("a.js", &before)]);
+    // The first parent of the merge leads past commit 2, whose run ends later.
+    let killed = file("a.js", &merged).status(A, "Killed");
+    history.add(run("m", "1 2"), &[killed]);
+    history.add(run("2", "1"), &[file("a.js", &before)]);
+
+    let expected = [holds(2, "Killed", Some(1)), holds(3, "Survived", Some(1))];
+    assert_eq!(current(&history.rebuild()), expected);
+
+    // Also if it runs again after the merge is continued.
+    let killed = file("a.js", &merged).status(A, "Killed");
+    history.add(run("3", "m"), &[killed]);
+    history.add(run("2", "1"), &[file("a.js", &before)]);
+
+    let expected = [holds(2, "Killed", Some(3)), holds(3, "Survived", Some(3))];
+    assert_eq!(current(&history.rebuild()), expected);
+}
+
+#[test]
 fn runs_of_the_same_commit_count_in_the_order_they_were_recorded() {
     let source = function("f", &[A]);
     let full = || (run("1", ""), "Survived");

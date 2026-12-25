@@ -7,22 +7,15 @@ use std::collections::HashMap;
 use mutrends_ingest::report::MutantStatus;
 
 use crate::history::Placed;
+use crate::lineage::Lineage;
 
 /// What a run says about its place in time.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Node<'a> {
     pub commit: &'a str,
-    pub kind: Kind,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Kind {
-    /// Part of the history, see [`crate::lineage`].
-    History,
-    /// A `diff` run of a clean commit on the main branch.
-    MainDiff,
-    /// A pull request, another branch or an ephemeral run.
-    Other,
+    /// Whether this is a `diff` run of a clean commit on the main branch. The other runs only count
+    /// if they are in the chain.
+    pub main_diff: bool,
 }
 
 /// When a run tested, as far as the current state goes. Later is greater.
@@ -46,30 +39,16 @@ struct Counted {
 /// report is read.
 #[derive(Debug)]
 pub(crate) struct Timeline {
-    tip: Option<usize>,
     /// For each run, `None` if it doesn't count.
     runs: Vec<Option<Counted>>,
 }
 
 impl Timeline {
-    /// The timeline of `runs`, which are in the order they were recorded in. `base` is that of
-    /// [`crate::lineage`].
-    pub(crate) fn new(runs: &[Node], base: &[Option<usize>]) -> Self {
-        let in_history = |run: usize| runs[run].kind == Kind::History;
-        let mut continued = vec![false; runs.len()];
-        for (run, base) in base.iter().enumerate() {
-            if let Some(base) = *base
-                && in_history(run)
-            {
-                continued[base] = true;
-            }
-        }
-        let tip = (0..runs.len())
-            .rev()
-            .find(|&run| in_history(run) && !continued[run]);
-
+    /// The timeline of `runs`, which are in the order they were recorded in.
+    pub(crate) fn new(runs: &[Node], lineage: &Lineage) -> Self {
+        let base = &lineage.base;
         // The tip, its base, the base of that and so on, the earliest first.
-        let mut chain: Vec<usize> = std::iter::successors(tip, |&run| base[run]).collect();
+        let mut chain: Vec<usize> = std::iter::successors(lineage.tip, |&run| base[run]).collect();
         chain.reverse();
         // The runs of a commit follow each other in the chain.
         let mut commits = HashMap::new();
@@ -86,7 +65,9 @@ impl Timeline {
             });
         }
         for (run, node) in runs.iter().enumerate() {
-            if node.kind != Kind::MainDiff {
+            // After a guessed base, the run could be of an earlier commit than that and override
+            // newer results.
+            if !node.main_diff || lineage.guessed[run] {
                 continue;
             }
             // A base is in the history, so if it counts, it is in the chain.
@@ -103,12 +84,7 @@ impl Timeline {
                 diff: true,
             });
         }
-        Self { tip, runs: counted }
-    }
-
-    /// The run in the history that the current state is the one after.
-    pub(crate) fn tip(&self) -> Option<usize> {
-        self.tip
+        Self { runs: counted }
     }
 }
 
@@ -209,25 +185,30 @@ mod tests {
 
     use super::*;
 
-    fn history(commit: &str) -> Node<'_> {
+    /// A run that is in the history, or doesn't count.
+    fn other(commit: &str) -> Node<'_> {
         Node {
             commit,
-            kind: Kind::History,
+            main_diff: false,
         }
     }
 
     fn diff(commit: &str) -> Node<'_> {
         Node {
             commit,
-            kind: Kind::MainDiff,
+            main_diff: true,
         }
     }
 
-    fn other(commit: &str) -> Node<'_> {
-        Node {
-            commit,
-            kind: Kind::Other,
-        }
+    /// The timeline of `runs` with these bases, none of them guessed.
+    fn timeline(runs: &[Node], base: &[Option<usize>], tip: Option<usize>) -> Timeline {
+        let lineage = Lineage {
+            base: base.to_vec(),
+            guessed: vec![false; runs.len()],
+            tip,
+            order: Vec::new(),
+        };
+        Timeline::new(runs, &lineage)
     }
 
     /// The runs that count, the earliest first.
@@ -243,64 +224,53 @@ mod tests {
     }
 
     #[test]
-    fn the_tip_is_the_run_that_no_run_in_the_history_continues() {
-        let runs = [history("a"), history("c"), history("b")];
+    fn only_the_runs_that_the_tip_leads_back_to_count() {
+        let runs = [other("a"), other("c"), other("b"), other("d")];
 
-        let timeline = Timeline::new(&runs, &[None, Some(2), Some(0)]);
+        let timeline = timeline(&runs, &[None, Some(2), Some(0), Some(0)], Some(1));
 
-        assert_eq!(timeline.tip(), Some(1));
         assert_eq!(counted(&timeline), [0, 2, 1]);
-
-        // A run outside the history doesn't continue it.
-        let runs = [history("a"), diff("b"), other("b")];
-        let timeline = Timeline::new(&runs, &[None, Some(0), Some(0)]);
-        assert_eq!(timeline.tip(), Some(0));
-    }
-
-    #[test]
-    fn of_several_tips_the_one_recorded_last_counts() {
-        let runs = [history("a"), history("b"), history("c")];
-
-        let timeline = Timeline::new(&runs, &[None, Some(0), Some(0)]);
-
-        assert_eq!(timeline.tip(), Some(2));
-        assert_eq!(counted(&timeline), [0, 2]);
     }
 
     #[test]
     fn without_a_run_in_the_history_none_counts() {
-        let runs = [diff("a"), other("b")];
+        let timeline = timeline(&[diff("a"), other("b")], &[None, None], None);
 
-        let timeline = Timeline::new(&runs, &[None, None]);
-
-        assert_eq!(timeline.tip(), None);
         assert_eq!(counted(&timeline), [0; 0]);
     }
 
     #[test]
     fn only_diff_runs_of_the_main_branch_count_beside_the_chain() {
-        let runs = [history("a"), diff("b"), other("b"), diff("c"), history("d")];
+        let runs = [other("a"), diff("b"), other("b"), diff("c"), other("d")];
         // The second `diff` run is compared with a run that is not in the chain.
         let base = [None, Some(0), Some(0), None, Some(0)];
 
-        let timeline = Timeline::new(&runs, &base);
+        let timeline = timeline(&runs, &base, Some(4));
 
         assert_eq!(counted(&timeline), [0, 1, 4]);
     }
 
     #[test]
+    fn a_diff_run_with_a_guessed_base_does_not_count() {
+        let runs = [other("b"), diff("a"), other("d"), diff("e")];
+        let lineage = Lineage {
+            base: vec![None, Some(0), Some(0), Some(2)],
+            // A run of the chain counts anyway.
+            guessed: vec![false, true, true, false],
+            tip: Some(2),
+            order: Vec::new(),
+        };
+
+        assert_eq!(counted(&Timeline::new(&runs, &lineage)), [0, 2, 3]);
+    }
+
+    #[test]
     fn a_diff_run_follows_the_runs_of_its_base_commit_and_precedes_the_next_one() {
         // All recorded after the full runs.
-        let runs = [
-            history("a"),
-            history("c"),
-            diff("b"),
-            diff("a"),
-            history("a"),
-        ];
+        let runs = [other("a"), other("c"), diff("b"), diff("a"), other("a")];
         let base = [None, Some(4), Some(4), Some(4), Some(0)];
 
-        let timeline = Timeline::new(&runs, &base);
+        let timeline = timeline(&runs, &base, Some(1));
 
         // The `diff` run of `a` itself counts in the order it was recorded in, that of `b` after all
         // runs of `a`.
@@ -309,8 +279,8 @@ mod tests {
 
     /// What holds for a mutant with these results of the runs `a`, a `diff` run of `b` and `c`.
     fn holds(results: &[(usize, MutantStatus, bool)]) -> Option<(MutantStatus, Option<usize>)> {
-        let runs = [history("a"), diff("b"), history("c")];
-        let timeline = Timeline::new(&runs, &[None, Some(0), Some(0)]);
+        let runs = [other("a"), diff("b"), other("c")];
+        let timeline = timeline(&runs, &[None, Some(0), Some(0)], Some(2));
         let mut observations = Observations::new(timeline);
         for &(run, status, reused) in results {
             observations.observe(run, 3, status, reused);

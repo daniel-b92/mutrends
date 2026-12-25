@@ -6,7 +6,7 @@
 //! the module docs of the crate for the rules.
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 
 /// What a run says about its place in the history.
 #[derive(Debug, Clone, Copy)]
@@ -23,6 +23,12 @@ pub(crate) struct Node<'a> {
 pub(crate) struct Lineage {
     /// The base of each run.
     pub base: Vec<Option<usize>>,
+    /// Whether the base of each run is only the one recorded last, since no earlier commit with a
+    /// run is known. Then nothing says which of the two commits is the later one.
+    pub guessed: Vec<bool>,
+    /// The run in the history that has its latest state: of those that no other run in the history
+    /// continues and whose commit isn't an ancestor of that of another one, the one recorded last.
+    pub tip: Option<usize>,
     /// All runs, each after its base, and otherwise in the order they were recorded in.
     pub order: Vec<usize>,
 }
@@ -77,18 +83,26 @@ pub(crate) fn lineage(
     // Without an earlier commit that has a run, the one recorded last has to do. If runs were
     // recorded out of order, it can continue this one, and then the one before it is next.
     let mut recorded = Vec::new();
+    let mut guessed = vec![false; runs.len()];
     for (i, run) in runs.iter().enumerate() {
         if base[i].is_none() {
             let mut candidates = recorded.iter().rev().copied();
             base[i] = candidates.find(|&candidate| !continues(&base, candidate, i));
+            guessed[i] = base[i].is_some();
         }
         if run.in_history {
             recorded.push(i);
         }
     }
 
+    let tip = history.tip(runs, &base);
     let order = order(&base);
-    Ok(Lineage { base, order })
+    Ok(Lineage {
+        base,
+        guessed,
+        tip,
+        order,
+    })
 }
 
 /// The first cycle in `base`, if there is one.
@@ -208,6 +222,46 @@ impl<F: FnMut(&str) -> Option<Vec<String>>> Commits<'_, F> {
             Some(&run) => Some(Some(run)),
             None => self.nearest.get(commit).copied(),
         }
+    }
+
+    /// See [`Lineage::tip`]. `base` is that of each of the `runs`.
+    fn tip(&mut self, runs: &[Node], base: &[Option<usize>]) -> Option<usize> {
+        let mut continued = vec![false; runs.len()];
+        for (run, base) in runs.iter().zip(base) {
+            if let Some(base) = *base
+                && run.in_history
+            {
+                continued[base] = true;
+            }
+        }
+        // The last one first. Each is of another commit, since the runs of one continue each other.
+        let candidates: Vec<usize> = (0..runs.len())
+            .rev()
+            .filter(|&run| runs[run].in_history && !continued[run])
+            .collect();
+
+        // A merge continues its first parent, so nothing may continue a run of its other parents,
+        // although their commits are older. Going back from all candidates at once finds those. It
+        // ends as soon as only one is left, since it can lead through the whole repository.
+        let commits = candidates.iter().map(|&run| runs[run].commit);
+        let mut left: HashSet<&str> = commits.clone().collect();
+        let mut queue: VecDeque<String> = commits.map(str::to_string).collect();
+        let mut seen = HashSet::new();
+        while left.len() > 1
+            && let Some(commit) = queue.pop_front()
+        {
+            for parent in self.parents(&commit).unwrap_or_default() {
+                // The candidates are in the queue from the start.
+                if seen.insert(parent.clone()) && !left.remove(parent.as_str()) {
+                    queue.push_back(parent);
+                }
+            }
+        }
+        let latest = candidates
+            .iter()
+            .find(|&&run| left.contains(runs[run].commit));
+        // Only a cycle in damaged metadata leaves none.
+        latest.or(candidates.first()).copied()
     }
 }
 
@@ -435,6 +489,72 @@ mod tests {
         assert_eq!(error, Cycle(vec![0, 1]));
         let error = try_with(&[on_main("a", "a")], &[]).unwrap_err();
         assert_eq!(error, Cycle(vec![0]));
+    }
+
+    #[test]
+    fn a_base_that_no_parent_leads_to_is_guessed() {
+        let runs = [
+            on_main("c", "b"),
+            other("a", ""),
+            on_main("b", "a"),
+            other("d", "c"),
+            other("x", "?"),
+        ];
+
+        let found = with(&runs, &[]);
+
+        assert_eq!(found.base, [Some(2), Some(0), None, Some(0), Some(2)]);
+        assert_eq!(found.guessed, [false, true, false, false, true]);
+    }
+
+    #[test]
+    fn the_tip_is_the_run_that_no_run_in_the_history_continues() {
+        let runs = [on_main("a", ""), on_main("c", "b"), on_main("b", "a")];
+        assert_eq!(with(&runs, &[]).tip, Some(1));
+
+        // A run outside the history doesn't continue it.
+        let runs = [on_main("a", ""), other("b", "a")];
+        assert_eq!(with(&runs, &[]).tip, Some(0));
+        assert_eq!(with(&[other("a", "")], &[]).tip, None);
+    }
+
+    #[test]
+    fn of_several_tips_the_one_recorded_last_counts() {
+        let runs = [on_main("a", ""), on_main("b", "a"), on_main("c", "a")];
+
+        assert_eq!(with(&runs, &[]).tip, Some(2));
+    }
+
+    #[test]
+    fn a_commit_that_a_merge_leads_past_is_never_the_tip() {
+        // `m` merges `x`, but continues `a` through the local commit `s`.
+        let repository = [("s", "a"), ("m", "s y"), ("y", "x")];
+        let runs = [on_main("a", ""), on_main("m", "s y"), on_main("x", "a")];
+
+        let found = with(&runs, &repository);
+        assert_eq!(found.base, [None, Some(0), Some(0)]);
+        assert_eq!(found.tip, Some(1));
+
+        // Also if it runs again once `m` is continued.
+        let runs = [
+            on_main("a", ""),
+            on_main("x", "a"),
+            on_main("m", "s y"),
+            on_main("n", "m"),
+            on_main("x", "a"),
+        ];
+        assert_eq!(with(&runs, &repository).tip, Some(3));
+    }
+
+    #[test]
+    fn a_cycle_in_recorded_parents_leaves_a_tip() {
+        // Each of `x` and `y` is an ancestor of the other, but both continue `a`.
+        let runs = [on_main("a", ""), on_main("x", "a y"), on_main("y", "a x")];
+
+        let found = with(&runs, &[]);
+
+        assert_eq!(found.base, [None, Some(0), Some(0)]);
+        assert_eq!(found.tip, Some(2));
     }
 
     #[test]

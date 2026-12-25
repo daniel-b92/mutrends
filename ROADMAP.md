@@ -479,22 +479,18 @@ a small mapping layer – the ingest core is untouched.
       the editor extension, depend on it
 
 **Distribution** (install without a Rust toolchain)
+
+GitHub Releases are the only channel at first, to keep the maintenance small. Others can follow from
+the same binaries (see "Later / optional").
 - [ ] Release binaries for Linux, macOS and Windows on GitHub when a tag is pushed – *needs CI on
       all three (task 14)*
+  - Use `dist`, which generates the release workflow and install scripts (check first how actively
+    it is maintained). Otherwise an own build matrix.
   - Linux: link statically with musl, so that they also run on Alpine and older distributions.
-  - Either `dist` (check first how actively it is maintained) or an own build matrix. The npm
-    installer of `dist` downloads the binary after the install, so it doesn't fit the npm package
-    below: that needs its own build step either way.
-  - `actions/upload-artifact` drops the executable bit by default. Pass the binaries between jobs
-    in a tar archive, and check the bit in every finished package (also npm and VS Code).
-- [ ] npm package from the same binaries (`npx mutrends`), since users of StrykerJS have Node
-      already: a small main package with one package per platform as `optionalDependencies`, so
-      that it needs no postinstall script
-  - Without optional dependencies (`npm ci --omit=optional`), there is no binary: the main package
-    has to say so in a clear error.
+  - Pack the Linux and macOS binaries as tar archives and check that they are still executable
+    after the download: `actions/upload-artifact` drops the executable bit by default.
 
-The release binaries depend on nothing else in this phase. The npm package can wait until there
-are commands to query the history.
+This depends on nothing else in this phase.
 
 **Avoid:** per-author metrics. Per-module and per-PR are the useful levels.
 
@@ -508,26 +504,26 @@ Rust toolchain.
 
 **Surfaces**
 - [ ] GitHub Action: engine run → `mutrends ingest` → push to `mutation-history` branch
+  - It installs the CLI from the GitHub release, so that CI needs no install step of its own.
 - [ ] PR comment: new survivors, test regressions, old debt
 - [ ] Editor integration: check the **Mutation Server Protocol (MSP)** used by
       Stryker's VS Code plugin before building an own protocol
-- [ ] VS Code extension with the CLI bundled – *needs the release binaries and `--json` (phase 3)*
-  - One package per platform (`vsce package --target …`), each with its release binary. Package
-    on Linux or macOS: on Windows, the binary can lose its executable bit.
-  - Alpine has its own targets (`alpine-x64`, `alpine-arm64`), and VS Code doesn't install the
-    Linux packages there. The static musl binaries fit both.
+- [ ] VS Code extension that uses the installed CLI – *needs the release binaries and `--json`
+      (phase 3)*
+  - One package for all platforms, without the CLI. It looks for `mutrends` in a setting, then on
+    the `PATH`. If there is none, it says so and links to the installation.
+  - The setting has `"scope": "machine"`, so that a cloned repository can't choose which program
+    runs.
   - Only call the CLI with `--json`, never read `history.db`: its schema changes with `DB_VERSION`.
-  - Run where the repository is (`"extensionKind": ["workspace"]`), for SSH, WSL and containers.
-  - A setting for another binary, with `"scope": "machine"`, so that a cloned repository can't
-    choose which program runs.
-  - The bundled CLI and one installed in the project can have different versions but share one
-    `history.db`: use the newer of the two, or they keep replacing each other's database. The CLI
-    reports a database or an archive of another version in its `--json` output. For an older
+  - Check that the CLI is recent enough for the extension, and ask for an update if not.
+  - The CLI reports a database or an archive of another version in its `--json` output. For an older
     database, offer a `rebuild`; for a newer database or archive, offer an update of the CLI.
   - A `rebuild` needs the name of the main branch, or the history is empty where it isn't `main`.
     Today it is only an argument (`--main-branch`): store it, in a project setting or in the
     database.
-  - Publish to the Marketplace and to Open VSX.
+  - Run where the repository is (`"extensionKind": ["workspace"]`), for SSH, WSL and containers. The
+    CLI has to be installed there.
+  - Publish to the Marketplace only at first.
 - [ ] Show trends and survivor age inline
 
 **Revert mutants** (small own engine)
@@ -547,9 +543,20 @@ Rust toolchain.
   to run likely survivors first
 - Adaptive operator selection: suggest skipping mutation kinds that are always killed
 - Hosted HTML report with history views (reuse mutation-testing-elements web components)
-- More ways to install from the release binaries: PyPI wheel (for users of irradiate), Homebrew,
-  Scoop, winget. `cargo binstall mutrends` also needs the crates on crates.io, and for that, their
-  dependencies on each other need a version, not only a `path`.
+- More ways to install, once users ask for them:
+  - npm package (`npx mutrends`), probably the first one, since users of StrykerJS have Node already
+    and could pin the version in `package.json`. A small main package with one package per platform
+    as `optionalDependencies` needs no postinstall script, but its own build step: the npm installer
+    of `dist` downloads the binary after the install. Without optional dependencies
+    (`npm ci --omit=optional`), there is no binary, which needs a clear error.
+  - VS Code extension with the CLI bundled, if installing it separately puts users off. It needs one
+    package per platform, also for Alpine (`alpine-x64`, `alpine-arm64`), packaged on Linux or macOS
+    to keep the binary executable. If another CLI is installed too, use the newer one, or they keep
+    replacing each other's `history.db`.
+  - Open VSX, for the editors based on VS Code that can't use the Marketplace
+  - PyPI wheel (for users of irradiate), Homebrew, Scoop, winget
+  - `cargo binstall mutrends`: also needs the crates on crates.io, and for that, their dependencies
+    on each other need a version, not only a `path`.
 
 ---
 

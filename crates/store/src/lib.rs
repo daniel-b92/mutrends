@@ -29,6 +29,49 @@
 //! with the same source. That finds them again after a revert, also those on changed lines. The rest
 //! are new.
 //!
+//! # Current state
+//!
+//! `current_state` says what holds now for each mutant of the main branch: its status, and the run,
+//! and so the commit, that tested it last. A `diff` run only has some of the mutants and an
+//! incremental one repeats old results, so neither the last run nor the last result says that.
+//!
+//! **The tip** is one of the runs in the history that no other run in the history continues. Those
+//! whose commit is an ancestor of the commit of another one are left out, such as one that the first
+//! parent of a merge leads past. Of the rest, it is the one recorded last. A run doesn't count as
+//! continuing its base if that is only the last run recorded before it, since no earlier commit with
+//! a run is known: the base could be of a later commit. **The chain** is the tip, its base, the base
+//! of that and so on.
+//!
+//! **Which mutants:** those the history has after the tip, which includes those of the files that
+//! later runs of the chain left out.
+//!
+//! **Which runs count:** those of the chain, and the `diff` runs of clean commits on the main branch
+//! whose base is in the chain. A `diff` run doesn't count if its base is only the last run recorded
+//! before it, since no earlier commit with a run is known: it could be of an older commit than that
+//! one. Pull requests, other branches and ephemeral runs never count.
+//!
+//! **Which result wins:** of the results of the runs that count, that of the highest rank, and of
+//! those the one of the latest run.
+//!
+//! | Rank | Results | Sets when it was tested |
+//! |---|---|---|
+//! | observed | all that are not below, also `NoCoverage`, `CompileError` and `Ignored` | yes |
+//! | reused | those marked as `reused` | no |
+//! | untested | `Pending` | no |
+//!
+//! So an observed result wins over any later reused one. Without an observed one, the status is
+//! known and `tested_run_id` is `NULL`. `Ignored` in a `diff` run never counts, since Stryker.NET
+//! reports every mutant outside its `--since` diff like that.
+//!
+//! **Which run is later** doesn't depend on the order of processing, since a `diff` run can be
+//! ingested late. A run counts at the place of its commit in the chain, where each run comes after
+//! its base. The one exception: if the base is only the last run recorded before it, it can be of a
+//! later commit, such as a merge of this one. So a run always comes before the runs of the chain
+//! whose commits contain its own, as far as the parents are known. A `diff` run counts at the place
+//! of the latest commit of the chain that is its own or an ancestor of it: after all runs of that
+//! commit if its own is another one. After a merge, that commit can be a later one than its base,
+//! whichever parent leads to it. Runs at the same place count in the order they were recorded.
+//!
 //! # Guarantees
 //!
 //! - The same archive, repository and main branch give the same rows.
@@ -36,17 +79,26 @@
 //!   [`mutrends_ingest::scope`] can tell.
 //! - Every mutant of every report is in `results`, or counted in `skipped_files`.
 //! - No run has a mutant twice.
+//! - Every mutant that the history has after the tip is in `current_state` once, and no other.
+//! - `tested_run_id` never names a run that reused the result.
+//! - The tip is never of a commit that is an ancestor of that of another run in the history that
+//!   nothing continues in that sense, as far as the parents are known.
+//! - Pull requests, runs of other branches, ephemeral runs and `diff` runs that don't count change
+//!   nothing in `current_state`, apart from the row ids.
 //! - Runs outside the history don't change which mutants of the history are the same.
 //! - Between a run and its base, a mutant on an unchanged line keeps its history, under the
 //!   conditions that [`mutrends_ingest::matching`] lists.
 //! - A rebuild that fails or is interrupted leaves the old database as it was. The one exception:
 //!   if SQLite left files next to it, such as after a crash of a tool that wrote to it, they are
 //!   moved away together with it, since they would damage the new one. If the rebuild then fails and
-//!   can't move the old database back, it is in a directory `.tmp-*` next to where it was, with
+//!   can't move the old database back, it is in a directory `.tmp-rebuild-*` next to where it was, with
 //!   those files, and the error names the directory and any file that is not in it. It is also
 //!   there if the rebuild is killed at that moment, but then nothing names it, and some of those
 //!   files can still be where they were. The next rebuild deletes them there, so move them to the
 //!   old database first to keep it.
+//! - The temporary file of a rebuild that was killed is deleted by the first rebuild that starts to
+//!   write a day or more later, if the system lets it. Until then, it could be one that is still
+//!   being written.
 //!
 //! A run that is damaged or can't be read stops the rebuild: a history with a silent gap would be
 //! worse. So do runs whose commits are their own ancestors, according to their parents. A single
@@ -86,6 +138,47 @@
 //!   [`mutrends_ingest::scope`] apply.
 //! - Ingesting a run doesn't update the database. Rebuild it again.
 //!
+//! The current state:
+//!
+//! - Mutants of deleted files, and of lines that only a `diff` run saw change, stay: nothing retires
+//!   them yet. So do those of a file that has none anymore, if the engine then leaves it out of its
+//!   report, as StrykerJS does.
+//! - A file that a full or incremental run reports but the rebuild skips (`skipped_files`) counts as
+//!   left out of the report. Its mutants and their statuses stay those of the earlier runs, until
+//!   such a run has the file again and it isn't skipped.
+//! - Mutants that only a `diff` run has are missing until the next full or incremental run. If that
+//!   one is of a later commit and reuses their result, `tested_run_id` is `NULL`.
+//! - Runs in the history that the tip doesn't lead back to don't count, nor do the `diff` runs that
+//!   are compared with them. Such are the runs that the first parent of a merge leads past.
+//! - If the repository doesn't have the commits between two runs, such as in a shallow clone, an old
+//!   commit that a merge led past can still become the tip when it runs again, until the next run on
+//!   the main branch. `diff` runs can then stop counting, until the next full or incremental run.
+//!   One of a merge can also count as older than a run whose commit it contains.
+//!   If later runs continue the old commit, its results still count as later than those of the merge.
+//! - If the main branch drops a commit (a force push) and a full or incremental run of it is
+//!   recorded after those of the new commits, that run is the tip: nothing says which of the two the
+//!   branch still has. The state is then that of the dropped commit, until the next full or
+//!   incremental run on the main branch.
+//! - A full or incremental run that tested the merge of a pull request from `main` into another
+//!   branch, and counts as a run on `main` (see above), can become the tip, since the merge contains
+//!   the newest commit of `main`. The state is then that of the merge, until a full or incremental
+//!   run of a newer commit on `main`. Another run of the same commit doesn't end it. Ingest the runs
+//!   of such pull requests with another `--branch`.
+//! - A `diff` run of a merge whose first parent leads past newer runs of `main` (`git pull`) is
+//!   compared with an older run. The mutants that the newer runs added count as new in it, so the
+//!   state misses its results for them: they keep the older status, also if later runs reuse the
+//!   new one.
+//! - `diff` runs at the same place count in the order they were recorded, also if one is of an older
+//!   commit. One of a commit that the main branch dropped still counts if its base is in the chain.
+//! - A mutant that a `diff` run really ignores keeps its old status until the next full or
+//!   incremental run that has a fresh result for it.
+//! - What [`mutrends_ingest::scope`] takes for fresh by mistake counts as observed, such as a reused
+//!   `NoCoverage` of StrykerJS.
+//! - What it takes for reused by mistake counts as reused, such as all fresh `Killed` and `Survived`
+//!   results of a StrykerJS test runner that leaves out the `duration`. The older observed status
+//!   then stays until a run whose result counts as observed. So it does if a run that isn't stored or
+//!   doesn't count tested the mutant, and later ones reuse its result.
+//!
 //! Which mutant is which:
 //!
 //! - The limitations of [`mutrends_ingest::matching`] apply. Any change to a line loses the history
@@ -93,13 +186,15 @@
 //!   passes its history on, and a renamed file or code that moves to another file loses it.
 //! - In a `diff` run, a mutant that isn't on an unchanged line is never taken for one that the base
 //!   has. If a revert moves a line back to where it was, its mutant can count as new there, although
-//!   a full run would find it by the source. This only affects the results of that run.
+//!   a full run would find it by the source. The current state then misses its result: the mutant
+//!   keeps the older status, also if later runs reuse the new one.
 //! - If a revert brings back the exact source of a file, the mutants that the base doesn't have are
 //!   those of the last processed run in the history with that source. If the file had it more than
 //!   once, identical mutants can get each other's history. Matches with the base come first, so if
 //!   the base has only some of several identical mutants, one can get the history of another, which
 //!   then counts as new.
 
+mod current;
 mod history;
 mod lineage;
 
@@ -107,6 +202,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use mutrends_archive::{Archive, ArchiveError, Mode, Origin, RunId, RunMetadata, shown, shown_in};
 use mutrends_ingest::git::Commits;
@@ -114,12 +210,15 @@ use mutrends_ingest::report::{MutantStatus, Report, ReportError};
 use rusqlite::{Connection, Transaction, params};
 use tempfile::NamedTempFile;
 
+use crate::current::{Observations, Timeline};
 use crate::history::{History, Placed};
 use crate::lineage::{Cycle, Lineage, Node, lineage};
 
-/// The version of the database. Raise it whenever the schema, the matching or the fingerprints
-/// change, so that readers can ask for a rebuild.
-pub const DB_VERSION: u32 = 3;
+/// The version of the database. Raise it whenever the same archive gives another one, so
+/// that readers can ask for a rebuild: if the schema, the matching, the fingerprints, the choice of
+/// the bases, the rules of the current state or those for reused results
+/// ([`mutrends_ingest::scope`]) change.
+pub const DB_VERSION: u32 = 4;
 
 // New fingerprints give other mutants: raise `DB_VERSION` along with them.
 const _: () = assert!(mutrends_ingest::fingerprint::VERSION == 1);
@@ -177,10 +276,15 @@ pub struct Summary {
     pub results: usize,
     /// How many of the results were reused.
     pub reused: usize,
+    /// How many mutants of the current state have each status, see the module docs.
+    pub current: BTreeMap<MutantStatus, usize>,
+    /// How many of those were tested by none of the runs that count, see the module docs. A run that
+    /// doesn't count, such as one of a pull request, may have tested them.
+    pub never_tested: usize,
     /// The files that runs have but the database doesn't, by path.
     pub skipped: Vec<Skipped>,
     /// The commits whose parents were needed but that the repository can't read, by id. The
-    /// histories can be less precise there.
+    /// histories and the current state can be less precise there.
     pub unreadable: Vec<Unreadable>,
     /// The directory with what is left of the old database, if it could not be deleted.
     pub leftover: Option<PathBuf>,
@@ -212,7 +316,7 @@ pub struct Unreadable {
 
 /// Creates the database at `db` from the runs in `archive`, replacing the one that is there.
 ///
-/// `main` is the branch whose full runs are the history, see the module docs.
+/// `main` is the branch whose full and incremental runs are the history, see the module docs.
 ///
 /// `commits` is the repository of the runs. Without it, or for commits it doesn't have or can't
 /// read, the runs' own records of their parents are used, which skip no commits without a run.
@@ -241,6 +345,7 @@ pub fn rebuild(
             commit: &run.commit,
             parents: &run.parents,
             in_history: in_history(run, main),
+            main_diff: is_main_diff(run, main),
         })
         .collect();
     // By commit, since the lineage can ask for one twice.
@@ -271,6 +376,7 @@ pub fn rebuild(
     };
     archive.keep_out_of_git()?;
     fs::create_dir_all(dir).map_err(io)?;
+    delete_stale(dir);
     let temp = temp_file(dir).map_err(io)?;
 
     let mut connection = Connection::open(temp.path()).map_err(database)?;
@@ -315,6 +421,11 @@ pub fn rebuild(
         leftover,
         ..summary
     })
+}
+
+/// Whether this is a `diff` run of a clean commit on the main branch.
+fn is_main_diff(run: &RunMetadata, main: &str) -> bool {
+    run.mode == Mode::Diff && !run.is_ephemeral() && run.branch.as_deref() == Some(main)
 }
 
 /// Whether later runs continue this one. The others are only compared with the history.
@@ -425,7 +536,7 @@ fn side_files(db: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(left)
 }
 
-/// Places every run of the archive in the history and writes it.
+/// Places every run of the archive in the history and writes it, and then the current state.
 fn fill(
     writer: &mut Writer,
     archive: &Archive,
@@ -435,7 +546,15 @@ fn fill(
     runs: &[RunMetadata],
     lineage: &Lineage,
 ) -> Result<(), FillError> {
-    let mut history = History::new(&lineage.base);
+    let nodes: Vec<current::Node> = runs
+        .iter()
+        .map(|run| current::Node {
+            commit: &run.commit,
+            main_diff: is_main_diff(run, main),
+        })
+        .collect();
+    let mut history = History::new(&lineage.base, lineage.tip);
+    let mut observations = Observations::new(Timeline::new(&nodes, lineage));
     for &i in &lineage.order {
         let base = lineage.base[i];
         // Only one report at a time is in memory.
@@ -454,7 +573,11 @@ fn fill(
         };
         let in_history = in_history(&run.metadata, main);
         let placed = history.add(i, in_history, base, &run.metadata, report, changes.as_ref());
+        observations.add(i, &placed);
         writer.write(i, &ids[i], in_history, base, &run.metadata, placed)?;
+    }
+    if let Some(tip) = lineage.tip {
+        writer.write_current(history.mutants_after(tip), &observations)?;
     }
     Ok(())
 }
@@ -611,6 +734,33 @@ impl<'a> Writer<'a> {
         Ok(())
     }
 
+    /// Writes what holds for each of `mutants`, which come with the run that reported them last.
+    /// Their results must have been written.
+    fn write_current(
+        &mut self,
+        mutants: impl Iterator<Item = (usize, usize)>,
+        observations: &Observations,
+    ) -> rusqlite::Result<()> {
+        let mut insert = self.transaction.prepare_cached(
+            "INSERT INTO current_state (mutant_id, reported_run_id, status, tested_run_id)
+             VALUES (?1, ?2, ?3, ?4)",
+        )?;
+        for (mutant, reported) in mutants {
+            let holds = observations
+                .get(mutant)
+                .expect("the run that reported it counts");
+            insert.execute(params![
+                row(mutant),
+                row(reported),
+                status_name(holds.status),
+                holds.tested.map(row),
+            ])?;
+            *self.summary.current.entry(holds.status).or_default() += 1;
+            self.summary.never_tested += usize::from(holds.tested.is_none());
+        }
+        Ok(())
+    }
+
     /// The row of the run's commit, which is added with its parents if it is new.
     fn commit(&mut self, metadata: &RunMetadata) -> rusqlite::Result<i64> {
         if let Some(&id) = self.commits.get(&metadata.commit) {
@@ -683,12 +833,50 @@ fn status_name(status: MutantStatus) -> &'static str {
     }
 }
 
+/// How the names of the temporary databases start. The archive has other temporary files, and the
+/// database can be in a directory with files of other programs.
+const TEMP_PREFIX: &str = ".tmp-rebuild-";
+
+/// Deletes the temporary databases in `dir` that rebuilds left when they were killed.
+///
+/// Those that changed within [`STALE_AFTER`] stay: another rebuild may be writing them. So do
+/// directories, since they can have the old database (see [`replace`]). Errors are ignored: the
+/// rebuild doesn't depend on it, and the next one tries again.
+fn delete_stale(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let is_temp = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with(TEMP_PREFIX));
+        if !is_temp {
+            continue;
+        }
+        let is_stale = entry.metadata().is_ok_and(|metadata| {
+            // A time in the future says nothing.
+            let age = metadata
+                .modified()
+                .ok()
+                .and_then(|time| time.elapsed().ok());
+            metadata.is_file() && age.is_some_and(|age| age >= STALE_AFTER)
+        });
+        if is_stale {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Far longer than a rebuild goes without writing.
+const STALE_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
+
 /// A temporary file in `dir`, removed on drop.
 fn temp_file(dir: &Path) -> io::Result<NamedTempFile> {
     // Opened here, so that it gets the permissions of any new file and that errors are those of the
     // system. `tempfile_in` makes it private, and adds its path to the errors.
     tempfile::Builder::new()
-        .prefix(".tmp-")
+        .prefix(TEMP_PREFIX)
         .make_in(dir, |path| {
             File::options()
                 .read(true)

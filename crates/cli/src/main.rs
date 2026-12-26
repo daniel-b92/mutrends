@@ -1,5 +1,6 @@
 //! Command-line interface: arguments and output only, no analysis logic.
 
+use std::collections::BTreeMap;
 use std::env;
 use std::error::Error;
 use std::fs;
@@ -12,6 +13,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use mutrends_archive::{Archive, Mode, Origin, shown};
 use mutrends_ingest::git::Commits;
 use mutrends_ingest::ingest::{CiBranch, IngestError, Outcome, Request, Stored, ingest};
+use mutrends_ingest::report::MutantStatus;
 use mutrends_store::{RebuildError, Summary, rebuild};
 use serde_json::Value;
 
@@ -38,8 +40,9 @@ enum Command {
 
 #[derive(Args)]
 struct RebuildArgs {
-    /// The branch whose full runs are the history. Runs of other branches, such as those of pull
-    /// requests, and runs with `--mode diff` are only compared with it.
+    /// The branch whose full and incremental runs are the history. Its runs with `--mode diff` are
+    /// not part of it, but update the current state. Runs of other branches, such as those of pull
+    /// requests, are only compared with the history.
     #[arg(long, value_name = "BRANCH", default_value = "main",
           value_parser = NonEmptyStringValueParser::new())]
     main_branch: String,
@@ -270,16 +273,16 @@ fn run_rebuild(main: &str) -> Result<(), Box<dyn Error>> {
     if summary.in_history == 0 {
         let _ = writeln!(
             io::stderr(),
-            "warning: none of the runs is a full one of the branch {main} without uncommitted \
-             changes, so there is no history to compare them with. If your main branch has another \
-             name, pass it as --main-branch."
+            "warning: none of the runs is a full or incremental one of the branch {main} without \
+             uncommitted changes, so there is no history to compare them with. If your main branch \
+             has another name, pass it as --main-branch."
         );
     }
     if let Some(first) = summary.unreadable.first() {
         let _ = writeln!(
             io::stderr(),
             "warning: {} could not be read from the repository, so mutants may have lost their \
-             history there. The first is {}: {}",
+             history there, or the current state may not be the latest. The first is {}: {}",
             count(summary.unreadable.len(), "commit"),
             first.commit,
             first.reason
@@ -312,17 +315,35 @@ fn print_rebuilt(out: &mut impl Write, summary: &Summary) -> io::Result<()> {
         count(summary.runs, "run"),
         count(summary.commits, "commit")
     )?;
-    writeln!(out, "  history:  {}", count(summary.in_history, "run"))?;
-    writeln!(out, "  mutants:  {}", summary.mutants)?;
+    writeln!(out, "  history:   {}", count(summary.in_history, "run"))?;
+    writeln!(out, "  mutants:   {}", summary.mutants)?;
     writeln!(
         out,
-        "  results:  {}, {} of them of a mutant seen before",
+        "  results:   {}, {} of them of a mutant seen before",
         summary.results,
         summary.seen_before()
     )?;
+    let current: usize = summary.current.values().sum();
+    let mutants = count(current, "mutant");
+    if current == 0 {
+        writeln!(out, "  current:   {mutants}")?;
+    } else {
+        writeln!(
+            out,
+            "  current:   {mutants}: {}",
+            statuses(&summary.current)
+        )?;
+    }
+    if summary.never_tested > 0 {
+        let untested = summary.never_tested;
+        writeln!(
+            out,
+            "  untested:  {untested} of them, not tested by any run that counts for the main branch"
+        )?;
+    }
     if summary.reused > 0 {
         let results = count(summary.reused, "result");
-        writeln!(out, "  reused:   {results} of an earlier run")?;
+        writeln!(out, "  reused:    {results} of an earlier run")?;
     }
     if summary.ephemeral > 0 {
         writeln!(out, "  ephemeral: {}", count(summary.ephemeral, "run"))?;
@@ -489,19 +510,14 @@ fn print_summary(out: &mut impl Write, stored: &Stored) -> io::Result<()> {
         writeln!(out, "  run dir:  {}", metadata.run_dir)?;
     }
     let mutants: usize = stored.statuses.values().sum();
-    let statuses: Vec<String> = stored
-        .statuses
-        .iter()
-        .map(|(status, count)| format!("{count} {status:?}"))
-        .collect();
     writeln!(
         out,
         "  report:   {} in {}",
         count(mutants, "mutant"),
         count(stored.files, "file")
     )?;
-    if !statuses.is_empty() {
-        writeln!(out, "  statuses: {}", statuses.join(", "))?;
+    if !stored.statuses.is_empty() {
+        writeln!(out, "  statuses: {}", statuses(&stored.statuses))?;
     }
     if stored.reused > 0 {
         let results = count(stored.reused, "result");
@@ -528,6 +544,15 @@ fn print_summary(out: &mut impl Write, stored: &Stored) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// How many mutants have each status, e.g. `2 Killed, 1 Survived`.
+fn statuses(counts: &BTreeMap<MutantStatus, usize>) -> String {
+    let counts: Vec<String> = counts
+        .iter()
+        .map(|(status, count)| format!("{count} {status:?}"))
+        .collect();
+    counts.join(", ")
 }
 
 fn mode_name(mode: Mode) -> &'static str {

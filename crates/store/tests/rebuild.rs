@@ -4,6 +4,7 @@ mod common;
 
 use std::fs;
 use std::path::Path;
+use std::time::{Duration, SystemTime};
 
 use common::{History, file, function, run, some};
 use mutrends_archive::Archive;
@@ -109,6 +110,42 @@ fn a_damaged_run_stops_the_rebuild_and_leaves_the_old_database() {
     assert!(error.to_string().contains(path(&damaged)), "{error}");
     assert_eq!(fs::read(history.db_path()).unwrap(), old);
     assert_eq!(temporary_files(history.dir.path()), 0);
+}
+
+#[test]
+fn only_old_temporary_databases_are_deleted() {
+    let history = some_history();
+    let hours_ago = |hours: u64| SystemTime::now() - Duration::from_secs(hours * 60 * 60);
+    let write = |name: &str, time| {
+        let path = history.dir.path().join(name);
+        let file = fs::File::create(&path).unwrap();
+        file.set_modified(time).unwrap();
+        path
+    };
+    let stale = write(".tmp-rebuild-abc", hours_ago(25));
+    // Another rebuild may be writing the first one. The others are not of a rebuild.
+    let kept = [
+        write(".tmp-rebuild-def", hours_ago(1)),
+        write(".tmp-ghi", hours_ago(25)),
+        write("notes.txt", hours_ago(25)),
+    ];
+    // Can have the old database.
+    let aside = history.dir.path().join(".tmp-rebuild-abc.old");
+    fs::create_dir(&aside).unwrap();
+    let old = write(".tmp-rebuild-abc.old/history.db", hours_ago(25));
+    // Only Unix can open a directory.
+    #[cfg(unix)]
+    {
+        let aside = fs::File::open(&aside).unwrap();
+        aside.set_modified(hours_ago(25)).unwrap();
+    }
+
+    history.try_rebuild().unwrap();
+
+    assert!(!stale.exists());
+    for path in kept.iter().chain([&old]) {
+        assert!(path.exists(), "{}", path.display());
+    }
 }
 
 /// SQLite doesn't let Windows replace a database that it has open.

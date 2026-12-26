@@ -345,13 +345,21 @@ archive nor SQLite.
     scope is stored with the run and can't be changed.
   - For StrykerJS, its two markers decide, not the scope: it also tests mutants outside the diff
     again if their tests changed. The scope decides for engines without markers.
-- [ ] **11. Current-state merge** for partial (diff/incremental) runs: last known status and last
+- [x] **11. Current-state merge** for partial (diff/incremental) runs: last known status and last
       tested commit per mutant – *needs 9, 10*
-  - `diff` runs are compared with the history but are not part of it (task 9). The merge has to
-    take their results without letting them change which mutant is which.
-  - A `reused` result (task 10) is no observation and can be out of date: it must not move the
-    last tested commit.
+  - The table `current_state`, filled by `rebuild`. The rules are in
+    `crates/store/src/current.rs`, and the module docs of `crates/store/src/lib.rs` list them with
+    the guarantees and limitations.
+  - It has the mutants the history has after the run on main that was recorded last among those
+    nothing continues, except runs of commits that a merge led past. `diff` runs on main update
+    them, but don't change which mutant is which. So the fresh results of a `diff` run on changed
+    lines only count once a full or incremental run has the mutant: including them would mean
+    matching `diff` runs with each other.
+  - The status is that of the latest run that tested the mutant. A `reused` result only counts if
+    no run tested it, and doesn't set the tested run.
+  - On the 14 reports of task 5: a rebuild still takes 3 s, and the database has 18 MB.
 - [ ] **12. Retire mutants** whose code is gone or changed according to git – *needs 11*
+  - Retired mutants leave `current_state` (task 11), which has them until then.
   - A retired mutant can come back: if a revert restores the exact source of a file, `rebuild`
     finds its mutants again.
   - It takes them from the last processed run in the history with that source (see the limits in
@@ -433,6 +441,8 @@ a small mapping layer – the ingest core is untouched.
       new survivors in a PR vs. old ones
 - [ ] **Flaky mutants:** same fingerprint, same code, different outcomes → flaky tests
 - [ ] Trends: mutation score (from merged current state), run time
+  - `current_state` (task 11) only has the state after the last run. Scores over time need the
+    state after each run.
 
 **Test-suite insights** (needs `killedBy` / `coveredBy`)
 - [ ] **Kill matrix:** which test kills which mutant

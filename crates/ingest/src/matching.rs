@@ -45,6 +45,8 @@
 //!   such as other indentation, a reformatted line or a new comment at its end. A mutant that spans
 //!   several lines loses it if one of them changes: renaming a function does that to the mutant of
 //!   its body, which starts on the line with the name.
+//! - A byte order mark is part of the first line, so adding or removing one loses the history of the
+//!   mutants on that line. [`on_unchanged_lines`] ignores it.
 //! - New code can change how the unchanged lines after it are parsed, for example if it breaks the
 //!   syntax. A mutant whose node type changes that way loses its history.
 //! - Code that moves within a file loses its history, since a diff shows it as deleted and added.

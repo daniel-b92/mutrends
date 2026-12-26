@@ -334,18 +334,21 @@ impl Rebuilt {
         std::iter::successors(Some(self.tip), |&run| self.base[run]).find(|&run| reports(run))
     }
 
-    /// The commit of a run that counts that contains those of all others that count, if there is
-    /// one.
-    fn newest(&self) -> Option<usize> {
-        let counted: Vec<usize> = self
-            .runs()
-            .filter(|&run| self.counts(run))
-            .map(|run| self.commit(run))
-            .collect();
-        counted.iter().copied().find(|&commit| {
-            let has = |&other| changed(&self.ancestors, commit, other);
-            counted.iter().all(has)
-        })
+    /// The commit of the head: of the tip and the `diff` runs that count and whose commit is that of
+    /// the tip or contains it, those that no other of them comes after, and of these the one
+    /// recorded last.
+    fn head(&self) -> usize {
+        let tip = self.commit(self.tip);
+        let after_tip = |&run: &usize| {
+            self.is_diff(run) && self.counts(run) && changed(&self.ancestors, self.commit(run), tip)
+        };
+        let mut candidates: Vec<usize> = self.runs().filter(after_tip).collect();
+        candidates.push(self.tip);
+        let newest = candidates
+            .iter()
+            .filter(|&&run| !candidates.iter().any(|&other| self.is_before(run, other)));
+        // The runs are in the order they were recorded in.
+        self.commit(*newest.max().unwrap())
     }
 
     /// Whether the run is one of those the state is made of: those of the chain, and the `diff`
@@ -423,19 +426,14 @@ fn check_the_later_run_wins(rebuilt: &Rebuilt) -> Result<(), TestCaseError> {
 }
 
 /// Of `lines.js` and the `gone*.js` files, the state has the mutants that the history has after the
-/// tip and whose code is still there at the newest commit that counts, and no others.
-///
-/// Without one commit that counts and contains all others, the one recorded last wins, which the
-/// unit tests of `lineage.rs` cover.
+/// tip and whose code is still there at the head, and no others.
 fn check_only_code_that_is_still_there_stays(rebuilt: &Rebuilt) -> Result<(), TestCaseError> {
-    let Some(newest) = rebuilt.newest() else {
-        return Ok(());
-    };
+    let head = rebuilt.head();
     let has = |commit, change| changed(&rebuilt.ancestors, commit, change);
     let mut expected = BTreeSet::new();
     if let Some(run) = rebuilt.reported(|run| !rebuilt.case.without_lines[run]) {
         for line in 0..COMMITS {
-            if has(rebuilt.commit(run), line) == has(newest, line) {
+            if has(rebuilt.commit(run), line) == has(head, line) {
                 // After the line with the name of the function.
                 expected.insert(("lines.js".to_string(), line + 2, run));
             }
@@ -443,7 +441,7 @@ fn check_only_code_that_is_still_there_stays(rebuilt: &Rebuilt) -> Result<(), Te
     }
     for gone in 0..COMMITS {
         if let Some(run) = rebuilt.reported(|run| !has(rebuilt.commit(run), gone))
-            && !has(newest, gone)
+            && !has(head, gone)
         {
             expected.insert((format!("gone{gone}.js"), 2, run));
         }

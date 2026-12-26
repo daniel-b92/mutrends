@@ -55,10 +55,10 @@
 //! | Git shows | Mutants of the file |
 //! |---|---|
 //! | the same commit, or that the file didn't change | stay |
-//! | that the file is deleted or renamed | are all retired |
-//! | that it changed, and at the reporting commit it has the report's source | those on changed lines are retired |
+//! | that the file is deleted or renamed, or a submodule replaced it | are all retired |
+//! | that it changed, and at the reporting commit it has the report's source | those on lines that changed or are no longer together are retired |
 //! | that it changed, but it had other content than the report's source, as with Git LFS | stay, unchecked |
-//! | no answer: the repository doesn't have or can't read a commit or the file, or it is no regular file there | stay, unchecked |
+//! | no answer: the repository doesn't have or can't read a commit or the file, or it is a symlink there | stay, unchecked |
 //!
 //! [`Summary::unchecked`] names the unchecked files. A line is changed as in the matching (see
 //! [`mutrends_ingest::matching`]), and a byte order mark is no change either. Only the two commits
@@ -102,8 +102,8 @@
 //! - No run has a mutant twice.
 //! - Every mutant that the history has after the tip is in `current_state` once, unless it is
 //!   retired, and no other.
-//! - A mutant is only retired if git shows that its file is deleted or renamed, or that one of its
-//!   lines changed, between the commit that reported it last and the head.
+//! - A mutant is only retired if git shows that its file is deleted or renamed, or that its lines
+//!   changed or are no longer together, between the commit that reported it last and the head.
 //! - `tested_run_id` never names a run that reused the result.
 //! - The tip is never of a commit that is an ancestor of that of another run in the history that
 //!   nothing continues in that sense, as far as the parents are known.
@@ -178,8 +178,17 @@
 //!   mutants stay as long as their lines do: git can't show that.
 //! - If a file only starts to use a git filter such as Git LFS after its last report, its mutants
 //!   are retired.
-//! - If the main branch drops a commit (a force push) and a `diff` run of it was recorded last, that
-//!   commit is the head until a later run.
+//! - If the main branch drops a commit (a force push) after a `diff` run of it, that commit can stay
+//!   the head until a later run of a commit that it doesn't contain. If the branch is back at an
+//!   earlier commit, another run of that one doesn't end it as long as the repository has the
+//!   dropped commit: it looks like an old commit that ran again. The mutants on the lines that the
+//!   dropped commit changed are then missing, even if the last run reported them.
+//! - A `diff` run that tested the merge of a pull request from `main` into another branch, and counts
+//!   as a run on `main` (see above), can become the head, since the merge contains the newest commit
+//!   of `main`. The mutants on lines that the other branch changed are then retired, although `main`
+//!   still has them, until a run of a newer commit on `main`. Another run of the same commit doesn't
+//!   end it as long as the repository has the merge. Ingest the runs of such pull requests with
+//!   another `--branch`.
 //! - If the repository doesn't have the commit of a `diff` run, nothing may say that it is newer
 //!   than the tip. Then what it changed can stay, without the file being unchecked.
 //! - Mutants that only a `diff` run has are missing until the next full or incremental run. If that
@@ -631,6 +640,10 @@ fn fill(
         let mut retirement = Retirement::new(commits, &runs[head].commit);
         let mut unchecked = BTreeMap::new();
         for (path, file) in history.files_after(tip) {
+            // Nothing of it is in the state, so it must not count as unchecked.
+            if file.mutants.is_empty() {
+                continue;
+            }
             let mutants = Mutants {
                 source: &file.source,
                 fingerprints: &file.fingerprints,

@@ -904,18 +904,26 @@ mod tests {
 
     #[test]
     fn a_diff_run_of_a_merge_that_leads_past_the_tip_is_the_head() {
-        // `git pull`: the first parent `s` of `m` leads to `a`, but `m` contains `b`.
-        let repository = [("s", "a"), ("m", "s b")];
-        let runs = [on_main("a", ""), on_main("b", "a"), other("m", "s b")];
+        // `git pull`: the first parent `s` of `m` leads to `a`, but `m` contains `b`. The merge of a
+        // pull request from `main` into another branch looks the same, which is a known limitation.
+        let repository = [("s", "a"), ("m", "s b"), ("b", "a")];
+        let and_then = |last| [on_main("a", ""), on_main("b", "a"), other("m", "s b"), last];
 
-        let found = with(&runs, &repository);
+        let found = with(&and_then(on_main("b", "a"))[..3], &repository);
 
         assert_eq!(found.base[2], Some(0));
         assert_eq!((found.tip, found.head), (Some(1), Some(2)));
+
+        // Another run of `b` doesn't end it, but any run of a newer commit does.
+        let found = with(&and_then(on_main("b", "a")), &repository);
+        assert_eq!((found.tip, found.head), (Some(3), Some(2)));
+        for newer in [on_main("c", "b"), other("c", "b")] {
+            assert_eq!(with(&and_then(newer), &repository).head, Some(3));
+        }
     }
 
     #[test]
-    fn a_diff_run_of_a_dropped_commit_is_the_head_only_until_a_later_run() {
+    fn a_diff_run_of_a_dropped_commit_is_the_head_until_a_run_of_a_commit_it_does_not_contain() {
         // `x` was dropped from the main branch, and `c` is on `a` now.
         let runs = [on_main("a", ""), other("x", "a"), on_main("c", "a")];
         assert_eq!(with(&runs, &[]).head, Some(2));
@@ -923,6 +931,14 @@ mod tests {
         // If it is recorded after `c`, it isn't after the tip anyway.
         let runs = [on_main("a", ""), on_main("c", "a"), other("x", "a")];
         assert_eq!(with(&runs, &[]).head, Some(1));
+
+        // The main branch is back at `a`, but that looks like an old commit that ran again. This is
+        // a known limitation.
+        let runs = [on_main("a", ""), other("x", "a"), on_main("a", "")];
+        let found = with(&runs, &[("x", "a")]);
+        assert_eq!((found.tip, found.head), (Some(2), Some(1)));
+        // Without `x` in the repository, nothing says that it contains `a`.
+        assert_eq!(with(&runs, &[]).head, Some(2));
     }
 
     #[test]

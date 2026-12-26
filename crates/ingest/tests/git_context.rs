@@ -417,6 +417,33 @@ fn a_bare_repository_has_commits_but_no_root() {
 }
 
 #[test]
+fn a_file_that_a_submodule_replaces_is_listed_as_deleted() {
+    let dir = repo();
+    let first = git(dir.path(), &["rev-parse", "HEAD"]);
+    // Only the entry in the tree matters, so there is no need for another repository.
+    git(dir.path(), &["rm", "-q", "--cached", "a.txt"]);
+    let entry = format!("160000,{first},a.txt");
+    git(
+        dir.path(),
+        &["update-index", "--add", "--cacheinfo", &entry],
+    );
+    git(dir.path(), &["commit", "-q", "-m", "change"]);
+    let second = git(dir.path(), &["rev-parse", "HEAD"]);
+    let commits = commits(dir.path());
+
+    let gone = Changes {
+        deleted: files(&["a.txt"]),
+        ..Changes::default()
+    };
+    assert_eq!(commits.changes(&first, &second).unwrap(), Some(gone));
+    let back = Changes {
+        added: files(&["a.txt"]),
+        ..Changes::default()
+    };
+    assert_eq!(commits.changes(&second, &first).unwrap(), Some(back));
+}
+
+#[test]
 fn gives_the_content_of_files_at_commits() {
     let dir = repo();
     let first = git(dir.path(), &["rev-parse", "HEAD"]);

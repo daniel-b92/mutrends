@@ -183,7 +183,7 @@ fn root(repo: &gix::Repository) -> Result<Option<PathBuf>, GitError> {
 /// The files that differ between two commits, sorted and relative to the top of the work tree.
 ///
 /// Renames are not detected: a renamed file is listed as deleted and as added. Submodules are
-/// not listed.
+/// not listed, so a file that one replaces is listed as deleted, and one that replaces it as added.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Changes {
     pub added: Vec<String>,
@@ -251,9 +251,19 @@ impl Commits {
                 } => add(&mut changes.deleted, *entry_mode, location),
                 Change::Modification {
                     location,
+                    previous_entry_mode,
                     entry_mode,
                     ..
-                } => add(&mut changes.modified, *entry_mode, location),
+                } => {
+                    let was_file = previous_entry_mode.is_blob_or_symlink();
+                    if was_file && entry_mode.is_blob_or_symlink() {
+                        add(&mut changes.modified, *entry_mode, location);
+                    } else {
+                        // At most one of the two is a file: the other is a submodule.
+                        add(&mut changes.deleted, *previous_entry_mode, location);
+                        add(&mut changes.added, *entry_mode, location);
+                    }
+                }
                 // Only with rename tracking, which is off.
                 Change::Rewrite {
                     source_location,

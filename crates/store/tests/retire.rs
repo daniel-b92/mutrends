@@ -369,6 +369,42 @@ fn a_file_that_became_a_symlink_is_not_checked() {
 }
 
 #[test]
+fn a_file_that_became_a_submodule_is_gone() {
+    let (repo, first) = two_files();
+    fs::remove_file(repo.dir.path().join("b.js")).unwrap();
+    // Only the entry in the tree matters, so there is no need for another repository.
+    let entry = format!("160000,{first},b.js");
+    git(repo.dir.path(), &["rm", "-q", "--cached", "b.js"], "");
+    let arguments = ["update-index", "--add", "--cacheinfo", &entry];
+    git(repo.dir.path(), &arguments, "");
+    git(repo.dir.path(), &["commit", "-q", "-m", "change"], "");
+    let second = git(repo.dir.path(), &["rev-parse", "HEAD"], "");
+    repo.history
+        .add(run(&second, &first), &[file("a.js", &source())]);
+
+    let db = repo.rebuild();
+
+    assert_eq!(rows(&db), at("a.js", &[2, 3]));
+    assert_eq!(unchecked(&db), [""; 0]);
+}
+
+#[test]
+fn a_file_without_mutants_is_never_unchecked() {
+    let repo = Repo::new();
+    let source = source();
+    let one = "1".repeat(40);
+    let two = "2".repeat(40);
+    let files = [file("a.js", &source), some("b.js", &source, &[])];
+    repo.history.add(run(&one, ""), &files);
+    repo.history.add(run(&two, &one), &[file("a.js", &source)]);
+
+    let db = repo.rebuild();
+
+    assert_eq!(rows(&db), at("a.js", &[2, 3]));
+    assert_eq!(unchecked(&db), [""; 0]);
+}
+
+#[test]
 fn without_the_commits_every_mutant_stays() {
     let repo = Repo::new();
     let source = source();

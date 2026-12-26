@@ -101,10 +101,10 @@ don't count. It is also set for mutants without a test result: those that a run 
 clean commits on the main branch update the table too, but only for mutants that a full or
 incremental run already has.
 
-A mutant leaves the table when git shows that its file was deleted or renamed, or that its line
-changed. It is still in the history. The new mutant of a changed line shows up in the table with the
-next full or incremental run. If git can't tell, for example in a shallow clone or for files in
-Git LFS, the mutant stays, and `rebuild` warns you.
+A mutant leaves the table when git shows that its file was deleted or renamed, or that one of its
+lines changed or new ones were added between them. It is still in the history. The new mutant of a
+changed line shows up in the table with the next full or incremental run. If git can't tell, for
+example in a shallow clone or for files in Git LFS, the mutant stays, and `rebuild` warns you.
 
 The history is made of the full and incremental runs on your main branch. If that isn't called
 `main`, name it: `mutrends rebuild --main-branch master`. All other runs, such as those of pull

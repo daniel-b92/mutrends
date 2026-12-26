@@ -368,7 +368,7 @@ archive nor SQLite.
     restores the exact source of a file, `rebuild` finds its mutants again, those of the last
     processed run in the history with that source.
   - Where git can't tell (a shallow or partial clone, Git LFS), the mutants stay, and `rebuild`
-    names the files.
+    says for how many files and names the first.
   - On the 14 reports of task 5: 760 mutants leave the state, 120 of files deleted in #558 and 640
     of the files that #564 renamed. It then has the 23,153 mutants of the last report. The other
     tables don't change, and a rebuild still takes about 3 s.

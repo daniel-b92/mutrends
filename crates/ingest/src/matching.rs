@@ -45,6 +45,8 @@
 //!   such as other indentation, a reformatted line or a new comment at its end. A mutant that spans
 //!   several lines loses it if one of them changes: renaming a function does that to the mutant of
 //!   its body, which starts on the line with the name.
+//! - A byte order mark is part of the first line, so adding or removing one loses the history of the
+//!   mutants on that line. [`on_unchanged_lines`] ignores it.
 //! - New code can change how the unchanged lines after it are parsed, for example if it breaks the
 //!   syntax. A mutant whose node type changes that way loses its history.
 //! - Code that moves within a file loses its history, since a diff shows it as deleted and added.
@@ -87,6 +89,17 @@ impl Source {
 
     pub fn hash(&self) -> SourceHash {
         self.hash
+    }
+
+    /// Whether the two differ at most in their line endings and a byte order mark, which a checkout
+    /// or an engine may change.
+    pub fn same_code(&self, other: &Source) -> bool {
+        self.code() == other.code()
+    }
+
+    /// The text without a byte order mark.
+    fn code(&self) -> &str {
+        self.text.strip_prefix('\u{feff}').unwrap_or(&self.text)
     }
 }
 
@@ -148,6 +161,24 @@ pub fn match_same_source(before: &[Fingerprint], after: &[Fingerprint]) -> Vec<O
     after
         .iter()
         .map(|fingerprint| positions.get(&fingerprint.same_source_key).copied())
+        .collect()
+}
+
+/// For each mutant of `mutants`, whether its lines are all unchanged and still together in
+/// `after`, another version of their file. So it is for the mutants that keep their history in
+/// [`match_files`], but a byte order mark is no change here.
+pub fn on_unchanged_lines(mutants: &Mutants, after: &Source) -> Vec<bool> {
+    if mutants.source.same_code(after) {
+        return vec![true; mutants.fingerprints.len()];
+    }
+    let lines = Unchanged::between(mutants.source.code(), after.code());
+    mutants
+        .fingerprints
+        .iter()
+        .map(|mutant| {
+            let place = mutant.place;
+            lines.after(place.first_line..=place.last_line).is_some()
+        })
         .collect()
 }
 
@@ -328,6 +359,44 @@ mod tests {
         );
 
         assert_eq!(found, [Some(0)]);
+    }
+
+    /// [`on_unchanged_lines`] of the mutants of `before`.
+    fn stay(before: &(Source, Vec<Fingerprint>), after: &str) -> Vec<bool> {
+        let (source, fingerprints) = before;
+        let mutants = Mutants {
+            source,
+            fingerprints,
+        };
+        on_unchanged_lines(&mutants, &Source::new(after))
+    }
+
+    #[test]
+    fn mutants_on_changed_lines_are_not_on_unchanged_ones() {
+        let source = "function f(v) {\n  a(v > 0);\n  b(v > 0);\n}\n";
+        let before = mutants(source, &[0, 1]);
+
+        assert_eq!(stay(&before, source), [true, true]);
+        assert_eq!(
+            stay(&before, &source.replace("a(v > 0)", "c(v > 0)")),
+            [false, true]
+        );
+        // Moved by a new line, and deleted.
+        assert_eq!(stay(&before, &format!("x();\n{source}")), [true, true]);
+        assert_eq!(stay(&before, ""), [false, false]);
+    }
+
+    #[test]
+    fn a_byte_order_mark_and_other_line_endings_are_no_change() {
+        // On the first line, which a byte order mark is part of.
+        let source = "const a = (v) => v > 0;\nb();\n";
+        let before = mutants(source, &[0]);
+        let marked = format!("\u{feff}{}", source.replace('\n', "\r\n"));
+
+        assert_eq!(stay(&before, &marked), [true]);
+        assert_eq!(stay(&before, &format!("{marked}c();\r\n")), [true]);
+        assert!(Source::new(&marked).same_code(&before.0));
+        assert!(!Source::new("other").same_code(&before.0));
     }
 
     #[test]

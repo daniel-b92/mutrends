@@ -32,6 +32,10 @@ pub(crate) struct Lineage {
     /// continues and whose commit isn't an ancestor of that of another one, the one recorded last.
     /// A run with a guessed base doesn't count as continuing it.
     pub tip: Option<usize>,
+    /// The run of the newest commit that the current state covers: the tip, or a `diff` run that
+    /// counts and comes after the runs of the tip's commit. Chosen like the tip: not one whose
+    /// commit is an ancestor of that of another one, and of the rest the one recorded last.
+    pub head: Option<usize>,
     /// The tip, its base, the base of that and so on, the earliest first: no run comes after one
     /// whose commit contains its own, as far as the parents are known. A guessed base can do that,
     /// so it can come after the run that continues it. The runs of a commit follow each other.
@@ -42,6 +46,31 @@ pub(crate) struct Lineage {
     pub follows: Vec<Option<usize>>,
     /// All runs, each after its base, and otherwise in the order they were recorded in.
     pub order: Vec<usize>,
+}
+
+impl Lineage {
+    /// The `diff` runs that count for the current state, each with the run of the chain that it
+    /// counts after, in the order they were recorded in. `main_diff` says of each run whether it is
+    /// a `diff` run of a clean commit on the main branch.
+    pub(crate) fn counted_diffs(
+        &self,
+        main_diff: impl IntoIterator<Item = bool>,
+    ) -> impl Iterator<Item = (usize, usize)> {
+        let chain: HashSet<usize> = self.chain.iter().copied().collect();
+        let runs = main_diff.into_iter().enumerate();
+        runs.filter_map(move |(run, main_diff)| {
+            // After a guessed base, the run could be of an earlier commit than that and override
+            // newer results.
+            if !main_diff || self.guessed[run] {
+                return None;
+            }
+            // A base is in the history, so if it counts, it is in the chain.
+            let base = self.base[run].filter(|base| chain.contains(base))?;
+            // It can have a base but lead to no run of the chain: with a cycle in damaged metadata,
+            // or if the repository doesn't have its commit and an earlier `diff` run led to it.
+            Some((run, self.follows[run].unwrap_or(base)))
+        })
+    }
 }
 
 /// Runs that each continue the next one, and the last one the first. Only damaged metadata or a
@@ -112,14 +141,17 @@ pub(crate) fn lineage(
     let chain = history.earliest_first(runs, chain, &guessed);
     let follows = history.follows(runs, &chain);
     let order = order(&base);
-    Ok(Lineage {
+    let mut found = Lineage {
         base,
         guessed,
         tip,
+        head: None,
         chain,
         follows,
         order,
-    })
+    };
+    found.head = history.head(runs, &found);
+    Ok(found)
 }
 
 /// The first cycle in `base`, if there is one.
@@ -260,7 +292,25 @@ impl<F: FnMut(&str) -> Option<Vec<String>>> Commits<'_, F> {
             .rev()
             .filter(|&run| runs[run].in_history && !continued[run])
             .collect();
+        self.newest(runs, &candidates)
+    }
 
+    /// See [`Lineage::head`]. `lineage` has all but that.
+    fn head(&mut self, runs: &[Node], lineage: &Lineage) -> Option<usize> {
+        let tip = lineage.tip?;
+        let diffs = lineage.counted_diffs(runs.iter().map(|run| run.main_diff));
+        let mut candidates: Vec<usize> = diffs
+            .filter(|&(_, follows)| runs[follows].commit == runs[tip].commit)
+            .map(|(run, _)| run)
+            .chain([tip])
+            .collect();
+        candidates.sort_unstable_by_key(|&run| Reverse(run));
+        self.newest(runs, &candidates)
+    }
+
+    /// Of the `candidates`, the last recorded one first: the first whose commit isn't an ancestor
+    /// of that of another one.
+    fn newest(&mut self, runs: &[Node], candidates: &[usize]) -> Option<usize> {
         // A merge continues its first parent, so nothing may continue a run of its other parents,
         // although their commits are older. Going back from all candidates at once finds those. It
         // ends as soon as only one is left, since it can lead through the whole repository.
@@ -801,6 +851,94 @@ mod tests {
         let found = with(&runs, &[("x", "y"), ("y", "x a")]);
 
         assert_eq!(found.follows, [None, Some(0)]);
+    }
+
+    #[test]
+    fn the_head_is_the_tip_or_the_diff_run_after_it() {
+        let linear = [on_main("a", ""), on_main("b", "a")];
+        assert_eq!(with(&linear, &[]).head, Some(1));
+        assert_eq!(with(&[other("a", "")], &[]).head, None);
+
+        let [a, b] = linear;
+        let runs = [a, b, other("c", "b")];
+        assert_eq!(with(&runs, &[]).head, Some(2));
+
+        // Recorded before the tip, but of a later commit.
+        let runs = [on_main("a", ""), other("c", "b"), on_main("b", "a")];
+        assert_eq!(with(&runs, &[("c", "b")]).head, Some(1));
+        // If the repository doesn't have it, nothing says that it is the later one.
+        assert_eq!(with(&runs, &[]).head, Some(2));
+    }
+
+    #[test]
+    fn the_head_is_never_before_another_diff_run_after_the_tip() {
+        // `d` is ingested before `c`, whose commit it contains.
+        let runs = [on_main("a", ""), other("d", "c"), other("c", "a")];
+        let repository = [("c", "a"), ("d", "c")];
+        assert_eq!(with(&runs, &repository).head, Some(1));
+
+        // Neither contains the other: the one recorded last.
+        let runs = [on_main("a", ""), other("x", "a"), other("y", "a")];
+        assert_eq!(with(&runs, &[]).head, Some(2));
+        let runs = [on_main("a", ""), other("y", "a"), other("x", "a")];
+        assert_eq!(with(&runs, &[]).head, Some(2));
+    }
+
+    #[test]
+    fn a_diff_run_that_is_ingested_late_is_not_the_head() {
+        let runs = [on_main("a", ""), on_main("c", "b"), other("b", "a")];
+
+        assert_eq!(with(&runs, &[("b", "a")]).head, Some(1));
+    }
+
+    #[test]
+    fn a_diff_run_with_a_guessed_base_is_not_the_head() {
+        // Nothing says whether `x` is older or newer than `b`.
+        let runs = [on_main("b", "a"), other("x", "?")];
+
+        let found = with(&runs, &[]);
+
+        assert_eq!(found.guessed, [false, true]);
+        assert_eq!(found.head, Some(0));
+    }
+
+    #[test]
+    fn a_diff_run_of_a_merge_that_leads_past_the_tip_is_the_head() {
+        // `git pull`: the first parent `s` of `m` leads to `a`, but `m` contains `b`. The merge of a
+        // pull request from `main` into another branch looks the same, which is a known limitation.
+        let repository = [("s", "a"), ("m", "s b"), ("b", "a")];
+        let and_then = |last| [on_main("a", ""), on_main("b", "a"), other("m", "s b"), last];
+
+        let found = with(&and_then(on_main("b", "a"))[..3], &repository);
+
+        assert_eq!(found.base[2], Some(0));
+        assert_eq!((found.tip, found.head), (Some(1), Some(2)));
+
+        // Another run of `b` doesn't end it, but any run of a newer commit does.
+        let found = with(&and_then(on_main("b", "a")), &repository);
+        assert_eq!((found.tip, found.head), (Some(3), Some(2)));
+        for newer in [on_main("c", "b"), other("c", "b")] {
+            assert_eq!(with(&and_then(newer), &repository).head, Some(3));
+        }
+    }
+
+    #[test]
+    fn a_diff_run_of_a_dropped_commit_is_the_head_until_a_run_of_a_commit_it_does_not_contain() {
+        // `x` was dropped from the main branch, and `c` is on `a` now.
+        let runs = [on_main("a", ""), other("x", "a"), on_main("c", "a")];
+        assert_eq!(with(&runs, &[]).head, Some(2));
+
+        // If it is recorded after `c`, it isn't after the tip anyway.
+        let runs = [on_main("a", ""), on_main("c", "a"), other("x", "a")];
+        assert_eq!(with(&runs, &[]).head, Some(1));
+
+        // The main branch is back at `a`, but that looks like an old commit that ran again. This is
+        // a known limitation.
+        let runs = [on_main("a", ""), other("x", "a"), on_main("a", "")];
+        let found = with(&runs, &[("x", "a")]);
+        assert_eq!((found.tip, found.head), (Some(2), Some(1)));
+        // Without `x` in the repository, nothing says that it contains `a`.
+        assert_eq!(with(&runs, &[]).head, Some(2));
     }
 
     #[test]

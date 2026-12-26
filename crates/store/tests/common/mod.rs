@@ -8,9 +8,12 @@
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use mutrends_archive::{Archive, Engine, Mode, Origin, RunMetadata};
+use mutrends_ingest::git::Commits;
 use mutrends_store::{RebuildError, Summary, rebuild};
 use rusqlite::Connection;
 use rusqlite::types::Value as Sql;
@@ -18,6 +21,29 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 const TEXT: &str = "v > 0";
+
+/// Runs `git` in `dir` with a fixed identity and no user or system config, gives it `input`, and
+/// returns what it prints.
+pub fn git(dir: &Path, arguments: &[&str], input: &str) -> String {
+    let mut child = Command::new("git")
+        .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+        .args(["-c", "commit.gpgsign=false", "-c", "core.autocrlf=false"])
+        .args(["-c", "init.defaultBranch=main"])
+        .args(arguments)
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("git is installed");
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(input.as_bytes()).unwrap();
+    drop(stdin);
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "git {arguments:?}");
+    String::from_utf8(output.stdout).unwrap().trim().to_string()
+}
 
 /// A file of a report: all mutants of the source, or those of the named lines.
 #[derive(Clone)]
@@ -222,7 +248,17 @@ impl History {
     }
 
     pub fn rebuild(&self) -> Db {
-        let summary = self.try_rebuild().unwrap();
+        self.open(self.try_rebuild().unwrap())
+    }
+
+    /// Like [`History::rebuild`], with the repository that contains `dir`.
+    pub fn rebuild_in(&self, dir: &Path) -> Db {
+        let commits = Commits::open(dir).unwrap();
+        let summary = rebuild(&self.archive, Some(&commits), "main", &self.db_path());
+        self.open(summary.unwrap())
+    }
+
+    fn open(&self, summary: Summary) -> Db {
         Db {
             connection: Connection::open(self.db_path()).unwrap(),
             summary,

@@ -358,12 +358,20 @@ archive nor SQLite.
   - The status is that of the latest run that tested the mutant. A `reused` result only counts if
     no run tested it, and doesn't set the tested run.
   - On the 14 reports of task 5: a rebuild still takes 3 s, and the database has 18 MB.
-- [ ] **12. Retire mutants** whose code is gone or changed according to git – *needs 11*
-  - Retired mutants leave `current_state` (task 11), which has them until then.
-  - A retired mutant can come back: if a revert restores the exact source of a file, `rebuild`
-    finds its mutants again.
-  - It takes them from the last processed run in the history with that source (see the limits in
-    `crates/store/src/lib.rs`).
+- [x] **12. Retire mutants** whose code is gone or changed according to git – *needs 11*
+  - `crates/store/src/retire.rs`, filled into `current_state` by `rebuild`. The rules and the limits
+    are in the module docs of `crates/store/src/lib.rs`.
+  - Each file of the state is compared between the commit that reported it last and the *head*: the
+    commit of the tip, or of a later `diff` run that counts. "Changed" is what it means in the
+    matching.
+  - Only `current_state` changes, not the history, so a retired mutant can come back. If a revert
+    restores the exact source of a file, `rebuild` finds its mutants again, those of the last
+    processed run in the history with that source.
+  - Where git can't tell (a shallow or partial clone, Git LFS), the mutants stay, and `rebuild`
+    says for how many files and names the first.
+  - On the 14 reports of task 5: 760 mutants leave the state, 120 of files deleted in #558 and 640
+    of the files that #564 renamed. It then has the 23,153 mutants of the last report. The other
+    tables don't change, and a rebuild still takes about 3 s.
 
 **D: Follow mutants across files**
 - [ ] **13. Match across files:** pair the mutants left unmatched in files that were renamed,
@@ -372,7 +380,8 @@ archive nor SQLite.
   - `match_files` already gets all files of both commits and the changed files between them
     (`Changes`, renames listed as deleted and added). `History` in `crates/store` still assumes
     that a mutant stays at its path: also drop a moved mutant from the file at its old path, and
-    don't find it by its source while another path has it.
+    don't find it by its source while another path has it. Retiring (task 12) compares each file
+    at its path, so it has to follow the move too.
   - Renamed files: use git rename detection. In task 5, #564 renamed 20 files: 640 mutants
     only before, 782 only after.
   - Code moved into new files with other content, which git doesn't take for a rename: in

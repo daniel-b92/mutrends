@@ -61,26 +61,14 @@ impl Timeline {
                 diff: false,
             });
         }
-        for (run, node) in runs.iter().enumerate() {
-            // After a guessed base, the run could be of an earlier commit than that and override
-            // newer results.
-            if !node.main_diff || lineage.guessed[run] {
-                continue;
-            }
-            // A base is in the history, so if it counts, it is in the chain.
-            let Some(base) = lineage.base[run].filter(|&base| counted[base].is_some()) else {
-                continue;
-            };
-            // It can have a base but lead to no run of the chain: with a cycle in damaged metadata,
-            // or if the repository doesn't have its commit and an earlier `diff` run led to it.
-            let follows = lineage.follows[run].unwrap_or(base);
+        for (run, follows) in lineage.counted_diffs(runs.iter().map(|node| node.main_diff)) {
             let Some(Counted { key, .. }) = counted[follows] else {
                 continue;
             };
             counted[run] = Some(Counted {
                 key: Key {
                     commit: key.commit,
-                    after: node.commit != runs[follows].commit,
+                    after: runs[run].commit != runs[follows].commit,
                     recorded: run,
                 },
                 diff: true,
@@ -213,6 +201,7 @@ mod tests {
             base: base.to_vec(),
             guessed: vec![false; base.len()],
             tip,
+            head: tip,
             chain,
             follows: base.to_vec(),
             order: Vec::new(),

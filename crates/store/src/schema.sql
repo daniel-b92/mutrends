@@ -74,7 +74,8 @@ CREATE TABLE skipped_files (
 ) STRICT;
 
 -- What is known about each mutant that the history of the main branch has after the tip (see
--- lib.rs). That isn't always the last run, and mutants that only a diff run has are missing.
+-- lib.rs). That isn't always the last run, and mutants that only a diff run has are missing. So are
+-- those whose code git shows to be gone or changed.
 CREATE TABLE current_state (
   mutant_id INTEGER PRIMARY KEY REFERENCES mutants,
   reported_run_id INTEGER NOT NULL,        -- the last run that has it, of those the state is made of

@@ -217,6 +217,57 @@ fn a_diff_run_on_main_updates_the_current_state() {
 }
 
 #[test]
+fn the_mutants_of_a_deleted_file_leave_the_current_state() {
+    let repo = Repo::new(&["src/a.js", "src/b.js"]);
+    succeeded(&repo.ingest(&bytes(&report(&["src/a.js", "src/b.js"])), &[]));
+    fs::remove_file(repo.path().join("src/b.js")).unwrap();
+    git(repo.path(), &["add", "-A"]);
+    git(repo.path(), &["commit", "-q", "-m", "delete"]);
+    succeeded(&repo.ingest(&bytes(&report(&["src/a.js"])), &[]));
+
+    let out = repo.mutrends("", &["rebuild"]);
+
+    let summary = succeeded(&out);
+    assert!(summary.contains("  mutants:   2\n"), "{summary}");
+    assert!(
+        summary.contains("  current:   1 mutant: 1 Survived\n"),
+        "{summary}"
+    );
+    assert_eq!(String::from_utf8(out.stderr).unwrap(), "");
+}
+
+#[test]
+fn warns_if_git_cannot_tell_whether_code_is_still_there() {
+    let repo = Repo::new(&["src/a.js", "src/b.js"]);
+    let first = git(repo.path(), &["rev-parse", "HEAD"]);
+    succeeded(&repo.ingest(&bytes(&report(&["src/a.js", "src/b.js"])), &[]));
+    write(repo.path(), "README.md", "read me\n");
+    commit_all(repo.path());
+    succeeded(&repo.ingest(&bytes(&report(&["src/a.js"])), &[]));
+    // As in a shallow clone.
+    let object = format!(".git/objects/{}/{}", &first[..2], &first[2..]);
+    fs::remove_file(repo.path().join(object)).unwrap();
+
+    let out = repo.mutrends("", &["rebuild"]);
+
+    let summary = succeeded(&out);
+    assert!(
+        summary.contains("  current:   2 mutants: 2 Survived\n"),
+        "{summary}"
+    );
+    let warnings = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        warnings.starts_with(
+            "warning: git can't tell whether the code of 1 file is still there, so its mutants \
+             stay in the current state. The first is src/b.js: "
+        ),
+        "{warnings}"
+    );
+    assert!(warnings.contains("shallow clone"), "{warnings}");
+    assert_eq!(warnings.lines().count(), 1, "{warnings}");
+}
+
+#[test]
 fn counts_the_mutants_that_no_run_of_the_main_branch_tested() {
     let repo = Repo::new(&["src/a.js"]);
     let mut report = report(&["src/a.js"]);

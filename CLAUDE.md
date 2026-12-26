@@ -25,6 +25,18 @@
 - Before finishing a change there, run more cases:
   `PROPTEST_CASES=20000 cargo test --release -p mutrends-ingest --test fingerprint_properties`
 
+## Order of the runs (`crates/store/src/lineage.rs`, `crates/store/src/current.rs`)
+
+- `crates/store/tests/current_state_properties.rs` checks the rules of the current state on small
+  random commit graphs, with merges, commits without a run and runs recorded in any order.
+- When a review finds a bug, add a property there for the rule it breaks, or extend one, not just a
+  test of its example. Check that it fails without the fix. If it only fails in rare cases, change
+  what the test generates until they are common.
+- A property may leave out a known limitation, but only that case, and its docs name it.
+- Do the same for a new rule about which run comes first or counts, before the first review.
+- Before finishing a change there, run more cases:
+  `PROPTEST_CASES=20000 cargo test --release -p mutrends-store --test current_state_properties`
+
 ## Matching (`crates/store/src/history.rs`, `crates/ingest/src/matching.rs`, `crates/ingest/src/lines.rs`)
 
 - Same line, same history. Changed line, new mutant. These are the guarantees to protect:

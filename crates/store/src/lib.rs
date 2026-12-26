@@ -1,8 +1,8 @@
 //! SQLite cache: the schema and the rebuild from the archive.
 //!
 //! The database is derived data and can be deleted at any time. [`rebuild`] creates it from the
-//! archive alone, the repository only makes the histories more precise. `schema.sql` describes
-//! the tables. Its `PRAGMA user_version` is [`DB_VERSION`].
+//! archive alone, the repository only makes the histories more precise and shows which code is
+//! gone. `schema.sql` describes the tables. Its `PRAGMA user_version` is [`DB_VERSION`].
 //!
 //! # How mutants keep their identity
 //!
@@ -42,8 +42,29 @@
 //! a run is known: the base could be of a later commit. **The chain** is the tip, its base, the base
 //! of that and so on.
 //!
+//! **The head** is the newest commit that the state covers: that of the tip, or of a `diff` run
+//! that counts (see below) and comes after the runs of the tip's commit. Of those, one whose commit
+//! is an ancestor of that of another one is left out, and of the rest, it is the one recorded last,
+//! as for the tip.
+//!
 //! **Which mutants:** those the history has after the tip, which includes those of the files that
-//! later runs of the chain left out.
+//! later runs of the chain left out, except the **retired** ones: git shows that their code is gone
+//! or changed at the head. For each file, the commit of the run that reported it last is compared
+//! with the head:
+//!
+//! | Git shows | Mutants of the file |
+//! |---|---|
+//! | the same commit, or that the file didn't change | stay |
+//! | that the file is deleted or renamed | are all retired |
+//! | that it changed, and at the reporting commit it has the report's source | those on changed lines are retired |
+//! | that it changed, but it had other content than the report's source, as with Git LFS | stay, unchecked |
+//! | no answer: the repository doesn't have or can't read a commit or the file, or it is no regular file there | stay, unchecked |
+//!
+//! [`Summary::unchecked`] names the unchecked files. A line is changed as in the matching (see
+//! [`mutrends_ingest::matching`]), and a byte order mark is no change either. Only the two commits
+//! are compared, so a line that changed and changed back is unchanged. Retiring only changes
+//! `current_state`, not the history, so a revert brings a retired mutant back. Without a
+//! repository, none is retired.
 //!
 //! **Which runs count:** those of the chain, and the `diff` runs of clean commits on the main branch
 //! whose base is in the chain. A `diff` run doesn't count if its base is only the last run recorded
@@ -79,7 +100,10 @@
 //!   [`mutrends_ingest::scope`] can tell.
 //! - Every mutant of every report is in `results`, or counted in `skipped_files`.
 //! - No run has a mutant twice.
-//! - Every mutant that the history has after the tip is in `current_state` once, and no other.
+//! - Every mutant that the history has after the tip is in `current_state` once, unless it is
+//!   retired, and no other.
+//! - A mutant is only retired if git shows that its file is deleted or renamed, or that one of its
+//!   lines changed, between the commit that reported it last and the head.
 //! - `tested_run_id` never names a run that reused the result.
 //! - The tip is never of a commit that is an ancestor of that of another run in the history that
 //!   nothing continues in that sense, as far as the parents are known.
@@ -140,12 +164,24 @@
 //!
 //! The current state:
 //!
-//! - Mutants of deleted files, and of lines that only a `diff` run saw change, stay: nothing retires
-//!   them yet. So do those of a file that has none anymore, if the engine then leaves it out of its
-//!   report, as StrykerJS does.
 //! - A file that a full or incremental run reports but the rebuild skips (`skipped_files`) counts as
-//!   left out of the report. Its mutants and their statuses stay those of the earlier runs, until
-//!   such a run has the file again and it isn't skipped.
+//!   left out of the report. Its mutants and their statuses stay those of the earlier runs, apart
+//!   from the retired ones, until such a run has the file again and it isn't skipped.
+//! - Between a `diff` run that changes lines and the next full or incremental run, the old mutants
+//!   are retired and the new ones are not there yet.
+//! - A renamed file loses its mutants (task 13 of the roadmap).
+//! - The line diff can take one of two identical lines for the other, as in the matching, so the
+//!   mutant of the deleted one can stay, and that of the other one be retired.
+//! - A mutant whose line stays but whose node type changes, because of new code before it, stays
+//!   until a full or incremental run reports its file.
+//! - If the engine stops mutating a file that still exists, e.g. with other `mutate` patterns, its
+//!   mutants stay as long as their lines do: git can't show that.
+//! - If a file only starts to use a git filter such as Git LFS after its last report, its mutants
+//!   are retired.
+//! - If the main branch drops a commit (a force push) and a `diff` run of it was recorded last, that
+//!   commit is the head until a later run.
+//! - If the repository doesn't have the commit of a `diff` run, nothing may say that it is newer
+//!   than the tip. Then what it changed can stay, without the file being unchecked.
 //! - Mutants that only a `diff` run has are missing until the next full or incremental run. If that
 //!   one is of a later commit and reuses their result, `tested_run_id` is `NULL`.
 //! - Runs in the history that the tip doesn't lead back to don't count, nor do the `diff` runs that
@@ -197,6 +233,7 @@
 mod current;
 mod history;
 mod lineage;
+mod retire;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
@@ -206,6 +243,7 @@ use std::time::Duration;
 
 use mutrends_archive::{Archive, ArchiveError, Mode, Origin, RunId, RunMetadata, shown, shown_in};
 use mutrends_ingest::git::Commits;
+use mutrends_ingest::matching::Mutants;
 use mutrends_ingest::report::{MutantStatus, Report, ReportError};
 use rusqlite::{Connection, Transaction, params};
 use tempfile::NamedTempFile;
@@ -213,12 +251,13 @@ use tempfile::NamedTempFile;
 use crate::current::{Observations, Timeline};
 use crate::history::{History, Placed};
 use crate::lineage::{Cycle, Lineage, Node, lineage};
+use crate::retire::Retirement;
 
 /// The version of the database. Raise it whenever the same archive gives another one, so
 /// that readers can ask for a rebuild: if the schema, the matching, the fingerprints, the choice of
 /// the bases, the rules of the current state or those for reused results
 /// ([`mutrends_ingest::scope`]) change.
-pub const DB_VERSION: u32 = 4;
+pub const DB_VERSION: u32 = 5;
 
 // New fingerprints give other mutants: raise `DB_VERSION` along with them.
 const _: () = assert!(mutrends_ingest::fingerprint::VERSION == 1);
@@ -281,6 +320,9 @@ pub struct Summary {
     /// How many of those were tested by none of the runs that count, see the module docs. A run that
     /// doesn't count, such as one of a pull request, may have tested them.
     pub never_tested: usize,
+    /// The files of the current state that could not be compared with the head, by path, see the
+    /// module docs. Their mutants stay, even if their code is gone. Empty without a repository.
+    pub unchecked: Vec<Unchecked>,
     /// The files that runs have but the database doesn't, by path.
     pub skipped: Vec<Skipped>,
     /// The commits whose parents were needed but that the repository can't read, by id. The
@@ -307,6 +349,14 @@ pub struct Skipped {
     pub reason: String,
 }
 
+/// A file of which git can't tell whether its code is still there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unchecked {
+    pub path: String,
+    /// Why, for the first engine that has it.
+    pub reason: String,
+}
+
 /// A commit that the repository has but can't read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unreadable {
@@ -319,7 +369,8 @@ pub struct Unreadable {
 /// `main` is the branch whose full and incremental runs are the history, see the module docs.
 ///
 /// `commits` is the repository of the runs. Without it, or for commits it doesn't have or can't
-/// read, the runs' own records of their parents are used, which skip no commits without a run.
+/// read, the runs' own records of their parents are used, which skip no commits without a run, and
+/// no mutant is retired for what changed there.
 ///
 /// For the archive of a work tree, it also calls [`Archive::keep_out_of_git`], since the database
 /// is usually next to it.
@@ -576,8 +627,29 @@ fn fill(
         observations.add(i, &placed);
         writer.write(i, &ids[i], in_history, base, &run.metadata, placed)?;
     }
-    if let Some(tip) = lineage.tip {
-        writer.write_current(history.mutants_after(tip), &observations)?;
+    if let (Some(tip), Some(head)) = (lineage.tip, lineage.head) {
+        let mut retirement = Retirement::new(commits, &runs[head].commit);
+        let mut unchecked = BTreeMap::new();
+        for (path, file) in history.files_after(tip) {
+            let mutants = Mutants {
+                source: &file.source,
+                fingerprints: &file.fingerprints,
+            };
+            let reported = &runs[file.run].commit;
+            let stays = retirement
+                .stays(path, reported, &mutants)
+                .unwrap_or_else(|reason| {
+                    unchecked.entry(path.to_string()).or_insert(reason);
+                    vec![true; file.mutants.len()]
+                });
+            let left = file.mutants.iter().zip(stays);
+            let left = left.filter_map(|(&mutant, stays)| stays.then_some(mutant));
+            writer.write_current(left, file.run, &observations)?;
+        }
+        writer.summary.unchecked = unchecked
+            .into_iter()
+            .map(|(path, reason)| Unchecked { path, reason })
+            .collect();
     }
     Ok(())
 }
@@ -734,18 +806,19 @@ impl<'a> Writer<'a> {
         Ok(())
     }
 
-    /// Writes what holds for each of `mutants`, which come with the run that reported them last.
-    /// Their results must have been written.
+    /// Writes what holds for each of `mutants`, which the run `reported` reported last. Their
+    /// results must have been written.
     fn write_current(
         &mut self,
-        mutants: impl Iterator<Item = (usize, usize)>,
+        mutants: impl Iterator<Item = usize>,
+        reported: usize,
         observations: &Observations,
     ) -> rusqlite::Result<()> {
         let mut insert = self.transaction.prepare_cached(
             "INSERT INTO current_state (mutant_id, reported_run_id, status, tested_run_id)
              VALUES (?1, ?2, ?3, ?4)",
         )?;
-        for (mutant, reported) in mutants {
+        for mutant in mutants {
             let holds = observations
                 .get(mutant)
                 .expect("the run that reported it counts");

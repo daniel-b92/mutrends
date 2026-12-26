@@ -1,18 +1,21 @@
-//! Property tests for the rules of the table `current_state`: which run is the tip, and which
-//! result wins. See the section "Current state" in the module docs of the crate.
+//! Property tests for the rules of the table `current_state`: which run is the tip, which result
+//! wins, and which mutants are retired. See the section "Current state" in the module docs of the
+//! crate.
 //!
 //! The histories are small, but have merges, commits without a run, and runs that are recorded in
-//! any order. For each two runs, there is a mutant that only those two tested, so its row says which
-//! of them counts as later. Each rule is one `check_*` function, and compares the rows with the
-//! ancestors of the commits.
+//! any order. For each two runs, there is a mutant of `a.js` that only those two tested, so its row
+//! says which of them counts as later. `a.js` is not in the repository, so none of it is retired.
+//!
+//! The repository has other files: each commit changes one line of `lines.js` and deletes one of
+//! the `gone*.js` files. A merge has the changes of both parents, so whether code is still there at
+//! a commit follows from its ancestors.
+//!
+//! Each rule is one `check_*` function, and compares the rows with the ancestors of the commits.
 
 mod common;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
-use std::io::Write;
-use std::path::Path;
-use std::process::{Command, Stdio};
 
 use proptest::prelude::*;
 use proptest::sample::select;
@@ -20,7 +23,7 @@ use proptest::test_runner::Config;
 use rusqlite::Connection;
 use tempfile::TempDir;
 
-use common::{History, function, run, some};
+use common::{History, file, function, git, run, some};
 use mutrends_ingest::git::Commits;
 use mutrends_store::rebuild;
 
@@ -50,6 +53,9 @@ struct Case {
     /// The commit of each run and whether it is a `diff` run, in the order they are recorded in.
     /// The others are in the history.
     runs: Vec<(usize, bool)>,
+    /// Whether each run leaves `lines.js` out, as an engine does with a file without mutants. Only
+    /// matters for runs in the history.
+    without_lines: Vec<bool>,
 }
 
 fn cases() -> impl Strategy<Value = Case> {
@@ -68,7 +74,48 @@ fn cases() -> impl Strategy<Value = Case> {
         once.chain(again).collect::<Vec<_>>()
     });
     let runs = runs.prop_filter("no run", |runs| !runs.is_empty());
-    (graph, runs.prop_shuffle()).prop_map(|(graph, runs)| Case { graph, runs })
+    let without_lines = prop::collection::vec(prop::bool::weighted(0.3), COMMITS + 2);
+    (graph, runs.prop_shuffle(), without_lines).prop_map(|(graph, runs, without_lines)| Case {
+        graph,
+        runs,
+        without_lines,
+    })
+}
+
+/// The ancestors of each commit, without itself.
+fn ancestors(graph: &Graph) -> Vec<BTreeSet<usize>> {
+    let mut ancestors: Vec<BTreeSet<usize>> = Vec::new();
+    for parents in graph {
+        let further = parents.iter().flat_map(|&parent| &ancestors[parent]);
+        ancestors.push(parents.iter().chain(further).copied().collect());
+    }
+    ancestors
+}
+
+/// Whether the commit at `commit` has what the one at `change` changed.
+fn changed(ancestors: &[BTreeSet<usize>], commit: usize, change: usize) -> bool {
+    commit == change || ancestors[commit].contains(&change)
+}
+
+/// The files that the repository has at a commit, by path: `lines.js`, whose line `i` is changed by
+/// commit `i`, and `gone{i}.js`, which that commit deletes. `has` says whether the commit has the
+/// change of another one. All commits have that of the first, so `gone0.js` never exists.
+fn files_at(has: impl Fn(usize) -> bool) -> Vec<(String, String)> {
+    let lines: Vec<String> = (0..COMMITS)
+        .map(|line| {
+            let version = if has(line) { "new" } else { "old" };
+            format!("{version}{line}(v > 0);")
+        })
+        .collect();
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let gone = (0..COMMITS).filter(|&gone| !has(gone));
+    let gone = gone.map(|gone| {
+        let source = function("f", &["gone(v > 0);"]);
+        (format!("gone{gone}.js"), source)
+    });
+    std::iter::once(("lines.js".to_string(), function("f", &lines)))
+        .chain(gone)
+        .collect()
 }
 
 /// A repository with the commits of all graphs.
@@ -112,6 +159,11 @@ impl Repository {
             for (parent, command) in graph[commit].iter().zip(["from", "merge"]) {
                 import += &format!("{command} :{}\n", marks[&graph[..=*parent]]);
             }
+            import += "deleteall\n";
+            let ancestors = ancestors(graph);
+            for (path, source) in files_at(|change| changed(&ancestors, commit, change)) {
+                import += &format!("M 100644 inline {path}\ndata {}\n{source}\n", source.len());
+            }
             import += "\n";
         }
         let dir = TempDir::new().unwrap();
@@ -140,21 +192,6 @@ impl Repository {
     }
 }
 
-fn git(dir: &Path, arguments: &[&str], input: &str) {
-    let mut child = Command::new("git")
-        .args(arguments)
-        .current_dir(dir)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .stdin(Stdio::piped())
-        .spawn()
-        .expect("git is installed");
-    let mut stdin = child.stdin.take().unwrap();
-    stdin.write_all(input.as_bytes()).unwrap();
-    drop(stdin);
-    assert!(child.wait().unwrap().success(), "git {arguments:?}");
-}
-
 // --- What a rebuild makes of them -------------------------------------------------------------
 
 /// A case, and what `current_state` has for it. Runs are positions in `Case::runs`.
@@ -170,6 +207,8 @@ struct Rebuilt {
     tip: usize,
     /// The run that the status of the mutant of each pair is from.
     tested: BTreeMap<(usize, usize), Option<usize>>,
+    /// The rows of the other files: path, line and the run that reported it.
+    others: BTreeSet<(String, usize, usize)>,
 }
 
 /// The line of the mutant that only these two runs tested, or only one if they are the same.
@@ -204,12 +243,19 @@ impl Rebuilt {
                 let tested: Vec<&str> = tested.into_iter().map(|(&line, _)| line).collect();
                 history.add(run.diff(), &[some("a.js", &source, &tested)]);
             } else {
-                let file = others
+                let a = others
                     .into_iter()
                     .fold(some("a.js", &source, &lines), |file, (line, _)| {
                         file.reused(line, "Survived")
                     });
-                history.add(run.incremental(), &[file]);
+                let ancestors = ancestors(&case.graph);
+                let in_repository = files_at(|change| changed(&ancestors, commit, change));
+                let in_report = in_repository
+                    .iter()
+                    .filter(|(path, _)| path != "lines.js" || !case.without_lines[i])
+                    .map(|(path, source)| file(path, source));
+                let files: Vec<_> = std::iter::once(a).chain(in_report).collect();
+                history.add(run.incremental(), &files);
             }
         }
         let commits = Commits::open(repository.dir.path()).unwrap();
@@ -226,13 +272,29 @@ impl Rebuilt {
                 .collect()
         };
         let base = runs("SELECT base_run_id FROM runs ORDER BY id");
-        let tips = runs("SELECT DISTINCT reported_run_id FROM current_state");
-        // The mutants are in the order of their lines, one per pair.
-        let tested = runs(
-            "SELECT tested_run_id FROM current_state c
+        // The rows of `a.js`. Its mutants are in the order of their lines, one per pair.
+        const ROWS: &str = "FROM current_state c
              JOIN results r ON r.run_id = reported_run_id AND r.mutant_id = c.mutant_id
-             ORDER BY start_line",
-        );
+             JOIN files ON files.id = file_id";
+        let tips = runs(&format!(
+            "SELECT DISTINCT reported_run_id {ROWS} WHERE path = 'a.js'"
+        ));
+        let tested = runs(&format!(
+            "SELECT tested_run_id {ROWS} WHERE path = 'a.js' ORDER BY start_line"
+        ));
+        let others = db
+            .prepare(&format!(
+                "SELECT path, start_line, reported_run_id {ROWS} WHERE path != 'a.js'"
+            ))
+            .unwrap()
+            .query_map([], |row| {
+                let run: i64 = row.get(2)?;
+                let line: i64 = row.get(1)?;
+                Ok((row.get(0)?, line as usize, run as usize - 1))
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
         if case.runs.iter().all(|&(_, diff)| diff) {
             assert!(tips.is_empty() && tested.is_empty(), "{case:?}");
             return None;
@@ -240,17 +302,13 @@ impl Rebuilt {
         assert_eq!(tips.len(), 1, "the tip has all mutants: {case:?}");
         assert_eq!(tested.len(), pairs.len(), "one row per mutant: {case:?}");
 
-        let mut ancestors: Vec<BTreeSet<usize>> = Vec::new();
-        for parents in &case.graph {
-            let further = parents.iter().flat_map(|&parent| &ancestors[parent]);
-            ancestors.push(parents.iter().chain(further).copied().collect());
-        }
         Some(Self {
+            ancestors: ancestors(&case.graph),
             case,
-            ancestors,
             base,
             tip: tips[0].unwrap(),
             tested: pairs.into_iter().zip(tested).collect(),
+            others,
         })
     }
 
@@ -269,6 +327,25 @@ impl Rebuilt {
     /// Whether the commit of `run` is an ancestor of that of `other`.
     fn is_before(&self, run: usize, other: usize) -> bool {
         self.ancestors[self.commit(other)].contains(&self.commit(run))
+    }
+
+    /// The last run of the chain that `reports` a file.
+    fn reported(&self, reports: impl Fn(usize) -> bool) -> Option<usize> {
+        std::iter::successors(Some(self.tip), |&run| self.base[run]).find(|&run| reports(run))
+    }
+
+    /// The commit of a run that counts that contains those of all others that count, if there is
+    /// one.
+    fn newest(&self) -> Option<usize> {
+        let counted: Vec<usize> = self
+            .runs()
+            .filter(|&run| self.counts(run))
+            .map(|run| self.commit(run))
+            .collect();
+        counted.iter().copied().find(|&commit| {
+            let has = |&other| changed(&self.ancestors, commit, other);
+            counted.iter().all(has)
+        })
     }
 
     /// Whether the run is one of those the state is made of: those of the chain, and the `diff`
@@ -345,6 +422,36 @@ fn check_the_later_run_wins(rebuilt: &Rebuilt) -> Result<(), TestCaseError> {
     Ok(())
 }
 
+/// Of `lines.js` and the `gone*.js` files, the state has the mutants that the history has after the
+/// tip and whose code is still there at the newest commit that counts, and no others.
+///
+/// Without one commit that counts and contains all others, the one recorded last wins, which the
+/// unit tests of `lineage.rs` cover.
+fn check_only_code_that_is_still_there_stays(rebuilt: &Rebuilt) -> Result<(), TestCaseError> {
+    let Some(newest) = rebuilt.newest() else {
+        return Ok(());
+    };
+    let has = |commit, change| changed(&rebuilt.ancestors, commit, change);
+    let mut expected = BTreeSet::new();
+    if let Some(run) = rebuilt.reported(|run| !rebuilt.case.without_lines[run]) {
+        for line in 0..COMMITS {
+            if has(rebuilt.commit(run), line) == has(newest, line) {
+                // After the line with the name of the function.
+                expected.insert(("lines.js".to_string(), line + 2, run));
+            }
+        }
+    }
+    for gone in 0..COMMITS {
+        if let Some(run) = rebuilt.reported(|run| !has(rebuilt.commit(run), gone))
+            && !has(newest, gone)
+        {
+            expected.insert((format!("gone{gone}.js"), 2, run));
+        }
+    }
+    prop_assert_eq!(&rebuilt.others, &expected, "{:?}", rebuilt);
+    Ok(())
+}
+
 #[test]
 fn the_state_follows_the_order_of_the_commits() {
     let repository = Repository::new();
@@ -358,6 +465,7 @@ fn the_state_follows_the_order_of_the_commits() {
             check_no_run_is_after_the_tip(&rebuilt)?;
             check_only_runs_that_count_set_the_status(&rebuilt)?;
             check_the_later_run_wins(&rebuilt)?;
+            check_only_code_that_is_still_there_stays(&rebuilt)?;
         }
     });
 }

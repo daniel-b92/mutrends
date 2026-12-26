@@ -415,3 +415,50 @@ fn a_bare_repository_has_commits_but_no_root() {
     assert_eq!(commits.root(), None);
     assert_eq!(commits.parents(&head).unwrap(), Some(Vec::new()));
 }
+
+#[test]
+fn gives_the_content_of_files_at_commits() {
+    let dir = repo();
+    let first = git(dir.path(), &["rev-parse", "HEAD"]);
+    fs::write(dir.path().join("src/b.txt"), "changed\n").unwrap();
+    fs::remove_file(dir.path().join("a.txt")).unwrap();
+    let second = commit_all(dir.path());
+
+    let commits = commits(dir.path());
+
+    let file = |commit: &str, path| commits.file(commit, path).unwrap();
+    assert_eq!(file(&first, "a.txt"), Some(b"a\n".to_vec()));
+    assert_eq!(file(&first, "src/b.txt"), Some(b"b\n".to_vec()));
+    assert_eq!(file(&second, "src/b.txt"), Some(b"changed\n".to_vec()));
+    // Not there, a directory, or below a file.
+    assert_eq!(file(&second, "a.txt"), None);
+    assert_eq!(file(&second, "src"), None);
+    assert_eq!(file(&second, "src/b.txt/c"), None);
+    // A commit that the repository doesn't have, and an id that isn't one.
+    assert_eq!(file(&"1".repeat(40), "a.txt"), None);
+    assert_eq!(file("nothing", "a.txt"), None);
+}
+
+#[test]
+fn a_file_without_its_content_is_no_file() {
+    let dir = repo();
+    let first = git(dir.path(), &["rev-parse", "HEAD"]);
+    let blob = git(dir.path(), &["rev-parse", "HEAD:src/b.txt"]);
+    // As in a partial clone.
+    let object = format!(".git/objects/{}/{}", &blob[..2], &blob[2..]);
+    fs::remove_file(dir.path().join(object)).unwrap();
+
+    let found = commits(dir.path()).file(&first, "src/b.txt").unwrap();
+
+    assert_eq!(found, None);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlink_is_no_regular_file() {
+    let dir = repo();
+    std::os::unix::fs::symlink("a.txt", dir.path().join("link")).unwrap();
+    let commit = commit_all(dir.path());
+
+    assert_eq!(commits(dir.path()).file(&commit, "link").unwrap(), None);
+}

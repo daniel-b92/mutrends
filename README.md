@@ -99,8 +99,12 @@ count for the main branch tested the mutant: a reused result is no test, and run
 don't count. It is also set for mutants without a test result: those that a run reported as
 `NoCoverage` or `CompileError`, or a full or incremental one as `Ignored`. Runs with `--mode diff` of
 clean commits on the main branch update the table too, but only for mutants that a full or
-incremental run already has. So a mutant on a line that changed shows up there with the next of those
-runs. Mutants of deleted code aren't removed yet.
+incremental run already has.
+
+A mutant leaves the table when git shows that its file was deleted or renamed, or that its line
+changed. It is still in the history. The new mutant of a changed line shows up in the table with the
+next full or incremental run. If git can't tell, for example in a shallow clone or for files in
+Git LFS, the mutant stays, and `rebuild` warns you.
 
 The history is made of the full and incremental runs on your main branch. If that isn't called
 `main`, name it: `mutrends rebuild --main-branch master`. All other runs, such as those of pull

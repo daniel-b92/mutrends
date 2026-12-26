@@ -51,9 +51,10 @@
 //!
 //! # Reading the history
 //!
-//! [`Commits`] gives the parents of a commit and the files that differ between two commits, for
-//! the rebuild of the database. Unlike a run's state, both may be unknown: a shallow clone or
-//! garbage collection removes commits.
+//! [`Commits`] gives the parents of a commit, the files that differ between two commits and the
+//! content of a file at a commit, for the rebuild of the database. Unlike a run's state, all of
+//! them may be unknown: a shallow clone or garbage collection removes commits, and a partial clone
+//! leaves out files.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -272,6 +273,22 @@ impl Commits {
         Ok(Some(changes))
     }
 
+    /// The content of the file at `path` as the commit with the full id `commit` has it. The path
+    /// is relative to the top of the work tree and uses `/`.
+    ///
+    /// `None` if the repository doesn't have the commit or the file's content, or if the commit has
+    /// no regular file there.
+    pub fn file(&self, commit: &str, path: &str) -> Result<Option<Vec<u8>>, GitError> {
+        let Some(tree) = self.tree(commit)? else {
+            return Ok(None);
+        };
+        match file_in_tree(&self.repo, tree.id, path) {
+            Ok(content) => Ok(content),
+            Err(FileError::Missing) => Ok(None),
+            Err(FileError::Damaged(error)) => Err(self.read_error(&error)),
+        }
+    }
+
     fn commit(&self, id: &str) -> Result<Option<gix::Commit<'_>>, GitError> {
         let Ok(id) = gix::ObjectId::from_hex(id.as_bytes()) else {
             return Ok(None);
@@ -355,36 +372,59 @@ pub(crate) fn base(
         .map_err(|e| read(&e))?
         .detach();
     let source = |path: &String| {
-        let find = |id: gix::ObjectId| {
-            let object = repo.try_find_object(id).map_err(|e| read(&e))?;
-            object.ok_or_else(|| GitError::MissingObject {
+        file_in_tree(&repo, tree, path).map_err(|error| match error {
+            FileError::Missing => GitError::MissingObject {
                 name: name.to_string(),
                 commit: commit.to_string(),
                 path: path.clone(),
-            })
-        };
-        let (directories, file) = path.rsplit_once('/').unwrap_or(("", path));
-        let mut tree = find(tree)?.try_into_tree().map_err(|e| read(&e))?;
-        for directory in directories.split('/').filter(|name| !name.is_empty()) {
-            let entry = tree.find_entry(directory);
-            // A submodule is an entry too, but this repository doesn't have what it stands for.
-            let Some(entry) = entry.filter(|entry| entry.mode().is_tree()) else {
-                return Ok(None);
-            };
-            let id = entry.object_id();
-            tree = find(id)?.try_into_tree().map_err(|e| read(&e))?;
-        }
-        // Of a symlink, git only knows where it points to.
-        let Some(entry) = tree.find_entry(file).filter(|entry| entry.mode().is_blob()) else {
-            return Ok(None);
-        };
-        Ok(Some(find(entry.object_id())?.data.clone()))
+            },
+            FileError::Damaged(error) => read(&error),
+        })
     };
     let sources = paths.iter().map(source).collect::<Result<_, GitError>>()?;
     Ok(Base {
         commit: commit.to_string(),
         sources,
     })
+}
+
+/// Why a file of a tree could not be read.
+enum FileError {
+    /// The repository doesn't have one of the objects on the way to it.
+    Missing,
+    /// It has them, but can't read one.
+    Damaged(Box<dyn std::error::Error + Send + Sync>),
+}
+
+/// The content of the file at `path` below the tree `tree`, or `None` if there is no regular file.
+/// The path uses `/`.
+fn file_in_tree(
+    repo: &gix::Repository,
+    tree: gix::ObjectId,
+    path: &str,
+) -> Result<Option<Vec<u8>>, FileError> {
+    let damaged = |e| FileError::Damaged(e);
+    let find = |id: gix::ObjectId| {
+        let object = repo.try_find_object(id).map_err(|e| damaged(e.into()))?;
+        object.ok_or(FileError::Missing)
+    };
+    let find_tree = |id| find(id)?.try_into_tree().map_err(|e| damaged(e.into()));
+    let (directories, file) = path.rsplit_once('/').unwrap_or(("", path));
+    let mut tree = find_tree(tree)?;
+    for directory in directories.split('/').filter(|name| !name.is_empty()) {
+        let entry = tree.find_entry(directory);
+        // A submodule is an entry too, but this repository doesn't have what it stands for.
+        let Some(entry) = entry.filter(|entry| entry.mode().is_tree()) else {
+            return Ok(None);
+        };
+        let id = entry.object_id();
+        tree = find_tree(id)?;
+    }
+    // Of a symlink, git only knows where it points to.
+    let Some(entry) = tree.find_entry(file).filter(|entry| entry.mode().is_blob()) else {
+        return Ok(None);
+    };
+    Ok(Some(find(entry.object_id())?.data.clone()))
 }
 
 /// What git knows about a path.

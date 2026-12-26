@@ -150,6 +150,44 @@ fn a_run_of_a_commit_that_a_merge_leads_past_does_not_replace_the_state() {
 }
 
 #[test]
+fn a_diff_run_of_a_merge_overrides_the_runs_that_it_contains() {
+    let source = function("f", &[A]);
+    let killed = || file("a.js", &source).status(A, "Killed");
+    // The first parent can lead past commit 2 (`git pull`), or the other one.
+    for parents in ["1 2", "2 1"] {
+        let history = History::new();
+        history.add(run("1", ""), &[file("a.js", &source)]);
+        history.add(run("2", "1"), &[file("a.js", &source)]);
+        history.add(run("m", parents).diff(), &[killed()]);
+
+        let expected = [holds(2, "Killed", Some(2))];
+        assert_eq!(current(&history.rebuild()), expected, "{parents}");
+    }
+
+    // Not those that it doesn't contain, also if it is recorded later.
+    let history = History::new();
+    history.add(run("1", ""), &[file("a.js", &source)]);
+    history.add(run("2", "1"), &[file("a.js", &source)]);
+    history.add(run("s", "1").diff(), &[killed()]);
+
+    let expected = [holds(2, "Survived", Some(1))];
+    assert_eq!(current(&history.rebuild()), expected);
+}
+
+#[test]
+fn a_mutant_outside_the_diff_of_a_diff_run_is_not_ignored() {
+    let source = function("f", &[A]);
+    let history = History::new();
+    history.add(run("1", ""), &[file("a.js", &source).status(A, "Pending")]);
+    let ignored = file("a.js", &source).status(A, "Ignored");
+    history.add(run("2", "1").diff(), &[ignored]);
+
+    let db = history.rebuild();
+
+    assert_eq!(current(&db), [holds(2, "Pending", None)]);
+}
+
+#[test]
 fn runs_of_the_same_commit_count_in_the_order_they_were_recorded() {
     let source = function("f", &[A]);
     let full = || (run("1", ""), "Survived");

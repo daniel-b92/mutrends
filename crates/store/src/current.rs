@@ -21,7 +21,8 @@ pub(crate) struct Node<'a> {
 /// When a run tested, as far as the current state goes. Later is greater.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Key {
-    /// The position in the chain of the commit of the run, or of its base for a `diff` run.
+    /// The position in the chain of the commit of the run, or for a `diff` run, of the latest
+    /// commit of the chain that it contains.
     commit: usize,
     /// Whether this is a `diff` run of a commit after that one.
     after: bool,
@@ -46,14 +47,10 @@ pub(crate) struct Timeline {
 impl Timeline {
     /// The timeline of `runs`, which are in the order they were recorded in.
     pub(crate) fn new(runs: &[Node], lineage: &Lineage) -> Self {
-        let base = &lineage.base;
-        // The tip, its base, the base of that and so on, the earliest first.
-        let mut chain: Vec<usize> = std::iter::successors(lineage.tip, |&run| base[run]).collect();
-        chain.reverse();
         // The runs of a commit follow each other in the chain.
         let mut commits = HashMap::new();
         let mut counted = vec![None; runs.len()];
-        for (position, &run) in chain.iter().enumerate() {
+        for (position, &run) in lineage.chain.iter().enumerate() {
             let commit = *commits.entry(runs[run].commit).or_insert(position);
             counted[run] = Some(Counted {
                 key: Key {
@@ -71,14 +68,18 @@ impl Timeline {
                 continue;
             }
             // A base is in the history, so if it counts, it is in the chain.
-            let Some((base, of_base)) = base[run].and_then(|base| Some((base, counted[base]?)))
-            else {
+            let Some(base) = lineage.base[run].filter(|&base| counted[base].is_some()) else {
+                continue;
+            };
+            // Only a cycle in damaged metadata leads to the base but to no run of the chain.
+            let follows = lineage.follows[run].unwrap_or(base);
+            let Some(Counted { key, .. }) = counted[follows] else {
                 continue;
             };
             counted[run] = Some(Counted {
                 key: Key {
-                    commit: of_base.key.commit,
-                    after: node.commit != runs[base].commit,
+                    commit: key.commit,
+                    after: node.commit != runs[follows].commit,
                     recorded: run,
                 },
                 diff: true,
@@ -91,7 +92,7 @@ impl Timeline {
 /// How much a result says. Higher wins.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Rank {
-    /// The run has no outcome for the mutant.
+    /// The run has no outcome for the mutant, although it is one of its mutants.
     Untested,
     /// The run took the result over from an earlier one.
     Reused,
@@ -99,11 +100,9 @@ enum Rank {
 }
 
 impl Rank {
-    fn of(status: MutantStatus, reused: bool, diff: bool) -> Self {
+    fn of(status: MutantStatus, reused: bool) -> Self {
         match status {
             MutantStatus::Pending => Self::Untested,
-            // Stryker.NET reports every mutant outside its `--since` diff like that.
-            MutantStatus::Ignored if diff => Self::Untested,
             _ if reused => Self::Reused,
             _ => Self::Observed,
         }
@@ -154,7 +153,12 @@ impl Observations {
         let Some(Counted { key, diff }) = self.timeline.runs[run] else {
             return;
         };
-        let rank = Rank::of(status, reused, diff);
+        // Stryker.NET reports every mutant outside its `--since` diff like that, so it says nothing.
+        // The run of the chain that has the mutant always has a result.
+        if diff && status == MutantStatus::Ignored {
+            return;
+        }
+        let rank = Rank::of(status, reused);
         if self.best.len() <= mutant {
             self.best.resize(mutant + 1, None);
         }
@@ -200,15 +204,22 @@ mod tests {
         }
     }
 
-    /// The timeline of `runs` with these bases, none of them guessed.
-    fn timeline(runs: &[Node], base: &[Option<usize>], tip: Option<usize>) -> Timeline {
-        let lineage = Lineage {
+    /// A lineage with these bases, none of them guessed. Each run follows its base.
+    fn lineage(base: &[Option<usize>], tip: Option<usize>) -> Lineage {
+        let mut chain: Vec<usize> = std::iter::successors(tip, |&run| base[run]).collect();
+        chain.reverse();
+        Lineage {
             base: base.to_vec(),
-            guessed: vec![false; runs.len()],
+            guessed: vec![false; base.len()],
             tip,
+            chain,
+            follows: base.to_vec(),
             order: Vec::new(),
-        };
-        Timeline::new(runs, &lineage)
+        }
+    }
+
+    fn timeline(runs: &[Node], base: &[Option<usize>], tip: Option<usize>) -> Timeline {
+        Timeline::new(runs, &lineage(base, tip))
     }
 
     /// The runs that count, the earliest first.
@@ -254,11 +265,9 @@ mod tests {
     fn a_diff_run_with_a_guessed_base_does_not_count() {
         let runs = [other("b"), diff("a"), other("d"), diff("e")];
         let lineage = Lineage {
-            base: vec![None, Some(0), Some(0), Some(2)],
             // A run of the chain counts anyway.
             guessed: vec![false, true, true, false],
-            tip: Some(2),
-            order: Vec::new(),
+            ..lineage(&[None, Some(0), Some(0), Some(2)], Some(2))
         };
 
         assert_eq!(counted(&Timeline::new(&runs, &lineage)), [0, 2, 3]);
@@ -275,6 +284,19 @@ mod tests {
         // The `diff` run of `a` itself counts in the order it was recorded in, that of `b` after all
         // runs of `a`.
         assert_eq!(counted(&timeline), [0, 3, 4, 2, 1]);
+    }
+
+    #[test]
+    fn a_diff_run_of_a_merge_counts_after_the_latest_run_that_it_contains() {
+        // `d` merges `c`, but is compared with `a`, and so is `b`.
+        let runs = [other("a"), other("c"), diff("d"), diff("b"), other("e")];
+        let base = [None, Some(0), Some(0), Some(0), Some(1)];
+        let lineage = Lineage {
+            follows: vec![None, None, Some(1), Some(0), None],
+            ..lineage(&base, Some(4))
+        };
+
+        assert_eq!(counted(&Timeline::new(&runs, &lineage)), [0, 3, 1, 2, 4]);
     }
 
     /// What holds for a mutant with these results of the runs `a`, a `diff` run of `b` and `c`.
@@ -321,6 +343,12 @@ mod tests {
         assert_eq!(holds(&[reused, (2, Pending, false)]), Some((Killed, None)));
         assert_eq!(holds(&[reused, (1, Ignored, false)]), Some((Killed, None)));
         assert_eq!(holds(&[(2, Pending, false)]), Some((Pending, None)));
+        // It may only be outside the diff.
+        let pending = (0, Pending, false);
+        assert_eq!(
+            holds(&[pending, (1, Ignored, false)]),
+            Some((Pending, None))
+        );
         // Only in a `diff` run.
         assert_eq!(
             holds(&[reused, (2, Ignored, false)]),

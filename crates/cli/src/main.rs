@@ -40,8 +40,9 @@ enum Command {
 
 #[derive(Args)]
 struct RebuildArgs {
-    /// The branch whose full and incremental runs are the history. Runs of other branches, such as
-    /// those of pull requests, and runs with `--mode diff` are only compared with it.
+    /// The branch whose full and incremental runs are the history. Its runs with `--mode diff` are
+    /// not part of it, but update the current state. Runs of other branches, such as those of pull
+    /// requests, are only compared with the history.
     #[arg(long, value_name = "BRANCH", default_value = "main",
           value_parser = NonEmptyStringValueParser::new())]
     main_branch: String,
@@ -281,7 +282,7 @@ fn run_rebuild(main: &str) -> Result<(), Box<dyn Error>> {
         let _ = writeln!(
             io::stderr(),
             "warning: {} could not be read from the repository, so mutants may have lost their \
-             history there. The first is {}: {}",
+             history there, or the current state may not be the latest. The first is {}: {}",
             count(summary.unreadable.len(), "commit"),
             first.commit,
             first.reason
@@ -333,7 +334,7 @@ fn print_rebuilt(out: &mut impl Write, summary: &Summary) -> io::Result<()> {
         let untested = summary.never_tested;
         writeln!(
             out,
-            "  untested: {untested} of them, not tested by any stored run"
+            "  untested: {untested} of them, not tested by any run that counts for the main branch"
         )?;
     }
     if summary.reused > 0 {

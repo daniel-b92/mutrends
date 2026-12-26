@@ -217,7 +217,7 @@ fn a_diff_run_on_main_updates_the_current_state() {
 }
 
 #[test]
-fn counts_the_mutants_that_no_stored_run_tested() {
+fn counts_the_mutants_that_no_run_of_the_main_branch_tested() {
     let repo = Repo::new(&["src/a.js"]);
     let mut report = report(&["src/a.js"]);
     report["files"]["src/a.js"]["mutants"][0]["status"] = "Pending".into();
@@ -227,7 +227,7 @@ fn counts_the_mutants_that_no_stored_run_tested() {
 
     assert!(
         summary.contains(
-            "  current:  1 mutant: 1 Pending\n  untested: 1 of them, not tested by any stored run\n"
+            "  current:  1 mutant: 1 Pending\n  untested: 1 of them, not tested by any run that counts for the main branch\n"
         ),
         "{summary}"
     );

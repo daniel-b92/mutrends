@@ -55,16 +55,17 @@
 //! |---|---|---|
 //! | observed | all that are not below, also `NoCoverage`, `CompileError` and `Ignored` | yes |
 //! | reused | those marked as `reused` | no |
-//! | untested | `Pending`, and `Ignored` in a `diff` run | no |
+//! | untested | `Pending` | no |
 //!
 //! So an observed result wins over any later reused one. Without an observed one, the status is
-//! known and `tested_run_id` is `NULL`. `Ignored` in a `diff` run has a rule of its own, since
-//! Stryker.NET reports every mutant outside its `--since` diff like that.
+//! known and `tested_run_id` is `NULL`. `Ignored` in a `diff` run never counts, since Stryker.NET
+//! reports every mutant outside its `--since` diff like that.
 //!
 //! **Which run is later** doesn't depend on the order of processing, since a `diff` run can be
-//! ingested late. A run counts at the place of its commit in the chain, a `diff` run at that of its
-//! base: after all runs of that commit if it is of a later one. Runs at the same place count in the
-//! order they were recorded.
+//! ingested late. A run counts at the place of its commit in the chain. A `diff` run counts at that
+//! of the latest commit of the chain that is its own or an ancestor of it: after all runs of that
+//! commit if its own is another one. After a merge, that commit can be a later one than its base,
+//! whichever parent leads to it. Runs at the same place count in the order they were recorded.
 //!
 //! # Guarantees
 //!
@@ -132,7 +133,8 @@
 //! The current state:
 //!
 //! - Mutants of deleted files, and of lines that only a `diff` run saw change, stay: nothing retires
-//!   them yet.
+//!   them yet. So do those of a file that has none anymore, if the engine then leaves it out of its
+//!   report, as StrykerJS does.
 //! - Mutants that only a `diff` run has are missing until the next full or incremental run. If that
 //!   one is of a later commit and reuses their result, `tested_run_id` is `NULL`.
 //! - Runs in the history that the tip doesn't lead back to don't count, nor do the `diff` runs that
@@ -140,9 +142,13 @@
 //! - If the repository doesn't have the commits between two runs, such as in a shallow clone, an old
 //!   commit that a merge led past can still become the tip when it runs again, until the next run on
 //!   the main branch. `diff` runs can then stop counting, until the next full or incremental run.
-//! - `diff` runs with the same base count in the order they were recorded, also if one is of an
-//!   older commit. One of a commit that the main branch dropped still counts if its base is in the
-//!   chain.
+//!   One of a merge can also count as older than a run whose commit it contains.
+//! - If the main branch drops a commit (a force push) and a full or incremental run of it is
+//!   recorded after those of the new commits, that run is the tip: nothing says which of the two the
+//!   branch still has. The state is then that of the dropped commit, until the next full or
+//!   incremental run on the main branch.
+//! - `diff` runs at the same place count in the order they were recorded, also if one is of an older
+//!   commit. One of a commit that the main branch dropped still counts if its base is in the chain.
 //! - A mutant that a `diff` run really ignores keeps its old status until the next full run.
 //! - What [`mutrends_ingest::scope`] takes for fresh by mistake counts as observed, such as a reused
 //!   `NoCoverage` of StrykerJS.
@@ -158,7 +164,8 @@
 //!   passes its history on, and a renamed file or code that moves to another file loses it.
 //! - In a `diff` run, a mutant that isn't on an unchanged line is never taken for one that the base
 //!   has. If a revert moves a line back to where it was, its mutant can count as new there, although
-//!   a full run would find it by the source. This only affects the results of that run.
+//!   a full run would find it by the source. The current state then misses its result: the mutant
+//!   keeps the older status, also if later runs reuse the new one.
 //! - If a revert brings back the exact source of a file, the mutants that the base doesn't have are
 //!   those of the last processed run in the history with that source. If the file had it more than
 //!   once, identical mutants can get each other's history. Matches with the base come first, so if
@@ -248,12 +255,13 @@ pub struct Summary {
     pub reused: usize,
     /// How many mutants of the current state have each status, see the module docs.
     pub current: BTreeMap<MutantStatus, usize>,
-    /// How many of those no run tested.
+    /// How many of those were tested by none of the runs that count, see the module docs. A run that
+    /// doesn't count, such as one of a pull request, may have tested them.
     pub never_tested: usize,
     /// The files that runs have but the database doesn't, by path.
     pub skipped: Vec<Skipped>,
     /// The commits whose parents were needed but that the repository can't read, by id. The
-    /// histories can be less precise there.
+    /// histories and the current state can be less precise there.
     pub unreadable: Vec<Unreadable>,
     /// The directory with what is left of the old database, if it could not be deleted.
     pub leftover: Option<PathBuf>,
@@ -314,6 +322,7 @@ pub fn rebuild(
             commit: &run.commit,
             parents: &run.parents,
             in_history: in_history(run, main),
+            main_diff: is_main_diff(run, main),
         })
         .collect();
     // By commit, since the lineage can ask for one twice.

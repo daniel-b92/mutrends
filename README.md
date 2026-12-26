@@ -94,12 +94,13 @@ StrykerJS 10.1, this only works for results from outside the diff. The database 
 `rebuild` again after new runs, and delete it whenever you like.
 
 The table `current_state` says what holds now for each mutant of your main branch: its last known
-status, and the run that status is from (`tested_run_id`). That is `NULL` if no stored run tested the
-mutant, since a reused result never counts as a test. It is also set for mutants without a test
-result: those that a run reported as `NoCoverage` or `CompileError`, or a full or incremental one as
-`Ignored`. Runs with `--mode diff` of clean commits on the main branch update the table too, but only
-for mutants that a full or incremental run already has. So a mutant on a line that changed shows up
-there with the next of those runs. Mutants of deleted code aren't removed yet.
+status, and the run that status is from (`tested_run_id`). That is `NULL` if none of the runs that
+count for the main branch tested the mutant: a reused result is no test, and runs of pull requests
+don't count. It is also set for mutants without a test result: those that a run reported as
+`NoCoverage` or `CompileError`, or a full or incremental one as `Ignored`. Runs with `--mode diff` of
+clean commits on the main branch update the table too, but only for mutants that a full or
+incremental run already has. So a mutant on a line that changed shows up there with the next of those
+runs. Mutants of deleted code aren't removed yet.
 
 The history is made of the full and incremental runs on your main branch. If that isn't called
 `main`, name it: `mutrends rebuild --main-branch master`. All other runs, such as those of pull

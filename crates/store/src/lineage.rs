@@ -16,6 +16,8 @@ pub(crate) struct Node<'a> {
     pub parents: &'a [String],
     /// Whether the run is part of the history, so that others can continue it.
     pub in_history: bool,
+    /// Whether this is a `diff` run of a clean commit on the main branch.
+    pub main_diff: bool,
 }
 
 /// The runs as positions in the order they were recorded in.
@@ -29,6 +31,12 @@ pub(crate) struct Lineage {
     /// The run in the history that has its latest state: of those that no other run in the history
     /// continues and whose commit isn't an ancestor of that of another one, the one recorded last.
     pub tip: Option<usize>,
+    /// The tip, its base, the base of that and so on, the earliest first.
+    pub chain: Vec<usize>,
+    /// For each `diff` run on the main branch, the latest run of the chain whose commit is its own
+    /// or an ancestor of it. That can be a later one than its base, which only follows the first
+    /// parent of a merge if that leads to a run.
+    pub follows: Vec<Option<usize>>,
     /// All runs, each after its base, and otherwise in the order they were recorded in.
     pub order: Vec<usize>,
 }
@@ -96,11 +104,16 @@ pub(crate) fn lineage(
     }
 
     let tip = history.tip(runs, &base);
+    let mut chain: Vec<usize> = std::iter::successors(tip, |&run| base[run]).collect();
+    chain.reverse();
+    let follows = history.follows(runs, &chain);
     let order = order(&base);
     Ok(Lineage {
         base,
         guessed,
         tip,
+        chain,
+        follows,
         order,
     })
 }
@@ -263,6 +276,72 @@ impl<F: FnMut(&str) -> Option<Vec<String>>> Commits<'_, F> {
         // Only a cycle in damaged metadata leaves none.
         latest.or(candidates.first()).copied()
     }
+
+    /// See [`Lineage::follows`].
+    fn follows(&mut self, runs: &[Node], chain: &[usize]) -> Vec<Option<usize>> {
+        // By commit, the position in `chain` of the last run that it has or leads back to. A commit
+        // of the chain needs no look at its parents: they only lead to earlier ones.
+        let mut latest: HashMap<String, Option<usize>> = chain
+            .iter()
+            .enumerate()
+            .map(|(position, &run)| (runs[run].commit.to_string(), Some(position)))
+            .collect();
+        let mut follows = vec![None; runs.len()];
+        for (follows, run) in follows.iter_mut().zip(runs) {
+            if !run.main_diff {
+                continue;
+            }
+            let position = match latest.get(run.commit) {
+                Some(&known) => known,
+                None => {
+                    // As for its base, what the run recorded only counts for itself.
+                    let parents = self.parents(run.commit);
+                    let parents = parents.unwrap_or_else(|| run.parents.to_vec());
+                    let found = parents.iter().map(|p| self.latest(p, &mut latest));
+                    found.max().flatten()
+                }
+            };
+            *follows = position.map(|position| chain[position]);
+        }
+        follows
+    }
+
+    /// The greatest position in `latest` that `commit` or an ancestor of it has. Adds what it finds
+    /// to `latest`.
+    ///
+    /// Without recursion, like [`Commits::nearest`].
+    fn latest(
+        &mut self,
+        commit: &str,
+        latest: &mut HashMap<String, Option<usize>>,
+    ) -> Option<usize> {
+        // The commits on the way from `commit`, each with its parents that are left to look at and
+        // the greatest position so far. The first entry only stands for whoever asks.
+        let mut path = vec![(None, vec![commit.to_string()].into_iter(), None)];
+        loop {
+            let (_, parents, greatest) = path.last_mut()?;
+            if let Some(parent) = parents.next() {
+                if let Some(&known) = latest.get(&parent) {
+                    *greatest = known.max(*greatest);
+                } else if self.nearest.get(&parent) != Some(&None) {
+                    // From the start, so that even a cycle in damaged metadata ends.
+                    latest.insert(parent.clone(), None);
+                    let parents = self.parents(&parent).unwrap_or_default().into_iter();
+                    path.push((Some(parent), parents, None));
+                }
+                // Else it leads to no run at all.
+                continue;
+            }
+            let (commit, _, found) = path.pop()?;
+            let Some(commit) = commit else {
+                return found;
+            };
+            latest.insert(commit, found);
+            if let Some((_, _, greatest)) = path.last_mut() {
+                *greatest = found.max(*greatest);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -277,7 +356,8 @@ mod tests {
         Spec(commit, parents, true)
     }
 
-    /// A run of a pull request, or an ephemeral one.
+    /// A run outside the history. It is a `diff` run on the main branch, which only matters for
+    /// [`Lineage::follows`].
     fn other(commit: &'static str, parents: &'static str) -> Spec {
         Spec(commit, parents, false)
     }
@@ -296,6 +376,7 @@ mod tests {
                 commit,
                 parents,
                 in_history,
+                main_diff: !in_history,
             })
             .collect();
         lineage(&nodes, |commit| {
@@ -558,6 +639,86 @@ mod tests {
     }
 
     #[test]
+    fn a_diff_run_follows_the_latest_run_that_its_commit_contains() {
+        // `d` merges `c`, but its first parent, the local commit `s`, leads past it.
+        let repository = [("s", "a"), ("d", "s y"), ("y", "c"), ("e", "d")];
+        let runs = [
+            on_main("a", ""),
+            on_main("c", "b"),
+            on_main("b", "a"),
+            other("d", "s y"),
+            other("e", "d"),
+            other("s", "a"),
+            other("c", "b"),
+        ];
+
+        let found = with(&runs, &repository);
+
+        assert_eq!(found.chain, [0, 2, 1]);
+        assert_eq!(found.base[3..], [Some(0), Some(0), Some(0), Some(1)]);
+        assert_eq!(found.follows[..3], [None; 3]);
+        assert_eq!(found.follows[3..], [Some(1), Some(1), Some(0), Some(1)]);
+        // Without the repository, only its own parents are known.
+        let runs = [on_main("a", ""), on_main("c", "a"), other("d", "a c")];
+        assert_eq!(with(&runs, &[]).follows[2], Some(1));
+    }
+
+    #[test]
+    fn a_diff_run_only_follows_runs_of_the_chain() {
+        // `x` was dropped from the main branch, or a merge led past it.
+        let runs = [
+            on_main("a", ""),
+            on_main("x", "a"),
+            on_main("c", "a"),
+            other("d", "a x"),
+            other("n", "?"),
+        ];
+
+        let found = with(&runs, &[]);
+
+        assert_eq!(found.chain, [0, 2]);
+        assert_eq!(found.follows[3..], [Some(0), None]);
+    }
+
+    #[test]
+    fn a_cycle_ends_when_looking_for_the_run_that_a_diff_run_follows() {
+        let runs = [on_main("a", ""), other("d", "a x")];
+
+        let found = with(&runs, &[("x", "y"), ("y", "x a")]);
+
+        assert_eq!(found.follows, [None, Some(0)]);
+    }
+
+    #[test]
+    fn the_commits_of_a_long_side_branch_are_read_once_for_all_diff_runs() {
+        // A branch of 100,000 commits from the root `0`, merged into each of the commits with a run.
+        let parents = split("m 100000");
+        let diff = |commit| Node {
+            commit,
+            parents: &parents,
+            in_history: false,
+            main_diff: true,
+        };
+        let main = Node {
+            commit: "m",
+            parents: &[],
+            in_history: true,
+            main_diff: false,
+        };
+        let mut calls = 0;
+
+        let found = lineage(&[main, diff("d"), diff("e")], |commit| {
+            calls += 1;
+            let commit: u32 = commit.parse().ok()?;
+            Some(commit.checked_sub(1).iter().map(u32::to_string).collect())
+        })
+        .unwrap();
+
+        assert_eq!(found.follows, [None, Some(0), Some(0)]);
+        assert!(calls < 100_020, "{calls}");
+    }
+
+    #[test]
     fn a_long_history_does_not_overflow() {
         let mut calls = 0;
         let parents = split("99999");
@@ -565,6 +726,7 @@ mod tests {
             commit: "100000",
             parents: &parents,
             in_history: true,
+            main_diff: false,
         }];
 
         let found = lineage(&nodes, |commit| {

@@ -7,8 +7,12 @@
 //! says which of them counts as later. `a.js` is not in the repository, so none of it is retired.
 //!
 //! The repository has other files: each commit changes one line of `lines.js` and deletes one of
-//! the `gone*.js` files. A merge has the changes of both parents, so whether code is still there at
-//! a commit follows from its ancestors.
+//! the `gone*.js` files, or replaces it by a submodule. A merge has the changes of both parents, so
+//! whether code is still there at a commit follows from its ancestors.
+//!
+//! For what git can't tell, `filtered.js` and `empty.js` have other content in the repository than in
+//! the reports, as with Git LFS, and the repository can lack the last commits. `empty.js` has no
+//! mutants.
 //!
 //! Each rule is one `check_*` function, and compares the rows with the ancestors of the commits.
 
@@ -56,6 +60,18 @@ struct Case {
     /// Whether each run leaves `lines.js` out, as an engine does with a file without mutants. Only
     /// matters for runs in the history.
     without_lines: Vec<bool>,
+    /// The repository doesn't have the commits from this one on.
+    missing_from: usize,
+}
+
+/// The first commit from `wanted` on that the repository can lack without the order of the runs
+/// becoming unknown: that one and all after it have a run in the history, which recorded their
+/// parents. The others are known limitations: a missing commit of only a `diff` run, and one between
+/// two runs.
+fn missing_from(wanted: usize, runs: &[(usize, bool)]) -> usize {
+    let can_be_missing = |&commit: &usize| runs.contains(&(commit, false));
+    let missing = (wanted..COMMITS).rev().take_while(can_be_missing);
+    missing.last().unwrap_or(COMMITS)
 }
 
 fn cases() -> impl Strategy<Value = Case> {
@@ -75,11 +91,15 @@ fn cases() -> impl Strategy<Value = Case> {
     });
     let runs = runs.prop_filter("no run", |runs| !runs.is_empty());
     let without_lines = prop::collection::vec(prop::bool::weighted(0.3), COMMITS + 2);
-    (graph, runs.prop_shuffle(), without_lines).prop_map(|(graph, runs, without_lines)| Case {
-        graph,
-        runs,
-        without_lines,
-    })
+    let missing = prop_oneof![2 => Just(COMMITS), 1 => 0..COMMITS];
+    (graph, runs.prop_shuffle(), without_lines, missing).prop_map(
+        |(graph, runs, without_lines, missing)| Case {
+            graph,
+            missing_from: missing_from(missing, &runs),
+            runs,
+            without_lines,
+        },
+    )
 }
 
 /// The ancestors of each commit, without itself.
@@ -97,8 +117,8 @@ fn changed(ancestors: &[BTreeSet<usize>], commit: usize, change: usize) -> bool 
     commit == change || ancestors[commit].contains(&change)
 }
 
-/// The files that the repository has at a commit, by path: `lines.js`, whose line `i` is changed by
-/// commit `i`, and `gone{i}.js`, which that commit deletes. `has` says whether the commit has the
+/// The files that the repository has at a commit as the reports have them, by path: `lines.js`, whose
+/// line `i` is changed by commit `i`, and `gone{i}.js`, which that commit deletes. `has` says whether the commit has the
 /// change of another one. All commits have that of the first, so `gone0.js` never exists.
 fn files_at(has: impl Fn(usize) -> bool) -> Vec<(String, String)> {
     let lines: Vec<String> = (0..COMMITS)
@@ -117,6 +137,15 @@ fn files_at(has: impl Fn(usize) -> bool) -> Vec<(String, String)> {
         .chain(gone)
         .collect()
 }
+
+/// Whether a submodule takes the place of `gone{gone}.js`, once that is gone.
+fn becomes_submodule(gone: usize) -> bool {
+    gone % 2 == 1
+}
+
+/// The files whose content in the repository isn't that of the reports. It is another one at each
+/// commit.
+const FILTERED: [&str; 2] = ["filtered.js", "empty.js"];
 
 /// A repository with the commits of all graphs.
 struct Repository {
@@ -161,8 +190,17 @@ impl Repository {
             }
             import += "deleteall\n";
             let ancestors = ancestors(graph);
-            for (path, source) in files_at(|change| changed(&ancestors, commit, change)) {
+            let has = |change: usize| changed(&ancestors, commit, change);
+            let pointer: String = (0..COMMITS)
+                .map(|i| if has(i) { '1' } else { '0' })
+                .collect();
+            let filtered = FILTERED.map(|path| (path.to_string(), pointer.clone()));
+            for (path, source) in files_at(has).into_iter().chain(filtered) {
                 import += &format!("M 100644 inline {path}\ndata {}\n{source}\n", source.len());
+            }
+            for gone in (0..COMMITS).filter(|&gone| has(gone) && becomes_submodule(gone)) {
+                // Git doesn't need to have the commit of a submodule.
+                import += &format!("M 160000 {} gone{gone}.js\n", "1".repeat(40));
             }
             import += "\n";
         }
@@ -187,8 +225,12 @@ impl Repository {
         Self { dir, ids }
     }
 
-    fn id(&self, graph: &Graph, commit: usize) -> &str {
-        &self.ids[&graph[..=commit]]
+    /// The id of a commit of the case. The repository has none like that if it is missing.
+    fn id(&self, case: &Case, commit: usize) -> String {
+        if commit >= case.missing_from {
+            return format!("{commit:0>40}");
+        }
+        self.ids[&case.graph[..=commit]].clone()
     }
 }
 
@@ -209,6 +251,8 @@ struct Rebuilt {
     tested: BTreeMap<(usize, usize), Option<usize>>,
     /// The rows of the other files: path, line and the run that reported it.
     others: BTreeSet<(String, usize, usize)>,
+    /// The paths in `Summary::unchecked`.
+    unchecked: Vec<String>,
 }
 
 /// The line of the mutant that only these two runs tested, or only one if they are the same.
@@ -229,9 +273,9 @@ impl Rebuilt {
 
         let history = History::new();
         for (i, &(commit, diff)) in case.runs.iter().enumerate() {
-            let id = |commit| repository.id(&case.graph, commit);
+            let id = |commit| repository.id(&case, commit);
             let parents: Vec<_> = case.graph[commit].iter().map(|&p| id(p)).collect();
-            let run = run(id(commit), &parents.join(" "));
+            let run = run(&id(commit), &parents.join(" "));
             // A run in the history takes over the results of the mutants that it doesn't test, and
             // a `diff` run leaves them out.
             let tests = pairs
@@ -254,13 +298,20 @@ impl Rebuilt {
                     .iter()
                     .filter(|(path, _)| path != "lines.js" || !case.without_lines[i])
                     .map(|(path, source)| file(path, source));
-                let files: Vec<_> = std::iter::once(a).chain(in_report).collect();
+                let filtered = file("filtered.js", &function("f", &["filtered(v > 0);"]));
+                let empty = some("empty.js", &function("f", &["empty(v > 0);"]), &[]);
+                let files: Vec<_> = [a, filtered, empty].into_iter().chain(in_report).collect();
                 history.add(run.incremental(), &files);
             }
         }
         let commits = Commits::open(repository.dir.path()).unwrap();
         let db_path = history.db_path();
-        rebuild(&history.archive, Some(&commits), "main", &db_path).unwrap();
+        let summary = rebuild(&history.archive, Some(&commits), "main", &db_path).unwrap();
+        let unchecked = summary
+            .unchecked
+            .into_iter()
+            .map(|file| file.path)
+            .collect();
         let db = Connection::open(db_path).unwrap();
 
         // Row ids start at 1 and follow the order the runs were recorded in.
@@ -309,6 +360,7 @@ impl Rebuilt {
             tip: tips[0].unwrap(),
             tested: pairs.into_iter().zip(tested).collect(),
             others,
+            unchecked,
         })
     }
 
@@ -349,6 +401,12 @@ impl Rebuilt {
             .filter(|&&run| !candidates.iter().any(|&other| self.is_before(run, other)));
         // The runs are in the order they were recorded in.
         self.commit(*newest.max().unwrap())
+    }
+
+    /// Whether the repository has the commits of `run` and of the head, or they are the same.
+    fn is_comparable(&self, run: usize) -> bool {
+        let (commit, head) = (self.commit(run), self.head());
+        commit == head || commit.max(head) < self.case.missing_from
     }
 
     /// Whether the run is one of those the state is made of: those of the chain, and the `diff`
@@ -425,15 +483,16 @@ fn check_the_later_run_wins(rebuilt: &Rebuilt) -> Result<(), TestCaseError> {
     Ok(())
 }
 
-/// Of `lines.js` and the `gone*.js` files, the state has the mutants that the history has after the
-/// tip and whose code is still there at the head, and no others.
+/// Of all files but `a.js`, the state has the mutants that the history has after the tip and whose
+/// code is still there at the head, or for which git can't tell, and no others.
 fn check_only_code_that_is_still_there_stays(rebuilt: &Rebuilt) -> Result<(), TestCaseError> {
     let head = rebuilt.head();
     let has = |commit, change| changed(&rebuilt.ancestors, commit, change);
     let mut expected = BTreeSet::new();
     if let Some(run) = rebuilt.reported(|run| !rebuilt.case.without_lines[run]) {
         for line in 0..COMMITS {
-            if has(rebuilt.commit(run), line) == has(head, line) {
+            let unchanged = has(rebuilt.commit(run), line) == has(head, line);
+            if unchanged || !rebuilt.is_comparable(run) {
                 // After the line with the name of the function.
                 expected.insert(("lines.js".to_string(), line + 2, run));
             }
@@ -441,12 +500,46 @@ fn check_only_code_that_is_still_there_stays(rebuilt: &Rebuilt) -> Result<(), Te
     }
     for gone in 0..COMMITS {
         if let Some(run) = rebuilt.reported(|run| !has(rebuilt.commit(run), gone))
-            && !has(head, gone)
+            && (!has(head, gone) || !rebuilt.is_comparable(run))
         {
             expected.insert((format!("gone{gone}.js"), 2, run));
         }
     }
+    // All runs in the history have it, and git never has its code.
+    expected.insert(("filtered.js".to_string(), 2, rebuilt.tip));
     prop_assert_eq!(&rebuilt.others, &expected, "{:?}", rebuilt);
+    Ok(())
+}
+
+/// The unchecked files are those with mutants for which git can't tell what is still there at the
+/// head: all that were reported at another commit if the repository lacks one of the two, and
+/// `filtered.js` if its content changed.
+fn check_only_what_git_cannot_tell_is_unchecked(rebuilt: &Rebuilt) -> Result<(), TestCaseError> {
+    let has = |run, change| changed(&rebuilt.ancestors, rebuilt.commit(run), change);
+    // The run that reported each file with mutants last.
+    let lines = rebuilt.reported(|run| !rebuilt.case.without_lines[run]);
+    let gone = (0..COMMITS).map(|gone| {
+        let run = rebuilt.reported(|run| !has(run, gone));
+        (format!("gone{gone}.js"), run)
+    });
+    let files = [
+        ("a.js".to_string(), Some(rebuilt.tip)),
+        ("filtered.js".to_string(), Some(rebuilt.tip)),
+        ("lines.js".to_string(), lines),
+    ];
+    let mut expected: Vec<String> = files
+        .into_iter()
+        .chain(gone)
+        .filter(|(path, run)| {
+            run.is_some_and(|run| {
+                let differs = rebuilt.commit(run) != rebuilt.head();
+                !rebuilt.is_comparable(run) || (path == "filtered.js" && differs)
+            })
+        })
+        .map(|(path, _)| path)
+        .collect();
+    expected.sort();
+    prop_assert_eq!(&rebuilt.unchecked, &expected, "{:?}", rebuilt);
     Ok(())
 }
 
@@ -464,6 +557,7 @@ fn the_state_follows_the_order_of_the_commits() {
             check_only_runs_that_count_set_the_status(&rebuilt)?;
             check_the_later_run_wins(&rebuilt)?;
             check_only_code_that_is_still_there_stays(&rebuilt)?;
+            check_only_what_git_cannot_tell_is_unchecked(&rebuilt)?;
         }
     });
 }

@@ -258,7 +258,7 @@ fn warns_if_git_cannot_tell_whether_code_is_still_there() {
     let warnings = String::from_utf8(out.stderr).unwrap();
     assert!(
         warnings.starts_with(
-            "warning: git can't tell whether the code of 1 file is still there, so their mutants \
+            "warning: git can't tell whether the code of 1 file is still there, so its mutants \
              stay in the current state. The first is src/b.js: "
         ),
         "{warnings}"

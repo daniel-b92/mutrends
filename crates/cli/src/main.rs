@@ -291,7 +291,7 @@ fn run_rebuild(main: &str) -> Result<(), Box<dyn Error>> {
     if let Some(first) = summary.unchecked.first() {
         let _ = writeln!(
             io::stderr(),
-            "warning: git can't tell whether the code of {} is still there, so their mutants stay \
+            "warning: git can't tell whether the code of {} is still there, so its mutants stay \
              in the current state. The first is {}: {}",
             count(summary.unchecked.len(), "file"),
             first.path,

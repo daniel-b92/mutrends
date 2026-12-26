@@ -190,7 +190,10 @@
 //!   end it as long as the repository has the merge. Ingest the runs of such pull requests with
 //!   another `--branch`.
 //! - If the repository doesn't have the commit of a `diff` run, nothing may say that it is newer
-//!   than the tip. Then what it changed can stay, without the file being unchecked.
+//!   than the tip. Then what it changed can stay, without the file being unchecked. Nor may anything
+//!   say that it is newer than another `diff` run. If that one is recorded later, such as by a late
+//!   ingest, it becomes the head although its commit is older. What the newer commit changed can then
+//!   stay, and mutants whose code only the newer one still has are retired, until a later run.
 //! - Mutants that only a `diff` run has are missing until the next full or incremental run. If that
 //!   one is of a later commit and reuses their result, `tested_run_id` is `NULL`.
 //! - Runs in the history that the tip doesn't lead back to don't count, nor do the `diff` runs that

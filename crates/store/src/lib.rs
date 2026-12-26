@@ -37,8 +37,10 @@
 //!
 //! **The tip** is one of the runs in the history that no other run in the history continues. Those
 //! whose commit is an ancestor of the commit of another one are left out, such as one that the first
-//! parent of a merge leads past. Of the rest, it is the one recorded last. **The chain** is the tip,
-//! its base, the base of that and so on.
+//! parent of a merge leads past. Of the rest, it is the one recorded last. A run doesn't count as
+//! continuing its base if that is only the last run recorded before it, since no earlier commit with
+//! a run is known: the base could be of a later commit. **The chain** is the tip, its base, the base
+//! of that and so on.
 //!
 //! **Which mutants:** those the history has after the tip, which includes those of the files that
 //! later runs of the chain left out.
@@ -77,7 +79,7 @@
 //! - Every mutant that the history has after the tip is in `current_state` once, and no other.
 //! - `tested_run_id` never names a run that reused the result.
 //! - The tip is never of a commit that is an ancestor of that of another run in the history that
-//!   nothing continues, as far as the parents are known.
+//!   nothing continues in that sense, as far as the parents are known.
 //! - Pull requests, runs of other branches, ephemeral runs and `diff` runs that don't count change
 //!   nothing in `current_state`, apart from the row ids.
 //! - Runs outside the history don't change which mutants of the history are the same.
@@ -135,6 +137,9 @@
 //! - Mutants of deleted files, and of lines that only a `diff` run saw change, stay: nothing retires
 //!   them yet. So do those of a file that has none anymore, if the engine then leaves it out of its
 //!   report, as StrykerJS does.
+//! - A file that a full or incremental run reports but the rebuild skips (`skipped_files`) counts as
+//!   left out of the report. Its mutants and their statuses stay those of the earlier runs, until
+//!   such a run has the file again and it isn't skipped.
 //! - Mutants that only a `diff` run has are missing until the next full or incremental run. If that
 //!   one is of a later commit and reuses their result, `tested_run_id` is `NULL`.
 //! - Runs in the history that the tip doesn't lead back to don't count, nor do the `diff` runs that

@@ -150,6 +150,20 @@ fn a_run_of_a_commit_that_a_merge_leads_past_does_not_replace_the_state() {
 }
 
 #[test]
+fn a_first_run_of_a_merged_commit_does_not_replace_the_state_without_an_earlier_run() {
+    let source = function("f", &[A]);
+    let history = History::new();
+    // Commit 0 has no run, so the last run is compared with the one of the merge.
+    history.add(run("1", "0"), &[file("a.js", &source)]);
+    let killed = file("a.js", &source).status(A, "Killed");
+    history.add(run("m", "1 2"), &[killed]);
+    history.add(run("2", "0"), &[file("a.js", &source)]);
+
+    let expected = [holds(2, "Killed", Some(1))];
+    assert_eq!(current(&history.rebuild()), expected);
+}
+
+#[test]
 fn a_diff_run_of_a_merge_overrides_the_runs_that_it_contains() {
     let source = function("f", &[A]);
     let killed = || file("a.js", &source).status(A, "Killed");

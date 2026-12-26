@@ -71,7 +71,8 @@ impl Timeline {
             let Some(base) = lineage.base[run].filter(|&base| counted[base].is_some()) else {
                 continue;
             };
-            // Only a cycle in damaged metadata leads to the base but to no run of the chain.
+            // It can have a base but lead to no run of the chain: with a cycle in damaged metadata,
+            // or if the repository doesn't have its commit and an earlier `diff` run led to it.
             let follows = lineage.follows[run].unwrap_or(base);
             let Some(Counted { key, .. }) = counted[follows] else {
                 continue;

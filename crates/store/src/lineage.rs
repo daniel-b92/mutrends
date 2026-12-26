@@ -30,6 +30,7 @@ pub(crate) struct Lineage {
     pub guessed: Vec<bool>,
     /// The run in the history that has its latest state: of those that no other run in the history
     /// continues and whose commit isn't an ancestor of that of another one, the one recorded last.
+    /// A run with a guessed base doesn't count as continuing it.
     pub tip: Option<usize>,
     /// The tip, its base, the base of that and so on, the earliest first.
     pub chain: Vec<usize>,
@@ -103,7 +104,7 @@ pub(crate) fn lineage(
         }
     }
 
-    let tip = history.tip(runs, &base);
+    let tip = history.tip(runs, &base, &guessed);
     let mut chain: Vec<usize> = std::iter::successors(tip, |&run| base[run]).collect();
     chain.reverse();
     let follows = history.follows(runs, &chain);
@@ -237,12 +238,16 @@ impl<F: FnMut(&str) -> Option<Vec<String>>> Commits<'_, F> {
         }
     }
 
-    /// See [`Lineage::tip`]. `base` is that of each of the `runs`.
-    fn tip(&mut self, runs: &[Node], base: &[Option<usize>]) -> Option<usize> {
+    /// See [`Lineage::tip`]. `base` is that of each of the `runs`, and `guessed` whether it is only
+    /// a guess.
+    fn tip(&mut self, runs: &[Node], base: &[Option<usize>], guessed: &[bool]) -> Option<usize> {
         let mut continued = vec![false; runs.len()];
-        for (run, base) in runs.iter().zip(base) {
-            if let Some(base) = *base
+        for (i, run) in runs.iter().enumerate() {
+            // A guessed base can be of a later commit, such as a merge of this one. It has to stay
+            // a candidate, or nothing compares the two.
+            if let Some(base) = base[i]
                 && run.in_history
+                && !guessed[i]
             {
                 continued[base] = true;
             }
@@ -294,7 +299,8 @@ impl<F: FnMut(&str) -> Option<Vec<String>>> Commits<'_, F> {
             let position = match latest.get(run.commit) {
                 Some(&known) => known,
                 None => {
-                    // As for its base, what the run recorded only counts for itself.
+                    // As for its base, what the run recorded only counts for itself. If an earlier
+                    // `diff` run led to this commit and nothing had its parents, not even that.
                     let parents = self.parents(run.commit);
                     let parents = parents.unwrap_or_else(|| run.parents.to_vec());
                     let found = parents.iter().map(|p| self.latest(p, &mut latest));
@@ -625,6 +631,26 @@ mod tests {
             on_main("x", "a"),
         ];
         assert_eq!(with(&runs, &repository).tip, Some(3));
+
+        // Also if no earlier commit has a run, so that the base of `x` is only a guess.
+        let runs = [on_main("r", "a"), on_main("m", "r x"), on_main("x", "a")];
+        let found = with(&runs, &[]);
+        assert_eq!(found.base, [None, Some(0), Some(1)]);
+        assert_eq!(found.guessed, [false, false, true]);
+        assert_eq!(found.tip, Some(1));
+        assert_eq!(found.chain, [0, 1]);
+    }
+
+    #[test]
+    fn a_run_with_a_guessed_base_is_the_tip_if_no_other_run_contains_it() {
+        // As in a shallow clone: nothing says that `d` comes after `b`.
+        let runs = [on_main("a", ""), on_main("b", "a"), on_main("d", "c")];
+
+        let found = with(&runs, &[]);
+
+        assert_eq!(found.guessed, [false, false, true]);
+        assert_eq!(found.tip, Some(2));
+        assert_eq!(found.chain, [0, 1, 2]);
     }
 
     #[test]

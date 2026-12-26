@@ -12,8 +12,8 @@
   history is not a bug.
 - Don't add a matching rule for a single example. Each one so far broke other cases. A new rule
   needs a clear gain on real reports, not only in the simulation.
-- Don't widen what the history covers (full runs on the main branch) as part of a fix. That is a
-  decision for the roadmap.
+- Don't widen what the history covers (full and incremental runs on the main branch) as part of a
+  fix. That is a decision for the roadmap.
 
 ## Fingerprints (`crates/ingest/src/fingerprint.rs`)
 

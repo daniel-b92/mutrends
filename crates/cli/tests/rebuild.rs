@@ -27,10 +27,10 @@ fn rebuilds_the_database_from_the_runs_of_several_commits() {
     assert_eq!(
         succeeded(&out),
         "Rebuilt .mutrends/history.db from 2 runs of 2 commits\n  \
-         history:  1 run\n  \
-         mutants:  1\n  \
-         results:  2, 1 of them of a mutant seen before\n  \
-         current:  1 mutant: 1 Survived\n"
+         history:   1 run\n  \
+         mutants:   1\n  \
+         results:   2, 1 of them of a mutant seen before\n  \
+         current:   1 mutant: 1 Survived\n"
     );
     let db = Connection::open(repo.path().join(".mutrends/history.db")).unwrap();
     let base: i64 = db
@@ -70,7 +70,7 @@ fn a_damaged_repository_does_not_stop_the_rebuild() {
 
     let out = succeeded(&repo.mutrends("", &["rebuild"]));
 
-    assert!(out.contains("results:  2, 1 of them"), "{out}");
+    assert!(out.contains("results:   2, 1 of them"), "{out}");
 }
 
 #[test]
@@ -104,7 +104,7 @@ fn a_commit_that_cannot_be_read_does_not_stop_the_rebuild() {
 fn rebuild_warnings(repo: &Repo) -> String {
     let out = repo.mutrends("", &["rebuild"]);
     let summary = succeeded(&out);
-    assert!(summary.contains("results:  2, 1 of them"), "{summary}");
+    assert!(summary.contains("results:   2, 1 of them"), "{summary}");
     String::from_utf8(out.stderr).unwrap()
 }
 
@@ -122,7 +122,7 @@ fn names_ephemeral_runs_and_skipped_files() {
     let out = succeeded(&out);
     let lines: Vec<&str> = out.lines().collect();
     // The only run is not part of the history.
-    assert_eq!(lines[4], "  current:  0 mutants");
+    assert_eq!(lines[4], "  current:   0 mutants");
     assert_eq!(lines[5], "  ephemeral: 1 run");
     assert_eq!(lines[6], "Skipped files:");
     assert!(
@@ -142,14 +142,14 @@ fn warns_if_no_run_is_one_of_the_main_branch() {
 
     let out = repo.mutrends("", &["rebuild"]);
 
-    assert!(succeeded(&out).contains("history:  0 runs"));
+    assert!(succeeded(&out).contains("history:   0 runs"));
     let warning = String::from_utf8(out.stderr).unwrap();
     assert!(warning.contains("branch main"), "{warning}");
     assert!(warning.contains("--main-branch"), "{warning}");
 
     let out = repo.mutrends("", &["rebuild", "--main-branch", "trunk"]);
 
-    assert!(succeeded(&out).contains("history:  1 run\n"));
+    assert!(succeeded(&out).contains("history:   1 run\n"));
     assert_eq!(String::from_utf8(out.stderr).unwrap(), "");
 }
 
@@ -172,7 +172,7 @@ fn marks_and_counts_reused_results() {
     let summary = succeeded(&repo.mutrends("", &["rebuild"]));
 
     assert!(
-        summary.contains("  reused:   1 result of an earlier run\n"),
+        summary.contains("  reused:    1 result of an earlier run\n"),
         "{summary}"
     );
     let db = Connection::open(repo.path().join(".mutrends/history.db")).unwrap();
@@ -200,7 +200,7 @@ fn a_diff_run_on_main_updates_the_current_state() {
     let summary = succeeded(&repo.mutrends("", &["rebuild"]));
 
     assert!(
-        summary.contains("  current:  1 mutant: 1 Killed\n"),
+        summary.contains("  current:   1 mutant: 1 Killed\n"),
         "{summary}"
     );
     assert!(!summary.contains("untested"), "{summary}");
@@ -227,7 +227,7 @@ fn counts_the_mutants_that_no_run_of_the_main_branch_tested() {
 
     assert!(
         summary.contains(
-            "  current:  1 mutant: 1 Pending\n  untested: 1 of them, not tested by any run that counts for the main branch\n"
+            "  current:   1 mutant: 1 Pending\n  untested:  1 of them, not tested by any run that counts for the main branch\n"
         ),
         "{summary}"
     );

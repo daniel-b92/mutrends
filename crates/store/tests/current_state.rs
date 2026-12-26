@@ -164,6 +164,22 @@ fn a_first_run_of_a_merged_commit_does_not_replace_the_state_without_an_earlier_
 }
 
 #[test]
+fn a_late_run_of_a_merged_commit_does_not_override_the_merge_once_it_is_continued() {
+    let source = function("f", &[A]);
+    let killed = || file("a.js", &source).status(A, "Killed");
+    let history = History::new();
+    // Commit 0 has no run, so the run of commit 2 is compared with the one of the merge.
+    history.add(run("1", "0"), &[file("a.js", &source)]);
+    history.add(run("m", "1 2"), &[killed()]);
+    history.add(run("2", "0"), &[file("a.js", &source)]);
+    // Continues commit 2, and through that the merge.
+    let reused = file("a.js", &source).reused(A, "Killed");
+    history.add(run("c", "2 m").incremental(), &[reused]);
+
+    assert_eq!(current(&history.rebuild()), [holds(2, "Killed", Some(1))]);
+}
+
+#[test]
 fn a_diff_run_of_a_merge_overrides_the_runs_that_it_contains() {
     let source = function("f", &[A]);
     let killed = || file("a.js", &source).status(A, "Killed");

@@ -64,7 +64,10 @@
 //! reports every mutant outside its `--since` diff like that.
 //!
 //! **Which run is later** doesn't depend on the order of processing, since a `diff` run can be
-//! ingested late. A run counts at the place of its commit in the chain. A `diff` run counts at that
+//! ingested late. A run counts at the place of its commit in the chain, where each run comes after
+//! its base. The one exception: if the base is only the last run recorded before it, it can be of a
+//! later commit, such as a merge of this one. So a run always comes before the runs of the chain
+//! whose commits contain its own, as far as the parents are known. A `diff` run counts at the place
 //! of the latest commit of the chain that is its own or an ancestor of it: after all runs of that
 //! commit if its own is another one. After a merge, that commit can be a later one than its base,
 //! whichever parent leads to it. Runs at the same place count in the order they were recorded.
@@ -88,11 +91,14 @@
 //! - A rebuild that fails or is interrupted leaves the old database as it was. The one exception:
 //!   if SQLite left files next to it, such as after a crash of a tool that wrote to it, they are
 //!   moved away together with it, since they would damage the new one. If the rebuild then fails and
-//!   can't move the old database back, it is in a directory `.tmp-*` next to where it was, with
+//!   can't move the old database back, it is in a directory `.tmp-rebuild-*` next to where it was, with
 //!   those files, and the error names the directory and any file that is not in it. It is also
 //!   there if the rebuild is killed at that moment, but then nothing names it, and some of those
 //!   files can still be where they were. The next rebuild deletes them there, so move them to the
 //!   old database first to keep it.
+//! - The temporary file of a rebuild that was killed is deleted by the first rebuild that starts to
+//!   write a day or more later, if the system lets it. Until then, it could be one that is still
+//!   being written.
 //!
 //! A run that is damaged or can't be read stops the rebuild: a history with a silent gap would be
 //! worse. So do runs whose commits are their own ancestors, according to their parents. A single
@@ -148,13 +154,24 @@
 //!   commit that a merge led past can still become the tip when it runs again, until the next run on
 //!   the main branch. `diff` runs can then stop counting, until the next full or incremental run.
 //!   One of a merge can also count as older than a run whose commit it contains.
+//!   If later runs continue the old commit, its results still count as later than those of the merge.
 //! - If the main branch drops a commit (a force push) and a full or incremental run of it is
 //!   recorded after those of the new commits, that run is the tip: nothing says which of the two the
 //!   branch still has. The state is then that of the dropped commit, until the next full or
 //!   incremental run on the main branch.
+//! - A full or incremental run that tested the merge of a pull request from `main` into another
+//!   branch, and counts as a run on `main` (see above), can become the tip, since the merge contains
+//!   the newest commit of `main`. The state is then that of the merge, until a full or incremental
+//!   run of a newer commit on `main`. Another run of the same commit doesn't end it. Ingest the runs
+//!   of such pull requests with another `--branch`.
+//! - A `diff` run of a merge whose first parent leads past newer runs of `main` (`git pull`) is
+//!   compared with an older run. The mutants that the newer runs added count as new in it, so the
+//!   state misses its results for them: they keep the older status, also if later runs reuse the
+//!   new one.
 //! - `diff` runs at the same place count in the order they were recorded, also if one is of an older
 //!   commit. One of a commit that the main branch dropped still counts if its base is in the chain.
-//! - A mutant that a `diff` run really ignores keeps its old status until the next full run.
+//! - A mutant that a `diff` run really ignores keeps its old status until the next full or
+//!   incremental run that has a fresh result for it.
 //! - What [`mutrends_ingest::scope`] takes for fresh by mistake counts as observed, such as a reused
 //!   `NoCoverage` of StrykerJS.
 //! - What it takes for reused by mistake counts as reused, such as all fresh `Killed` and `Survived`
@@ -185,6 +202,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use mutrends_archive::{Archive, ArchiveError, Mode, Origin, RunId, RunMetadata, shown, shown_in};
 use mutrends_ingest::git::Commits;
@@ -358,6 +376,7 @@ pub fn rebuild(
     };
     archive.keep_out_of_git()?;
     fs::create_dir_all(dir).map_err(io)?;
+    delete_stale(dir);
     let temp = temp_file(dir).map_err(io)?;
 
     let mut connection = Connection::open(temp.path()).map_err(database)?;
@@ -814,12 +833,50 @@ fn status_name(status: MutantStatus) -> &'static str {
     }
 }
 
+/// How the names of the temporary databases start. The archive has other temporary files, and the
+/// database can be in a directory with files of other programs.
+const TEMP_PREFIX: &str = ".tmp-rebuild-";
+
+/// Deletes the temporary databases in `dir` that rebuilds left when they were killed.
+///
+/// Those that changed within [`STALE_AFTER`] stay: another rebuild may be writing them. So do
+/// directories, since they can have the old database (see [`replace`]). Errors are ignored: the
+/// rebuild doesn't depend on it, and the next one tries again.
+fn delete_stale(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let is_temp = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with(TEMP_PREFIX));
+        if !is_temp {
+            continue;
+        }
+        let is_stale = entry.metadata().is_ok_and(|metadata| {
+            // A time in the future says nothing.
+            let age = metadata
+                .modified()
+                .ok()
+                .and_then(|time| time.elapsed().ok());
+            metadata.is_file() && age.is_some_and(|age| age >= STALE_AFTER)
+        });
+        if is_stale {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Far longer than a rebuild goes without writing.
+const STALE_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
+
 /// A temporary file in `dir`, removed on drop.
 fn temp_file(dir: &Path) -> io::Result<NamedTempFile> {
     // Opened here, so that it gets the permissions of any new file and that errors are those of the
     // system. `tempfile_in` makes it private, and adds its path to the errors.
     tempfile::Builder::new()
-        .prefix(".tmp-")
+        .prefix(TEMP_PREFIX)
         .make_in(dir, |path| {
             File::options()
                 .read(true)

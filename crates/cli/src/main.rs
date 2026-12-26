@@ -315,31 +315,35 @@ fn print_rebuilt(out: &mut impl Write, summary: &Summary) -> io::Result<()> {
         count(summary.runs, "run"),
         count(summary.commits, "commit")
     )?;
-    writeln!(out, "  history:  {}", count(summary.in_history, "run"))?;
-    writeln!(out, "  mutants:  {}", summary.mutants)?;
+    writeln!(out, "  history:   {}", count(summary.in_history, "run"))?;
+    writeln!(out, "  mutants:   {}", summary.mutants)?;
     writeln!(
         out,
-        "  results:  {}, {} of them of a mutant seen before",
+        "  results:   {}, {} of them of a mutant seen before",
         summary.results,
         summary.seen_before()
     )?;
     let current: usize = summary.current.values().sum();
     let mutants = count(current, "mutant");
     if current == 0 {
-        writeln!(out, "  current:  {mutants}")?;
+        writeln!(out, "  current:   {mutants}")?;
     } else {
-        writeln!(out, "  current:  {mutants}: {}", statuses(&summary.current))?;
+        writeln!(
+            out,
+            "  current:   {mutants}: {}",
+            statuses(&summary.current)
+        )?;
     }
     if summary.never_tested > 0 {
         let untested = summary.never_tested;
         writeln!(
             out,
-            "  untested: {untested} of them, not tested by any run that counts for the main branch"
+            "  untested:  {untested} of them, not tested by any run that counts for the main branch"
         )?;
     }
     if summary.reused > 0 {
         let results = count(summary.reused, "result");
-        writeln!(out, "  reused:   {results} of an earlier run")?;
+        writeln!(out, "  reused:    {results} of an earlier run")?;
     }
     if summary.ephemeral > 0 {
         writeln!(out, "  ephemeral: {}", count(summary.ephemeral, "run"))?;

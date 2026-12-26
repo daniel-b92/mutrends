@@ -32,7 +32,9 @@ pub(crate) struct Lineage {
     /// continues and whose commit isn't an ancestor of that of another one, the one recorded last.
     /// A run with a guessed base doesn't count as continuing it.
     pub tip: Option<usize>,
-    /// The tip, its base, the base of that and so on, the earliest first.
+    /// The tip, its base, the base of that and so on, the earliest first: no run comes after one
+    /// whose commit contains its own, as far as the parents are known. A guessed base can do that,
+    /// so it can come after the run that continues it. The runs of a commit follow each other.
     pub chain: Vec<usize>,
     /// For each `diff` run on the main branch, the latest run of the chain whose commit is its own
     /// or an ancestor of it. That can be a later one than its base, which only follows the first
@@ -107,6 +109,7 @@ pub(crate) fn lineage(
     let tip = history.tip(runs, &base, &guessed);
     let mut chain: Vec<usize> = std::iter::successors(tip, |&run| base[run]).collect();
     chain.reverse();
+    let chain = history.earliest_first(runs, chain, &guessed);
     let follows = history.follows(runs, &chain);
     let order = order(&base);
     Ok(Lineage {
@@ -280,6 +283,49 @@ impl<F: FnMut(&str) -> Option<Vec<String>>> Commits<'_, F> {
             .find(|&&run| left.contains(runs[run].commit));
         // Only a cycle in damaged metadata leaves none.
         latest.or(candidates.first()).copied()
+    }
+
+    /// Moves the runs of `chain` whose commits are ancestors of that of a run before them to before
+    /// that one. The others stay in their order. `chain` has each run after its base.
+    ///
+    /// Without recursion, like [`Commits::nearest`].
+    fn earliest_first(&mut self, runs: &[Node], chain: Vec<usize>, guessed: &[bool]) -> Vec<usize> {
+        // From the last guessed base on, each run contains the one before it.
+        let Some(last) = chain.iter().rposition(|&run| guessed[run]) else {
+            return chain;
+        };
+        let mut left: HashMap<&str, Vec<usize>> = HashMap::new();
+        for &run in &chain {
+            left.entry(runs[run].commit).or_default().push(run);
+        }
+        let mut ordered = Vec::with_capacity(chain.len());
+        // Each commit after all that it leads back to.
+        let mut seen = HashSet::new();
+        for &run in &chain[..last] {
+            let commit = runs[run].commit.to_string();
+            if !seen.insert(commit.clone()) {
+                continue;
+            }
+            // The commits on the way from `commit`, each with its parents that are left to look at.
+            let parents = self.parents(&commit).unwrap_or_default().into_iter();
+            let mut path = vec![(commit, parents)];
+            while let Some((commit, parents)) = path.last_mut() {
+                let Some(parent) = parents.next() else {
+                    ordered.extend(left.remove(commit.as_str()).unwrap_or_default());
+                    path.pop();
+                    continue;
+                };
+                // One that leads to no run at all needs no look.
+                if self.nearest.get(&parent) != Some(&None) && seen.insert(parent.clone()) {
+                    let parents = self.parents(&parent).unwrap_or_default().into_iter();
+                    path.push((parent, parents));
+                }
+            }
+        }
+        for run in chain {
+            ordered.extend(left.remove(runs[run].commit).unwrap_or_default());
+        }
+        ordered
     }
 
     /// See [`Lineage::follows`].
@@ -651,6 +697,48 @@ mod tests {
         assert_eq!(found.guessed, [false, false, true]);
         assert_eq!(found.tip, Some(2));
         assert_eq!(found.chain, [0, 1, 2]);
+    }
+
+    #[test]
+    fn a_run_with_a_guessed_base_comes_before_the_runs_of_the_chain_that_contain_it() {
+        // `m` merges `y`, but was recorded before it and its parent `x`.
+        let runs = [
+            on_main("a", "0"),
+            on_main("m", "a y"),
+            on_main("x", "0"),
+            on_main("y", "x"),
+            on_main("y", "x"),
+            on_main("c", "y m"),
+            other("d", "s m"),
+        ];
+
+        let found = with(&runs, &[("s", "y")]);
+
+        assert_eq!(found.base[..4], [None, Some(0), Some(1), Some(2)]);
+        assert_eq!(found.guessed[..4], [false, false, true, false]);
+        assert_eq!(found.tip, Some(5));
+        assert_eq!(found.chain, [0, 2, 3, 4, 1, 5]);
+        // The `diff` run contains both `y` and `m`, and `m` is the later one.
+        assert_eq!(found.base[6], Some(4));
+        assert_eq!(found.follows[6], Some(1));
+    }
+
+    #[test]
+    fn a_cycle_in_recorded_parents_leaves_every_run_in_the_chain_once() {
+        // `x` has a guessed base, and each of `m` and `y` is an ancestor of the other.
+        let runs = [
+            on_main("a", "0"),
+            on_main("m", "a y"),
+            on_main("x", "0"),
+            on_main("y", "x m"),
+        ];
+
+        let found = with(&runs, &[]);
+
+        assert_eq!(found.base, [None, Some(0), Some(1), Some(2)]);
+        let mut chain = found.chain;
+        chain.sort();
+        assert_eq!(chain, [0, 1, 2, 3]);
     }
 
     #[test]

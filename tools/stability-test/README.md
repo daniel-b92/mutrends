@@ -37,7 +37,7 @@ The report still has each file's source and each mutant's location, mutator and 
 |------|---------|
 | `results/reports/<nn>-<sha>.json` | The Stryker report of commit `nn` in `commits.txt` |
 | `results/reports/<nn>-<sha>.meta.json` | Versions, run time, number of files and mutants, statuses |
-| `results/measure/<a>..<b>.txt` | Output of `match_reports`: the counts, the skipped files, then every unmatched mutant outside the diff hunks |
+| `results/measure/<a>..<b>.txt` | Output of `match_reports`: the counts, the skipped files, then every unmatched mutant outside the diff hunks, then every match in moved lines, the smallest blocks first |
 | `results/measure/<a>..<b>.diff` | `git diff --histogram -U1` of the mutate scope, which `match_reports` reads (all options are in `measure.sh`) |
 | `results/measure/<a>..<b>.renames` | The renames that `git diff -M` detects, which `match_reports` reads |
 

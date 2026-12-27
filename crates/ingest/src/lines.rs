@@ -108,7 +108,8 @@ const LETTERS_AND_DIGITS: usize = 20;
 ///   among all added ones, in both directions while the lines are the same.
 /// - It needs [`LETTERS_AND_DIGITS`].
 /// - A line that is in two blocks belongs to none, unless it ends code that starts in only one of
-///   them: then it belongs to that one. See [`end_of_code_above`].
+///   them: then it belongs to that one. See [`end_of_code_above`]. What is left of the other block
+///   needs [`SEED`] lines and [`LETTERS_AND_DIGITS`] too, else it is none.
 ///
 /// A block can also be within a file. It is up to the caller whether that is a move.
 pub(crate) struct MovedBlocks {
@@ -130,6 +131,20 @@ struct Block {
     lines: usize,
     /// How many bytes its indentation grew by.
     shift: isize,
+}
+
+impl Block {
+    /// Whether it has at least [`SEED`] lines and [`LETTERS_AND_DIGITS`].
+    fn is_big_enough(&self, removed: &[Changed]) -> bool {
+        let (file, first) = self.from;
+        let lines = &removed[file].lines[first..first + self.lines];
+        let letters_and_digits = lines
+            .iter()
+            .flat_map(|line| line.chars())
+            .filter(|c| c.is_alphanumeric())
+            .count();
+        self.lines >= SEED && letters_and_digits >= LETTERS_AND_DIGITS
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -178,16 +193,18 @@ impl MovedBlocks {
             if (0..SEED).all(|n| grown.contains(&line(n))) {
                 continue;
             }
-            let (block, letters_and_digits) = Self::grow(removed, added, (from, to));
+            let block = Self::grow(removed, added, (from, to));
             for n in 0..block.lines {
                 let (from, to) = (block.from, block.to);
                 grown.insert(((from.0, from.1 + n), (to.0, to.1 + n)));
             }
-            if letters_and_digits >= LETTERS_AND_DIGITS {
+            if block.is_big_enough(removed) {
                 blocks.push(block);
             }
         }
         Self::cut_shared_ends(&mut blocks, removed, added);
+        // What is left of a block has to be clear enough on its own.
+        blocks.retain(|block| block.is_big_enough(removed));
 
         let owners = |files: &[Changed], start: fn(&Block) -> At| -> Vec<Vec<Owner>> {
             let mut owners: Vec<_> = files
@@ -212,8 +229,8 @@ impl MovedBlocks {
         Self { blocks, from, to }
     }
 
-    /// The block around a seed that starts at these lines, and how many letters and digits it has.
-    fn grow(removed: &[Changed], added: &[Changed], (from, to): (At, At)) -> (Block, usize) {
+    /// The block around a seed that starts at these lines.
+    fn grow(removed: &[Changed], added: &[Changed], (from, to): (At, At)) -> Block {
         let (old, new) = (&removed[from.0], &added[to.0]);
         let shift = (0..SEED).find_map(|i| {
             let indentation = |file: &Changed, line: usize| code(file.lines[line]).1;
@@ -233,18 +250,12 @@ impl MovedBlocks {
         let below = (SEED..).take_while(|&n| same(from.1 + n, to.1 + n)).count();
         let (start, end) = ((from.0, from.1 - above), from.1 + SEED + below);
         let to = (to.0, to.1 - above);
-        let letters_and_digits = old.lines[start.1..end]
-            .iter()
-            .flat_map(|line| line.chars())
-            .filter(|c| c.is_alphanumeric())
-            .count();
-        let block = Block {
+        Block {
             from: start,
             to,
             lines: end - start.1,
             shift,
-        };
-        (block, letters_and_digits)
+        }
     }
 
     /// Takes the lines that two blocks share from the lower one, if they end code that starts in the
@@ -546,6 +557,30 @@ mod tests {
     }
 
     #[test]
+    fn what_is_left_below_the_end_of_a_function_needs_the_minimum_too() {
+        let end = "  return computeTheTotalValue(v);\n}\n";
+        let first = format!("function first(v) {{\n{end}");
+        let other = format!("function other(v) {{\n{end}");
+        // Where the lines below `first` are, if it moves to one file and they are below `other` in
+        // another one.
+        let below = |rest: &str| {
+            let (removed, added) = (format!("{first}{rest}"), format!("{other}{rest}"));
+            let moved = moves(&[&removed], &[&first, &added]).remove(0);
+            assert_eq!(moved[..3], [0, 1, 2].map(|line| Some((0, line, 0))));
+            moved[3..].to_vec()
+        };
+
+        // Too few lines, too few letters and digits, and enough of both.
+        assert_eq!(below("t(v > 0);"), [None]);
+        assert_eq!(
+            below("aVeryLongName(v > 0);\nanotherLongName();"),
+            [None; 2]
+        );
+        assert_eq!(below("a();\nb();\nc();"), [None; 3]);
+        assert_eq!(below(BLOCK), [3, 4, 5].map(|line| Some((1, line, 0))));
+    }
+
+    #[test]
     fn only_changed_lines_are_in_a_block() {
         let before = format!("{BLOCK}\nstays();");
         let after = "stays();";
@@ -577,12 +612,43 @@ mod tests {
         [file(), file()]
     }
 
+    /// A file of functions, many with the same end, and 0 to 4 short lines below each of them.
+    fn functions() -> impl Strategy<Value = String> {
+        let function = (0..4usize, 0..2usize, 0..3usize, 0..5usize);
+        prop::collection::vec(function, 1..4).prop_map(|functions| {
+            let functions = functions.iter().map(|(name, end, rest, lines)| {
+                let rest = (0..*lines).map(|line| format!("rest{rest}({line});\n"));
+                format!("function name{name}(v) {{\n  return computeTheTotalValue{end}(v);\n}}\n")
+                    + &rest.collect::<String>()
+            });
+            functions.collect()
+        })
+    }
+
     proptest! {
         // Quick, and few cases have two blocks with another shift next to each other.
         #![proptest_config(ProptestConfig {
             cases: ProptestConfig::default().cases.max(2048),
             ..ProptestConfig::default()
         })]
+
+        /// Must hold: every block has the minimum of lines and of letters and digits, also without
+        /// the lines that belong to the block above it.
+        #[test]
+        fn every_block_has_the_minimum(
+            removed in functions(),
+            added in [functions(), functions()],
+        ) {
+            let old = [Changed::all(&removed)];
+            let new = added.each_ref().map(|source| Changed::all(source));
+            for block in MovedBlocks::between(&old, &new).blocks {
+                let (file, first) = block.from;
+                let lines = &old[file].lines[first..first + block.lines];
+                let text = lines.concat();
+                let letters_and_digits = text.chars().filter(|c| c.is_alphanumeric()).count();
+                prop_assert!(lines.len() >= 3 && letters_and_digits >= 20, "{lines:?}");
+            }
+        }
 
         /// Must hold: lines that are only once among the removed and the added ones are in a block
         /// that shifts as they do, whatever is around them.

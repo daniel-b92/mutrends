@@ -171,7 +171,7 @@ same lines, or when code is deleted in one file and the same code is written ane
 **Measured** on 14 consecutive commits of one TypeScript project, with about 23,000 mutants
 each and several large refactorings: 98.8–100% of the mutants kept their history from one commit
 to the next, and 95% from the first commit to the last. That includes 640 mutants of renamed files
-and, from commit to commit, 885 whose code moved to another file. The test used a single project,
+and, from commit to commit, 888 whose code moved to another file. The test used a single project,
 so the numbers are a first estimate, not a promise.
 
 The docs of [`crates/ingest/src/matching.rs`](crates/ingest/src/matching.rs) and

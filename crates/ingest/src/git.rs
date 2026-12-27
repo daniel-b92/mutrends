@@ -195,8 +195,10 @@ pub struct Changes {
     ///
     /// The settings are those that git has by default, whatever the user's config says: 50%
     /// similarity, no copies and a limit of 1000. Past that limit, only files with the same content
-    /// are found. No git attributes apply, so the contents alone say whether a file is binary. It
-    /// is empty if the repository can't compare the contents, such as a partial clone.
+    /// are found, and those that are at least 75% similar and whose file name is only once among the
+    /// other deleted files and only once among the other added ones. No git attributes apply, so the
+    /// contents alone say whether a file is binary. It is empty if the repository can't compare the
+    /// contents, such as a partial clone.
     pub renamed: Vec<Rename>,
 }
 

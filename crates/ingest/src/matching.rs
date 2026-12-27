@@ -34,7 +34,8 @@
 //! - A line that is in two blocks belongs to none, with one exception: the block of a function also
 //!   grows over the end of the one above it, if another function above its new place, or its old one,
 //!   ends the same way. Lines up to a closing bracket whose code starts in only one of the two blocks
-//!   belong to that one. The indentation says where it starts.
+//!   belong to that one. The indentation says where it starts. What is left of the other block needs
+//!   3 lines and 20 letters and digits too, else it is none.
 //! - A mutant pairs if all its lines are in the block, and it has the same `fuzzy_key` at the same
 //!   place in them.
 //!
@@ -118,6 +119,9 @@
 //! - The line diff within a file comes first. If it takes one of two identical lines for the other,
 //!   the block of the moved one passes the wrong history on.
 //! - A report that leaves out files with the same code can make a block look like the only one.
+//! - If the history doesn't have a modified or renamed file yet, for example because the engine
+//!   didn't mutate it before, all its lines count as added. So code that it had all along can be
+//!   taken for the same code deleted in another file.
 //! - A template literal that spans lines counts as the same if only its indentation shifts,
 //!   although its value changes.
 //!

@@ -2,13 +2,15 @@
 //! roadmap) needs.
 //!
 //! ```text
-//! cargo run --release --example match_reports -- BEFORE.json AFTER.json [DIFF]
+//! cargo run --release --example match_reports -- BEFORE.json AFTER.json [DIFF [RENAMES]]
 //! ```
 //!
-//! The reports' keys must be relative to the repository root. Mutants in a file that only one
-//! report has (added, deleted, renamed or moved) cannot match, so they are counted apart. So are
-//! those in a file of an unsupported type, such as `App.vue`. Each such file is listed. A mutant
-//! outside its file's source is an error, since the report or `locate` must be wrong.
+//! The reports' keys must be relative to the repository root. All files of the two reports are
+//! matched at once, as the rebuild of the database does, and the matches are counted by where the
+//! partner is: at the same path, in a renamed file, or in another file that its lines moved to.
+//! Mutants in a file that only one report has (added, deleted, renamed or moved) are counted apart,
+//! too. So are those in a file of an unsupported type, such as `App.vue`. Each such file is listed.
+//! A mutant outside its file's source is an error, since the report or `locate` must be wrong.
 //!
 //! `DIFF` is optional: the output of
 //!
@@ -17,18 +19,31 @@
 //!     --dst-prefix=b/ --no-renames --no-color --no-ext-diff --no-textconv --text BEFORE AFTER
 //! ```
 //!
-//! With it, the mutants that stay unmatched are split into those inside a changed hunk, which are
-//! expected, and those outside every hunk, which are listed one by one: each of them is worth a
-//! look. Without `--histogram`, git can take other lines for unchanged than `match_files` does. With
-//! it, that is rare, but still possible if many lines repeat. The same goes for `-U0`: git then cuts
-//! off the common end of both files before it compares them, and can place a hunk near that cut on
-//! other lines than `match_files` does. More unchanged lines than with `-U1` do no harm.
-//! `GIT_DIFF_OPTS` would override the number.
+//! It says which files changed. Without it, mutants only match at the same path. With it, the
+//! mutants that stay unmatched are split into those inside a changed hunk, which are expected, and
+//! those outside every hunk, which are listed one by one: each of them is worth a look. Without
+//! `--histogram`, git can take other lines for unchanged than `match_files` does. With it, that is
+//! rare, but still possible if many lines repeat. The same goes for `-U0`: git then cuts off the
+//! common end of both files before it compares them, and can place a hunk near that cut on other
+//! lines than `match_files` does. More unchanged lines than with `-U1` do no harm. `GIT_DIFF_OPTS`
+//! would override the number.
 //!
 //! The other options override the user's git config and attributes: without the indent heuristic,
 //! git can place a hunk on other lines, too, and paths need their prefixes and must be relative to
 //! the repository root. With colors, an external diff, a text conversion or a file that git takes for
 //! binary, the hunks would be missing or have other lines.
+//!
+//! `RENAMES` is optional too: the renamed files, as the output of
+//!
+//! ```text
+//! git diff -M50% -l1000 --diff-filter=R --name-status --no-relative --no-color BEFORE AFTER
+//! ```
+//!
+//! Git can find other renames than [`Commits::changes`](mutrends_ingest::git::Commits::changes),
+//! which the database uses, but rarely does.
+//!
+//! Each match of a mutant whose lines moved to another file is listed with both places, those in
+//! the smallest blocks first, so that they can be reviewed.
 //!
 //! A listed mutant has the line and column of the report. Git counts other lines if the file has a
 //! carriage return without `\n`, U+2028 or U+2029.
@@ -39,22 +54,26 @@ use std::num::NonZeroU32;
 use std::process::ExitCode;
 
 use mutrends_ingest::fingerprint::{Fingerprint, fingerprint_file};
+use mutrends_ingest::git::{Changes, Rename};
 use mutrends_ingest::locate::{LocateError, line_starts};
-use mutrends_ingest::matching::{Mutants, Source, match_files};
+use mutrends_ingest::matching::{Files, Mutants, Source, match_files};
 use mutrends_ingest::report::{FileResult, Mutant, Report};
 
-/// Its git command is also in the module docs and in `tools/stability-test/measure.sh`. Keep
+/// Its git commands are also in the module docs and in `tools/stability-test/measure.sh`. Keep
 /// the three in sync.
-const USAGE: &str = "usage: match_reports BEFORE.json AFTER.json [DIFF]
+const USAGE: &str = "usage: match_reports BEFORE.json AFTER.json [DIFF [RENAMES]]
        DIFF: output of `env -u GIT_DIFF_OPTS git diff --histogram --indent-heuristic -U1 \
 --no-relative --src-prefix=a/ --dst-prefix=b/ --no-renames --no-color --no-ext-diff --no-textconv \
---text BEFORE AFTER`";
+--text BEFORE AFTER`
+       RENAMES: output of `git diff -M50% -l1000 --diff-filter=R --name-status --no-relative \
+--no-color BEFORE AFTER`";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let (before, after, diff) = match args.as_slice() {
-        [before, after] => (before, after, None),
-        [before, after, diff] => (before, after, Some(diff)),
+    let (before, after, diff, renames) = match args.as_slice() {
+        [before, after] => (before, after, None, None),
+        [before, after, diff] => (before, after, Some(diff), None),
+        [before, after, diff, renames] => (before, after, Some(diff), Some(renames)),
         _ => {
             eprintln!("{USAGE}");
             return ExitCode::from(2);
@@ -62,14 +81,23 @@ fn main() -> ExitCode {
     };
     let before = read_report(before);
     let after = read_report(after);
-    let diff = diff.map(|path| std::fs::read(path).unwrap_or_else(|e| panic!("{path}: {e}")));
-    let hunks = diff.map(parse_diff);
+    let read = |path: &String| std::fs::read(path).unwrap_or_else(|e| panic!("{path}: {e}"));
+    let mut diff = diff.map(|path| parse_diff(read(path)));
+    if let (Some(diff), Some(renames)) = (&mut diff, renames) {
+        diff.changes.renamed = parse_renames(read(renames));
+    }
 
-    let comparison = compare(&before, &after, hunks.as_ref());
+    let comparison = compare(&before, &after, diff.as_ref());
     comparison
         .totals
-        .print(hunks.is_some(), comparison.outside.len());
-    for line in comparison.skipped.iter().chain(&comparison.outside) {
+        .print(diff.is_some(), comparison.outside.len());
+    let moved = comparison.moved.iter().map(|moved| &moved.text);
+    for line in comparison
+        .skipped
+        .iter()
+        .chain(&comparison.outside)
+        .chain(moved)
+    {
         println!("{line}");
     }
     ExitCode::SUCCESS
@@ -81,77 +109,145 @@ struct Comparison {
     skipped: Vec<String>,
     /// The unmatched mutants outside every hunk.
     outside: Vec<String>,
+    /// The matches of mutants whose lines moved to another file, the smallest block first.
+    moved: Vec<Moved>,
 }
 
-fn compare(
-    before: &Report,
-    after: &Report,
-    hunks: Option<&BTreeMap<String, FileHunks>>,
-) -> Comparison {
+/// A match across two files that git didn't take for a rename.
+struct Moved {
+    /// How many lines around the mutant moved with it.
+    block: usize,
+    text: String,
+}
+
+/// A file of one of the reports, with what matching needs of it.
+struct Fingerprinted<'a> {
+    file: &'a FileResult,
+    source: Source,
+    fingerprints: Vec<Fingerprint>,
+}
+
+fn compare(before: &Report, after: &Report, diff: Option<&Diff>) -> Comparison {
     let mut totals = Totals::default();
     let mut skipped = Vec::new();
     let mut misses_outside = Vec::new();
     let paths: BTreeSet<&String> = before.files.keys().chain(after.files.keys()).collect();
+    let mut old: BTreeMap<&str, Fingerprinted> = BTreeMap::new();
+    let mut new: BTreeMap<&str, Fingerprinted> = BTreeMap::new();
     for path in paths {
-        let old = before.files.get(path);
-        let new = after.files.get(path);
+        let files = [before.files.get(path), after.files.get(path)];
         let count = |file: Option<&FileResult>| file.map_or(0, |file| file.mutants.len());
-        totals.before += count(old);
-        totals.after += count(new);
-        let fingerprints = |report: &str, file: Option<&FileResult>| {
+        totals.before += count(files[0]);
+        totals.after += count(files[1]);
+        let fingerprinted = |report: &str, file: Option<&'_ FileResult>| {
             let fingerprints = file.map(|file| fingerprint_file(path, file)).transpose();
             match fingerprints {
-                Ok(fingerprints) => Ok(fingerprints.unwrap_or_default()),
+                Ok(fingerprints) => Ok(fingerprints),
                 Err(error @ LocateError::UnsupportedFileType(_)) => Err(error),
                 // Skipping the file would hide a bug: the rates leave out skipped files.
                 Err(error) => panic!("{path} in the {report} report: {error}"),
             }
         };
-        let (old_fp, new_fp) = match (fingerprints("old", old), fingerprints("new", new)) {
+        let (old_fp, new_fp) = match (
+            fingerprinted("old", files[0]),
+            fingerprinted("new", files[1]),
+        ) {
             (Ok(old_fp), Ok(new_fp)) => (old_fp, new_fp),
             // The type only depends on the path, so the error is the same for both reports.
             (Err(error), _) | (_, Err(error)) => {
-                totals.skipped_before += count(old);
-                totals.skipped_after += count(new);
+                totals.skipped_before += count(files[0]);
+                totals.skipped_after += count(files[1]);
                 skipped.push(format!("skipped {path}: {error}"));
                 continue;
             }
         };
-        if old.is_none() || new.is_none() {
-            totals.only_before += old_fp.len();
-            totals.only_after += new_fp.len();
-            continue;
+        if files[0].is_none() {
+            totals.only_after += count(files[1]);
         }
-        let (old, new) = (old.unwrap(), new.unwrap());
-
-        let matches = matches(path, (old, &old_fp), (new, &new_fp));
-        let mut taken = vec![false; old_fp.len()];
-        for (j, matched) in matches.iter().enumerate() {
-            match *matched {
-                Some(i) => {
-                    taken[i] = true;
-                    if old_fp[i].id == new_fp[j].id {
-                        totals.same_id += 1;
-                    } else {
-                        totals.other_id += 1;
-                    }
-                }
-                None => totals.added += 1,
+        if files[1].is_none() {
+            totals.only_before += count(files[0]);
+        }
+        for ((file, fingerprints), side) in files
+            .into_iter()
+            .zip([old_fp, new_fp])
+            .zip([&mut old, &mut new])
+        {
+            if let (Some(file), Some(fingerprints)) = (file, fingerprints) {
+                let source = Source::new(&file.source);
+                let fingerprinted = Fingerprinted {
+                    file,
+                    source,
+                    fingerprints,
+                };
+                side.insert(path, fingerprinted);
             }
         }
-        totals.removed += taken.iter().filter(|&&t| !t).count();
+    }
 
+    let changes = diff.map(|diff| &diff.changes);
+    let matches = match_files(&matching_files(&old), &matching_files(&new), changes);
+
+    let mut moved = Vec::new();
+    let mut taken: BTreeMap<&str, Vec<bool>> = old
+        .iter()
+        .map(|(&path, file)| (path, vec![false; file.fingerprints.len()]))
+        .collect();
+    for (&path, partners) in &matches {
+        let new_file = &new[path];
         // How often would following the `id` alone disagree with the matches?
-        let old_by_id: HashMap<_, _> = old_fp.iter().enumerate().map(|(i, f)| (f.id, i)).collect();
-        for (j, f) in new_fp.iter().enumerate() {
-            if old_by_id.get(&f.id).copied() != matches[j] && old_by_id.contains_key(&f.id) {
+        let old_by_id: HashMap<_, _> = old.get(path).map_or_else(HashMap::new, |file| {
+            let ids = file.fingerprints.iter().enumerate();
+            ids.map(|(i, f)| (f.id, i)).collect()
+        });
+        for (j, partner) in partners.iter().enumerate() {
+            if let Some(&i) = old_by_id.get(&new_file.fingerprints[j].id)
+                && partner.map(|p| (p.path, p.position)) != Some((path, i))
+            {
                 totals.id_disagrees += 1;
             }
+            let Some(partner) = partner else {
+                if old.contains_key(path) {
+                    totals.added += 1;
+                }
+                continue;
+            };
+            taken.get_mut(partner.path).expect("a file before")[partner.position] = true;
+            let old_file = &old[partner.path];
+            if old_file.fingerprints[partner.position].id == new_file.fingerprints[j].id {
+                totals.same_id += 1;
+            } else {
+                totals.other_id += 1;
+            }
+            let renamed = changes.is_some_and(|changes| {
+                let is_this = |r: &Rename| r.from == partner.path && r.to == path;
+                changes.renamed.iter().any(is_this)
+            });
+            if partner.path == path {
+                totals.same_path += 1;
+            } else if renamed {
+                totals.renamed += 1;
+            } else {
+                totals.moved += 1;
+                let from = (partner.path, old_file.file, partner.position);
+                moved.push(describe_moved(from, (path, new_file.file, j)));
+            }
         }
+    }
+    moved.sort_by(|a, b| (a.block, &a.text).cmp(&(b.block, &b.text)));
 
-        let Some(hunks) = hunks else { continue };
-        let file_hunks = hunks.get(path.as_str());
-        let lines = [old, new].map(|file| Lines::new(&file.source));
+    for (&path, old_file) in &old {
+        let Some(new_file) = new.get(path) else {
+            continue;
+        };
+        let unmatched_old = taken[path].iter().enumerate().filter(|(_, t)| !**t);
+        let unmatched_new = matches[path]
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.is_none());
+        totals.removed += unmatched_old.clone().count();
+        let Some(diff) = diff else { continue };
+        let file_hunks = diff.files.get(path);
+        let lines = [old_file, new_file].map(|file| Lines::new(&file.file.source));
         let mut check = |side: Side, file: &FileResult, index: usize| {
             let mutant = &file.mutants[index];
             let ranges = file_hunks.map(|h| match side {
@@ -170,11 +266,11 @@ fn compare(
                 misses_outside.push(describe(side, path, lines, mutant));
             }
         };
-        for (i, _) in taken.iter().enumerate().filter(|(_, t)| !**t) {
-            check(Side::Removed, old, i);
+        for (i, _) in unmatched_old {
+            check(Side::Removed, old_file.file, i);
         }
-        for (j, _) in matches.iter().enumerate().filter(|(_, m)| m.is_none()) {
-            check(Side::Added, new, j);
+        for (j, _) in unmatched_new {
+            check(Side::Added, new_file.file, j);
         }
     }
 
@@ -182,29 +278,74 @@ fn compare(
         totals,
         skipped,
         outside: misses_outside,
+        moved,
     }
 }
 
-/// For each mutant of the new file, the position of its partner in the old one.
-fn matches(
-    path: &str,
-    old: (&FileResult, &[Fingerprint]),
-    new: (&FileResult, &[Fingerprint]),
-) -> Vec<Option<usize>> {
-    let sources = [old, new].map(|(file, _)| Source::new(&file.source));
-    let mutants = |source, fingerprints| {
-        let mutants = Mutants {
-            source,
-            fingerprints,
-        };
-        BTreeMap::from([(path, mutants)])
-    };
-    let (before, after) = (mutants(&sources[0], old.1), mutants(&sources[1], new.1));
-    let found = match_files(&before, &after, None).remove(path);
-    let found = found.expect("the partners of each file after").into_iter();
-    found
-        .map(|partner| partner.map(|partner| partner.position))
+/// The files as [`match_files`] takes them.
+fn matching_files<'a>(files: &'a BTreeMap<&'a str, Fingerprinted>) -> Files<'a> {
+    files
+        .iter()
+        .map(|(&path, file)| {
+            let mutants = Mutants {
+                source: &file.source,
+                fingerprints: &file.fingerprints,
+            };
+            (path, mutants)
+        })
         .collect()
+}
+
+/// A match of the mutant `i` of `before` with the mutant `j` of `after`, each given as the path,
+/// the file and the position of the mutant.
+fn describe_moved(before: (&str, &FileResult, usize), after: (&str, &FileResult, usize)) -> Moved {
+    let (old_path, old_file, i) = before;
+    let (new_path, new_file, j) = after;
+    let (old, new) = (&old_file.mutants[i], &new_file.mutants[j]);
+    let lines = [old_file, new_file].map(|file| Lines::new(&file.source));
+    let block = block_size(
+        (&old_file.source, lines[0].git_line(old.location.start.line)),
+        (&new_file.source, lines[1].git_line(new.location.start.line)),
+    );
+    let line: String = lines[1]
+        .text(new.location.start.line)
+        .chars()
+        .take(100)
+        .collect();
+    let text = format!(
+        "moved in a block of {block}: {old_path}:{}:{} -> {new_path}:{}:{} {} -> {:?}\n    {line}",
+        old.location.start.line,
+        old.location.start.column,
+        new.location.start.line,
+        new.location.start.column,
+        new.mutator_name,
+        new.replacement.as_deref().unwrap_or("")
+    );
+    Moved { block, text }
+}
+
+/// How many lines around the given ones are the same in both sources, apart from an indentation
+/// that all of them shift by. Each side is a source and a line of it, counted as git does from 1.
+fn block_size(before: (&str, u32), after: (&str, u32)) -> usize {
+    let lines = [before.0, after.0].map(|source| source.lines().collect::<Vec<_>>());
+    let at = [before.1, after.1].map(|line| line as usize - 1);
+    let indentation = |line: &str| line.len() - line.trim_start_matches([' ', '\t']).len();
+    let shift = |old: &str, new: &str| indentation(new) as isize - indentation(old) as isize;
+    let width = shift(lines[0][at[0]], lines[1][at[1]]);
+    let same = |offset: isize| {
+        let line = |side: usize| {
+            let line = at[side].checked_add_signed(offset)?;
+            lines[side].get(line).copied()
+        };
+        let (Some(old), Some(new)) = (line(0), line(1)) else {
+            return false;
+        };
+        old.trim_start_matches([' ', '\t']) == new.trim_start_matches([' ', '\t'])
+            && (old.trim().is_empty() || shift(old, new) == width)
+    };
+    let below = (1..).take_while(|&offset| same(offset)).count();
+    let above = (1..).take_while(|&offset| same(-offset)).count();
+    above + 1 + below
 }
 
 fn read_report(path: &str) -> Report {
@@ -218,6 +359,10 @@ struct Totals {
     after: usize,
     same_id: usize,
     other_id: usize,
+    /// The matches by where the partner is.
+    same_path: usize,
+    renamed: usize,
+    moved: usize,
     removed: usize,
     added: usize,
     /// Mutants in a file that only the old report has: deleted, renamed or moved. Without those in
@@ -247,17 +392,23 @@ impl Totals {
         );
         println!("  with the same id:          {}", self.same_id);
         println!("  with another id:           {}", self.other_id);
+        println!("  at the same path:          {}", self.same_path);
+        println!("  in a renamed file:         {}", self.renamed);
+        println!("  in moved lines:            {}", self.moved);
         println!("removed (in both files):     {}", self.removed);
         println!("added (in both files):       {}", self.added);
-        // The path is part of the fingerprint, so only files at the same path can match: this
-        // rate is the one that tells whether the fingerprints are good.
+        // The rate within the files that both reports have: it tells whether the fingerprints are
+        // good.
         println!(
             "matched at the same path:    {} of before, {} of after",
             percent(
-                matched,
+                self.same_path,
                 self.before - self.only_before - self.skipped_before
             ),
-            percent(matched, self.after - self.only_after - self.skipped_after)
+            percent(
+                self.same_path,
+                self.after - self.only_after - self.skipped_after
+            )
         );
         println!("in a file only before:       {}", self.only_before);
         println!("in a file only after:        {}", self.only_after);
@@ -347,14 +498,24 @@ struct FileHunks {
     new: Vec<(u32, u32)>,
 }
 
-/// Parses the `git diff` in the docs of this example, keyed by path.
+/// What the `git diff` in the docs of this example says.
+#[derive(Default)]
+struct Diff {
+    /// The changed lines, by path.
+    files: BTreeMap<String, FileHunks>,
+    /// The files that differ. Without the renames, which the diff doesn't have.
+    changes: Changes,
+}
+
+/// Parses the `git diff` in the docs of this example.
 ///
 /// Lines count as changed by their `-` or `+`, not by the hunk header, which includes the unchanged
 /// lines around them. So each block of changed lines is a hunk of its own here. The changed lines
 /// can have any encoding, since git copies their bytes.
-fn parse_diff(diff: impl AsRef<[u8]>) -> BTreeMap<String, FileHunks> {
+fn parse_diff(diff: impl AsRef<[u8]>) -> Diff {
     let diff = String::from_utf8_lossy(diff.as_ref());
     let mut files: BTreeMap<String, FileHunks> = BTreeMap::new();
+    let mut changes = Changes::default();
     let mut old_path = None;
     let mut current = None;
     // How many old and new lines of the hunk are left. They can look like headers.
@@ -401,7 +562,15 @@ fn parse_diff(diff: impl AsRef<[u8]>) -> BTreeMap<String, FileHunks> {
             old_path = strip_side(path, "a/");
         } else if let Some(path) = line.strip_prefix("+++ ") {
             // A deleted file only has an old path, an added one only a new one.
-            current = strip_side(path, "b/").or_else(|| old_path.take());
+            let new_path = strip_side(path, "b/");
+            let old_path = old_path.take();
+            match (&old_path, &new_path) {
+                (Some(_), Some(path)) => changes.modified.push(path.clone()),
+                (None, Some(path)) => changes.added.push(path.clone()),
+                (Some(path), None) => changes.deleted.push(path.clone()),
+                (None, None) => {}
+            }
+            current = new_path.or(old_path);
         } else if let Some(header) = line.strip_prefix("@@ ") {
             let Some((old, new)) = parse_hunk_header(header) else {
                 continue;
@@ -413,7 +582,31 @@ fn parse_diff(diff: impl AsRef<[u8]>) -> BTreeMap<String, FileHunks> {
             in_block = false;
         }
     }
-    files
+    changes.added.sort();
+    changes.deleted.sort();
+    changes.modified.sort();
+    Diff { files, changes }
+}
+
+/// Parses the renames that git lists, see the module docs. Sorted.
+fn parse_renames(renames: impl AsRef<[u8]>) -> Vec<Rename> {
+    let renames = String::from_utf8_lossy(renames.as_ref());
+    let mut renames: Vec<Rename> = renames
+        .lines()
+        .map(|line| {
+            let mut fields = line.split('\t');
+            let status = fields.next().is_some_and(|status| status.starts_with('R'));
+            match (status, fields.next(), fields.next(), fields.next()) {
+                (true, Some(from), Some(to), None) => Rename {
+                    from: unquote(from).into_owned(),
+                    to: unquote(to).into_owned(),
+                },
+                _ => panic!("not a rename: {line:?}\n{USAGE}"),
+            }
+        })
+        .collect();
+    renames.sort();
+    renames
 }
 
 /// The path in a `---` or `+++` line without the prefix of its side, or `None` if the file doesn't
@@ -531,7 +724,7 @@ index 3333333..0000000
 -b();
 ";
 
-        let files = parse_diff(diff);
+        let files = parse_diff(diff).files;
 
         let hunks: Vec<_> = files
             .iter()
@@ -573,7 +766,7 @@ index 3333333..0000000
 +h();
 ";
 
-        let files = parse_diff(diff);
+        let files = parse_diff(diff).files;
 
         assert_eq!(files["a.js"].old, [(2, 1), (5, 1), (10, 1)]);
         assert_eq!(files["a.js"].new, [(2, 1), (5, 1), (10, 1)]);
@@ -597,7 +790,7 @@ index 3333333..0000000
  h();
 ";
 
-        let files = parse_diff(diff);
+        let files = parse_diff(diff).files;
 
         // The same as in the headers with `-U0`: `-4,0 +5,2` and `-9,2 +10,0`.
         assert_eq!(files["a.js"].old, [(4, 0), (9, 2)]);
@@ -610,7 +803,7 @@ index 3333333..0000000
         let diff =
             b"--- a/a.js\n+++ b/a.js\n@@ -1 +1 @@\n-// caf\xE9\n+// tea\n@@ -5 +5 @@\n-a\n+b\n";
 
-        let files = parse_diff(diff);
+        let files = parse_diff(diff).files;
 
         assert_eq!(files["a.js"].old, [(1, 1), (5, 1)]);
         assert_eq!(files["a.js"].new, [(1, 1), (5, 1)]);
@@ -628,7 +821,7 @@ index 3333333..0000000
             "--- /dev/null\n+++ b/c d.js\t\n@@ -0,0 +1 @@\n+a\n",
         );
 
-        let files = parse_diff(diff);
+        let files = parse_diff(diff).files;
 
         let hunks: Vec<_> = files
             .iter()
@@ -733,6 +926,54 @@ index 3333333..0000000
                 r#"skipped gone.vue: unsupported file type: "gone.vue""#,
             ]
         );
+    }
+
+    #[test]
+    fn the_diff_says_which_files_changed() {
+        let diff = "\
+--- a/changed.js
++++ b/changed.js
+@@ -1 +1 @@
+-a();
++b();
+--- /dev/null
++++ b/new.js
+@@ -0,0 +1 @@
++a();
+--- a/old.js
++++ /dev/null
+@@ -1 +0,0 @@
+-a();
+";
+
+        let changes = parse_diff(diff).changes;
+
+        assert_eq!(changes.modified, ["changed.js"]);
+        assert_eq!(changes.added, ["new.js"]);
+        assert_eq!(changes.deleted, ["old.js"]);
+    }
+
+    #[test]
+    fn renames_are_read_as_git_lists_them() {
+        let renames = "R100\ta b.js\tlib/a b.js\nR087\t\"\\303\\244.js\"\tz.js\n";
+
+        let renames = parse_renames(renames);
+
+        let paths: Vec<_> = renames
+            .iter()
+            .map(|r| (r.from.as_str(), r.to.as_str()))
+            .collect();
+        assert_eq!(paths, [("a b.js", "lib/a b.js"), ("ä.js", "z.js")]);
+    }
+
+    #[test]
+    fn a_block_is_the_lines_that_shift_by_the_same_width() {
+        let before = "x();\n  a();\n\n  b();\n  c();\n";
+        let after = "y();\n    a();\n\n    b();\n  c();\n";
+
+        assert_eq!(block_size((before, 2), (after, 2)), 3);
+        assert_eq!(block_size((before, 4), (after, 4)), 3);
+        assert_eq!(block_size((before, 5), (after, 5)), 1);
     }
 
     #[test]

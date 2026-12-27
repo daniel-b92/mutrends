@@ -57,6 +57,7 @@
 //! leaves out files.
 
 use std::collections::BTreeSet;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
 use gix::index::entry::Mode;
@@ -182,13 +183,32 @@ fn root(repo: &gix::Repository) -> Result<Option<PathBuf>, GitError> {
 
 /// The files that differ between two commits, sorted and relative to the top of the work tree.
 ///
-/// Renames are not detected: a renamed file is listed as deleted and as added. Submodules are
-/// not listed, so a file that one replaces is listed as deleted, and one that replaces it as added.
+/// Submodules are not listed, so a file that one replaces is listed as deleted, and one that
+/// replaces it as added.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Changes {
     pub added: Vec<String>,
     pub deleted: Vec<String>,
     pub modified: Vec<String>,
+    /// The files that `git diff -M` takes for renamed ones. Their old paths are in `deleted` too,
+    /// and their new ones in `added`.
+    ///
+    /// The settings are those that git has by default, whatever the user's config says: 50%
+    /// similarity, no copies and a limit of 1000. Past that limit, only files with the same content
+    /// are found, and those that are at least 75% similar and whose file name is only once among the
+    /// other deleted files and only once among the other added ones. No git attributes apply, so the
+    /// contents alone say whether a file is binary.
+    pub renamed: Vec<Rename>,
+    /// The `deleted` files that may have been renamed, if the repository can't compare the contents,
+    /// such as a partial clone. Then `renamed` is empty. Else this is.
+    pub maybe_renamed: Vec<String>,
+}
+
+/// A file that was renamed, or moved to another directory.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Rename {
+    pub from: String,
+    pub to: String,
 }
 
 /// The commits of a repository.
@@ -231,6 +251,8 @@ impl Commits {
 
         use gix::object::tree::diff::ChangeDetached as Change;
         let mut changes = Changes::default();
+        // The files that a submodule replaces: git never takes them for renamed.
+        let mut replaced = Vec::new();
         let add = |list: &mut Vec<String>, mode: gix::objs::tree::EntryMode, path: &[u8]| {
             // Directories are listed too, along with their files.
             if mode.is_blob_or_symlink() {
@@ -261,10 +283,11 @@ impl Commits {
                     } else {
                         // At most one of the two is a file: the other is a submodule.
                         add(&mut changes.deleted, *previous_entry_mode, location);
+                        add(&mut replaced, *previous_entry_mode, location);
                         add(&mut changes.added, *entry_mode, location);
                     }
                 }
-                // Only with rename tracking, which is off.
+                // Only with rename tracking, which is off here.
                 Change::Rewrite {
                     source_location,
                     source_entry_mode,
@@ -280,7 +303,95 @@ impl Commits {
         changes.added.sort();
         changes.deleted.sort();
         changes.modified.sort();
+        if !changes.added.is_empty() && !changes.deleted.is_empty() {
+            match self.renames(&from, &to) {
+                Some(renamed) => changes.renamed = renamed,
+                None => {
+                    let gone = changes.deleted.iter();
+                    let gone = gone.filter(|path| !replaced.contains(*path));
+                    changes.maybe_renamed = gone.cloned().collect();
+                }
+            }
+        }
         Ok(Some(changes))
+    }
+
+    /// The renames between two trees, sorted. `None` if the contents can't be compared.
+    fn renames(&self, from: &gix::Tree, to: &gix::Tree) -> Option<Vec<Rename>> {
+        // Not from the user's config, so that every rebuild finds the same ones.
+        let rewrites = gix::diff::Rewrites {
+            copies: None,
+            percentage: Some(0.5),
+            limit: 1000,
+            track_empty: false,
+        };
+        let options = gix::diff::Options::default().with_rewrites(Some(rewrites));
+        let text = |path: &[u8]| String::from_utf8_lossy(path).into_owned();
+        let mut renames = Vec::new();
+        let diff = gix::diff::tree_with_rewrites(
+            gix::objs::TreeRefIter::from_bytes(&from.data, from.id.kind()),
+            gix::objs::TreeRefIter::from_bytes(&to.data, to.id.kind()),
+            &mut self.contents_only(),
+            &mut Default::default(),
+            &self.repo.objects,
+            |change| {
+                if let gix::diff::tree_with_rewrites::ChangeRef::Rewrite {
+                    source_location,
+                    source_entry_mode,
+                    location,
+                    entry_mode,
+                    ..
+                } = change
+                {
+                    // Directories can be renamed too, along with their files.
+                    if source_entry_mode.is_blob_or_symlink() && entry_mode.is_blob_or_symlink() {
+                        renames.push(Rename {
+                            from: text(source_location),
+                            to: text(location),
+                        });
+                    }
+                }
+                Ok(ControlFlow::Continue(()))
+            },
+            options.into(),
+        );
+        diff.ok()?;
+        renames.sort();
+        Some(renames)
+    }
+
+    /// What the rename detection reads the files through: their contents as they are stored, with
+    /// no git attributes. Those come from the index, `.git/info/attributes` and the user's files,
+    /// and can make a file binary. The CRs of its CRLF line endings then count towards the
+    /// similarity, so the same two commits would give other renames.
+    fn contents_only(&self) -> gix::diff::blob::Platform {
+        use gix::diff::blob::{Pipeline, Platform, pipeline, platform};
+        use gix::worktree::{Stack, stack};
+
+        let no_filters = gix::filter::plumbing::Pipeline::new(
+            Default::default(),
+            self.repo.object_hash(),
+            Default::default(),
+        );
+        // It reads from the list of files it is given, which is empty.
+        let no_attributes = Stack::new(
+            PathBuf::new(),
+            stack::State::AttributesStack(Default::default()),
+            gix::glob::pattern::Case::Sensitive,
+            Vec::new(),
+            Vec::new(),
+        );
+        Platform::new(
+            platform::Options::default(),
+            Pipeline::new(
+                Default::default(),
+                no_filters,
+                Vec::new(),
+                pipeline::Options::default(),
+            ),
+            pipeline::Mode::ToGit,
+            no_attributes,
+        )
     }
 
     /// The content of the file at `path` as the commit with the full id `commit` has it. The path

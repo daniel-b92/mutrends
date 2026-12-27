@@ -130,6 +130,27 @@ fn a_partial_run_keeps_mutants_without_text_apart() {
 }
 
 #[test]
+fn a_full_run_finds_a_mutant_by_the_source_that_its_base_has_in_the_same_file() {
+    // The mutant stays while the lines above it go, and others come in there.
+    let moving = "a(v > 0);";
+    let before = function("f", &[moving, "n();", "m();"]);
+    let alone = function("f", &[moving]);
+    let below = function("f", &["n();", "m();", moving]);
+    let history = History::new();
+    history.add(run("1", ""), &[file("a.js", &before)]);
+    history.add(run("2", "1"), &[file("a.js", &alone)]);
+    history.add(run("3", "2"), &[file("a.js", &below)]);
+    // Back to the first source. The diff keeps the two lines, not the one of the mutant.
+    history.add(run("4", "3"), &[file("a.js", &before)]);
+
+    let db = history.rebuild();
+
+    let old = db.mutants(0, "a.js", &before)[moving];
+    assert_eq!(db.mutants(2, "a.js", &below)[moving], old);
+    assert_eq!(db.mutants(3, "a.js", &before)[moving], old);
+}
+
+#[test]
 fn mutants_without_text_are_kept_apart_after_a_revert() {
     // The base has other code, so they are found by the source.
     let source = function("f", &["a();", "b();"]);

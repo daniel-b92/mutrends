@@ -4,6 +4,7 @@
 //! starts from those of its base. See the module docs of the crate for the rules.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
 use std::rc::Rc;
 
 use mutrends_archive::{Mode, RunMetadata};
@@ -64,7 +65,24 @@ pub(crate) struct Known {
     pub mutants: Vec<usize>,
 }
 
+impl Known {
+    /// The file without the mutants in `gone`.
+    fn without(&self, gone: &HashSet<usize>) -> Self {
+        let stays: Vec<usize> = (0..self.mutants.len())
+            .filter(|&i| !gone.contains(&self.mutants[i]))
+            .collect();
+        Self {
+            run: self.run,
+            source: self.source.clone(),
+            fingerprints: Rc::new(stays.iter().map(|&i| self.fingerprints[i]).collect()),
+            shapes: Rc::new(stays.iter().map(|&i| self.shapes[i].clone()).collect()),
+            mutants: stays.iter().map(|&i| self.mutants[i]).collect(),
+        }
+    }
+}
+
 /// The fields of a mutant that its fingerprint is computed from.
+#[derive(Clone)]
 struct Shape {
     location: Location,
     mutator: String,
@@ -105,6 +123,41 @@ struct Current {
     shapes: Rc<Vec<Shape>>,
     /// The number of each mutant that has been found.
     mutants: Vec<Option<usize>>,
+}
+
+/// What a full or incremental run says about the mutants of the base that have no partner in it.
+struct Rest<'a> {
+    run_dir: &'a str,
+    /// The files of the report that can be used.
+    reported: &'a HashSet<String>,
+    skipped: &'a [SkippedFile],
+    changes: Option<&'a Changes>,
+}
+
+impl Rest<'_> {
+    /// Whether such a mutant may still be in the file that the base has at `path`. It isn't if the
+    /// report has the file, or if git lists the file as changed and the report leaves it out, since
+    /// engines do that with a file that has no mutants left.
+    fn may_be_left_at(&self, path: &str) -> bool {
+        let mut now = path;
+        let mut changed = false;
+        if let Some(changes) = self.changes {
+            let renamed = changes.renamed.iter().find(|rename| rename.from == path);
+            let has = |paths: &[String]| paths.iter().any(|changed| changed == path);
+            if let Some(renamed) = renamed {
+                now = &renamed.to;
+            } else if has(&changes.deleted) {
+                return false;
+            }
+            changed = renamed.is_some() || has(&changes.modified);
+        }
+        if self.reported.contains(now) {
+            return false;
+        }
+        // The report has nothing to say about a file that was skipped or is outside its directory.
+        let skipped = self.skipped.iter().any(|file| file.path == now);
+        !changed || skipped || !Path::new(now).starts_with(self.run_dir)
+    }
 }
 
 /// The history of the runs added so far.
@@ -157,14 +210,30 @@ impl History {
         let mut skipped = Vec::new();
         let mut current = read_files(&metadata.run_dir, report, known, &mut skipped);
         let mut taken = find_in_base(&mut current, known, changes);
+        // Where the base has each mutant.
+        let in_base: HashMap<usize, &str> = known
+            .iter()
+            .flat_map(|(path, file)| file.mutants.iter().map(|&mutant| (mutant, &**path)))
+            .collect();
+        let reported: HashSet<String> = current.iter().map(|file| file.path.clone()).collect();
+        let rest = Rest {
+            run_dir: &metadata.run_dir,
+            reported: &reported,
+            skipped: &skipped,
+            changes,
+        };
         for file in &mut current {
-            // A mutant of the base that a partial report leaves out may still be there, on another
-            // line than in the earlier run.
-            let in_base: HashSet<usize> = match (metadata.mode, known.get(file.path.as_str())) {
-                (Mode::Diff, Some(known)) => known.mutants.iter().copied().collect(),
-                _ => HashSet::new(),
+            // A mutant that the base has at another path is there, not here, unless the report shows
+            // that it's gone from there. One that a partial report leaves out may still be there too,
+            // on another line than in the earlier run.
+            let path = file.path.clone();
+            let elsewhere = |mutant| {
+                let at = in_base.get(&mutant);
+                at.is_some_and(|&at| {
+                    metadata.mode == Mode::Diff || at != path && rest.may_be_left_at(at)
+                })
             };
-            self.find_by_source(file, engine, &in_base, &mut taken);
+            self.find_by_source(file, engine, elsewhere, &mut taken);
         }
 
         let mut new_mutants = Vec::new();
@@ -206,11 +275,13 @@ impl History {
         }
     }
 
-    /// The files the history has after the run `tip`, by path, one for each engine that has it.
-    /// `tip` is the one given to [`History::new`], and it must have been added.
-    pub(crate) fn files_after(&self, tip: usize) -> impl Iterator<Item = (&str, &Known)> {
-        let files = self.states[&tip].values().flatten();
-        files.map(|(path, file)| (&**path, &**file))
+    /// The files the history has after the run `tip`, as engine, path and file. `tip` is the one
+    /// given to [`History::new`], and it must have been added.
+    pub(crate) fn files_after(&self, tip: usize) -> impl Iterator<Item = (&str, &str, &Known)> {
+        self.states[&tip].iter().flat_map(|(engine, files)| {
+            let files = files.iter();
+            files.map(move |(path, file)| (&**engine, &**path, &**file))
+        })
     }
 
     fn take_state(&mut self, base: usize) -> Rc<State> {
@@ -226,12 +297,12 @@ impl History {
     /// Looks for the mutants the base doesn't know in the last run in the history that had the file
     /// with the same source. That finds those again that a revert brings back.
     ///
-    /// No mutant is found that is in `taken` or in `not_these`.
+    /// No mutant is found that is in `taken` or that is `elsewhere`.
     fn find_by_source(
         &self,
         file: &mut Current,
         engine: &str,
-        not_these: &HashSet<usize>,
+        elsewhere: impl Fn(usize) -> bool,
         taken: &mut HashSet<usize>,
     ) {
         if file.mutants.iter().all(Option::is_some) {
@@ -244,7 +315,7 @@ impl History {
         for (mutant, fingerprint) in file.mutants.iter_mut().zip(file.fingerprints.iter()) {
             if mutant.is_none()
                 && let Some(&found) = known.get(&fingerprint.same_source_key)
-                && !not_these.contains(&found)
+                && !elsewhere(found)
                 && taken.insert(found)
             {
                 *mutant = Some(found);
@@ -256,6 +327,21 @@ impl History {
     fn remember(&mut self, run: usize, engine: &str, inherited: &State, current: Vec<Current>) {
         let mut state = inherited.clone();
         let files = state.entry(engine.into()).or_default();
+        // A mutant is at one path at a time. One that the report has at another path than the base
+        // is gone from the old one, whose file the report doesn't have. A file without any left is
+        // dropped.
+        let here: HashSet<usize> = current
+            .iter()
+            .flat_map(|file| file.mutants.iter().flatten().copied())
+            .collect();
+        let reported: HashSet<&str> = current.iter().map(|file| file.path.as_str()).collect();
+        files.retain(|path, known| {
+            if reported.contains(&**path) || !known.mutants.iter().any(|m| here.contains(m)) {
+                return true;
+            }
+            *known = Rc::new(known.without(&here));
+            !known.mutants.is_empty()
+        });
         for file in current {
             let mutants: Vec<usize> = file.mutants.into_iter().flatten().collect();
             let keys = file.fingerprints.iter().map(|f| f.same_source_key);

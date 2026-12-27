@@ -16,6 +16,7 @@ use proptest::sample::{Index, select};
 use serde_json::json;
 
 use mutrends_ingest::fingerprint::{Fingerprint, MutantId, fingerprint_file};
+use mutrends_ingest::git::{Changes, Rename};
 use mutrends_ingest::locate::{MutatedNode, SourceFile};
 use mutrends_ingest::matching::{Mutants, Source, match_files, match_same_source};
 use mutrends_ingest::report::{FileResult, Location, Mutant, Position, Report};
@@ -437,22 +438,102 @@ fn check_same_source(
     Ok(())
 }
 
-/// For each mutant of `after`, the position of its partner in `before`, as the history has it.
-fn matches(path: &str, before: &FileResult, after: &FileResult) -> Vec<Option<usize>> {
-    let sources = [before, after].map(|file| Source::new(&file.source));
-    let fingerprints = [before, after].map(|file| fingerprints(path, file));
-    let [before, after] = [0, 1].map(|i| {
-        let mutants = Mutants {
-            source: &sources[i],
-            fingerprints: &fingerprints[i],
-        };
-        BTreeMap::from([(path, mutants)])
+/// For each mutant of each file of `after`, the path and the position of its partner in `before`, as
+/// the history has it.
+fn matches_between(
+    before: &[(&str, &FileResult)],
+    after: &[(&str, &FileResult)],
+    changes: Option<&Changes>,
+) -> BTreeMap<String, Vec<Option<(String, usize)>>> {
+    let fingerprinted = |files: &[(&str, &FileResult)]| -> Vec<(Source, Vec<Fingerprint>)> {
+        let files = files.iter();
+        files
+            .map(|&(path, file)| (Source::new(&file.source), fingerprints(path, file)))
+            .collect()
+    };
+    let sides = [fingerprinted(before), fingerprinted(after)];
+    let [old, new] = [(before, &sides[0]), (after, &sides[1])].map(|(files, fingerprinted)| {
+        let files = files.iter().zip(fingerprinted);
+        files
+            .map(|(&(path, _), (source, fingerprints))| {
+                let mutants = Mutants {
+                    source,
+                    fingerprints,
+                };
+                (path, mutants)
+            })
+            .collect::<BTreeMap<_, _>>()
     });
-    let partners = match_files(&before, &after, None).remove(path).unwrap();
-    partners
+    match_files(&old, &new, changes)
         .into_iter()
-        .map(|partner| partner.map(|partner| partner.position))
+        .map(|(path, partners)| {
+            let partners = partners
+                .into_iter()
+                .map(|partner| partner.map(|p| (p.path.to_string(), p.position)));
+            (path.to_string(), partners.collect())
+        })
         .collect()
+}
+
+/// What git says about files that are at these paths before and after, without renames: a file that
+/// only one side has is deleted or added, and one that differs is modified.
+fn changes_between(before: &[(&str, &FileResult)], after: &[(&str, &FileResult)]) -> Changes {
+    let [old, new] = [before, after].map(|files| {
+        let files = files.iter().map(|&(path, file)| (path, &file.source));
+        files.collect::<BTreeMap<_, _>>()
+    });
+    let missing = |from: &BTreeMap<&str, &String>, to: &BTreeMap<&str, &String>| {
+        let paths = from.keys().filter(|path| !to.contains_key(*path));
+        paths.map(|path| path.to_string()).collect()
+    };
+    let modified = old
+        .iter()
+        .filter(|(path, source)| new.get(*path).is_some_and(|new| new != *source));
+    Changes {
+        added: missing(&new, &old),
+        deleted: missing(&old, &new),
+        modified: modified.map(|(path, _)| path.to_string()).collect(),
+        renamed: Vec::new(),
+        maybe_renamed: Vec::new(),
+    }
+}
+
+/// Like [`changes_between`], with the file at `from` renamed to `to`.
+fn renaming(from: &str, to: &str) -> Changes {
+    Changes {
+        added: vec![to.to_string()],
+        deleted: vec![from.to_string()],
+        modified: Vec::new(),
+        renamed: vec![Rename {
+            from: from.to_string(),
+            to: to.to_string(),
+        }],
+        maybe_renamed: Vec::new(),
+    }
+}
+
+/// For each mutant of `after`, the position of its partner in `before`. The two are at `path`, or
+/// `after` is at `new_path` and git took the file for renamed.
+fn matches_at(
+    (path, before): (&str, &FileResult),
+    (new_path, after): (&str, &FileResult),
+) -> Vec<Option<usize>> {
+    let changes = (path != new_path).then(|| renaming(path, new_path));
+    let mut matches = matches_between(&[(path, before)], &[(new_path, after)], changes.as_ref());
+    let partners = matches.remove(new_path).unwrap().into_iter();
+    partners
+        .map(|partner| {
+            partner.map(|(found, position)| {
+                assert_eq!(found, path, "a partner from nowhere");
+                position
+            })
+        })
+        .collect()
+}
+
+/// For each mutant of `after`, the position of its partner in `before`, another version of the file.
+fn matches(path: &str, before: &FileResult, after: &FileResult) -> Vec<Option<usize>> {
+    matches_at((path, before), (path, after))
 }
 
 /// Must hold: a mutant on a changed line is new. So the lines of two partners read the same, and both
@@ -511,8 +592,10 @@ fn check_changed_lines(
 /// code is parsed in another way, are left out: their `fuzzy_key` is another one. Each report is
 /// checked for that itself. The new lines can break the syntax, and then the line endings can change
 /// how the code is parsed, too.
+///
+/// All of it also holds if git takes the file at `new_path` for the renamed one at `path`.
 fn check_unchanged_lines(
-    path: &str,
+    (path, new_path): (&str, &str),
     file: &FileResult,
     (from, to): (Index, Index),
     new_lines: &[Option<Index>],
@@ -586,14 +669,14 @@ fn check_unchanged_lines(
     let all: Vec<usize> = (0..after.mutants.len()).collect();
     let unchanged: HashSet<usize> = kept.iter().copied().collect();
     for (report, order) in [(&after, &all), (&some, &order)] {
-        let new = fingerprints(path, report);
+        let new = fingerprints(new_path, report);
         let expected = |position: usize| {
             let b = kept.get(order[position]).copied();
             b.filter(|&b| new[position].fuzzy_key == old[b].fuzzy_key)
         };
         // Mutants that match in every field can trade their partners.
         let partner = |b: usize| key(&file.mutants[b]);
-        let found = matches(path, file, report);
+        let found = matches_at((path, file), (new_path, report));
         for (position, (found, &a)) in found.into_iter().zip(order).enumerate() {
             match expected(position) {
                 Some(b) => prop_assert_eq!(found.map(partner), Some(partner(b)), "mutant {}", a),
@@ -607,7 +690,7 @@ fn check_unchanged_lines(
             }
         }
         // The other way round, the new lines are deleted.
-        let back = matches(path, report, file);
+        let back = matches_at((new_path, report), (path, file));
         for position in 0..order.len() {
             if let Some(b) = expected(position) {
                 let found = back[b].map(|p| key(&report.mutants[p]));
@@ -780,6 +863,573 @@ fn check_inserted_statement(
     Ok(())
 }
 
+/// The path that the file at `path` is renamed to. Its extension stays, since that selects the
+/// grammar.
+fn renamed_path(path: &str) -> String {
+    format!("renamed/{path}")
+}
+
+/// Must hold: a file that git takes for renamed keeps its mutants, also with other line endings and
+/// if the report has only some of them.
+fn check_renamed(
+    path: &str,
+    file: &FileResult,
+    seed: u64,
+    keep: &[bool],
+) -> Result<(), TestCaseError> {
+    let mut order = permutation(file.mutants.len(), seed);
+    order.retain(|&i| keep[i % keep.len()]);
+    let mut renamed = reordered(file, &order);
+    if keep[0] && !renamed.source.contains('\r') {
+        renamed.source = renamed.source.replace('\n', "\r\n");
+    }
+
+    let found = matches_at((path, file), (&renamed_path(path), &renamed));
+
+    let mut taken = vec![false; file.mutants.len()];
+    for (mutant, found) in renamed.mutants.iter().zip(found) {
+        let Some(b) = found else {
+            return Err(TestCaseError::fail(format!(
+                "{:?} has no match",
+                key(mutant)
+            )));
+        };
+        prop_assert!(!taken[b], "two mutants match {}", b);
+        taken[b] = true;
+        prop_assert_eq!(key(mutant), key(&file.mutants[b]));
+    }
+    Ok(())
+}
+
+/// A function that moves to another file. Its name, and so its first line, is in no other code.
+fn moving_block() -> impl Strategy<Value = String> {
+    prop::collection::vec(select(STATEMENTS), 1..5)
+        .prop_map(|body| format!("function movedAway(v) {{\n{}}}\n", indented(&body, 1)))
+}
+
+/// The files before and after `block` moves from `a.js` to `b.js`: around it in `a.js` is `left`,
+/// and `b.js` has `right` above it, which is a file of its own before if it isn't empty.
+struct Move {
+    before: Vec<(&'static str, FileResult)>,
+    after: Vec<(&'static str, FileResult)>,
+    /// For each mutant of `b.js` in the moved block, its position and that of the same one in `a.js`.
+    moved: Vec<(usize, usize)>,
+}
+
+impl Move {
+    fn new(left: (&str, &str), block: &str, right: &str, shift: usize) -> Self {
+        let (above, below) = left;
+        let pad = " ".repeat(shift);
+        let shifted: String = block.lines().map(|line| format!("{pad}{line}\n")).collect();
+        let old = format!("{above}{block}{below}");
+        let new = format!("{right}{shifted}");
+
+        // Mutants of the block, then those of the rest of the file.
+        let mutants =
+            |path: &str, source: &str, range: Range<usize>| -> Vec<(Range<usize>, usize)> {
+                let places = places(path, source).into_iter();
+                let inside = places.filter(|p| range.start <= p.start && p.end <= range.end);
+                inside
+                    .enumerate()
+                    .map(|(i, place)| (place, i % KINDS.len()))
+                    .collect()
+            };
+        let in_block = mutants("a.js", block, 0..block.len());
+        let at = |source_start: usize, pad: usize| -> Vec<(Range<usize>, usize)> {
+            // Where an offset of the block is, in a source that has it at `source_start` with every
+            // line indented by `pad`.
+            let place = |offset: usize| {
+                let lines_before = block[..offset].matches('\n').count();
+                source_start + offset + (lines_before + 1) * pad
+            };
+            let places = in_block.iter();
+            places
+                .map(|(range, kind)| (place(range.start)..place(range.end), *kind))
+                .collect()
+        };
+        let mut before_a = at(above.len(), 0);
+        let count = before_a.len();
+        before_a.extend(mutants("a.js", &old, 0..above.len()));
+        let mut after_b = at(right.len(), shift);
+        after_b.extend(mutants("b.js", &new, 0..right.len()));
+        let without = format!("{above}{below}");
+
+        let mut before = vec![("a.js", file_result("a.js", &old, &before_a))];
+        let mut after = vec![("b.js", file_result("b.js", &new, &after_b))];
+        let kept = mutants("a.js", &without, 0..above.len());
+        after.push(("a.js", file_result("a.js", &without, &kept)));
+        if !right.is_empty() {
+            let mutants = mutants("b.js", right, 0..right.len());
+            before.push(("b.js", file_result("b.js", right, &mutants)));
+        }
+        Self {
+            before,
+            after,
+            moved: (0..count).map(|i| (i, i)).collect(),
+        }
+    }
+
+    fn files<'a>(files: &'a [(&'static str, FileResult)]) -> Vec<(&'static str, &'a FileResult)> {
+        files.iter().map(|(path, file)| (*path, file)).collect()
+    }
+
+    fn matches(&self) -> BTreeMap<String, Vec<Option<(String, usize)>>> {
+        let (before, after) = (Self::files(&self.before), Self::files(&self.after));
+        let changes = changes_between(&before, &after);
+        matches_between(&before, &after, Some(&changes))
+    }
+}
+
+/// The mutants of `b.js` that have a partner in `a.js`.
+fn taken_from_a(
+    matches: &BTreeMap<String, Vec<Option<(String, usize)>>>,
+    path: &str,
+) -> Vec<(usize, usize)> {
+    let partners = matches[path].iter().enumerate();
+    partners
+        .filter_map(|(i, partner)| {
+            let (from, position) = partner.as_ref()?;
+            (from == "a.js" && path != "a.js").then_some((i, *position))
+        })
+        .collect()
+}
+
+/// Must hold: the mutants of a block that clearly moves to another file pair with themselves, also if
+/// its indentation shifts, and no other mutant takes their history.
+fn check_moved(
+    left: (&str, &str),
+    block: &str,
+    right: &str,
+    shift: usize,
+) -> Result<(), TestCaseError> {
+    let moved = Move::new(left, block, right, shift);
+    let matches = moved.matches();
+
+    prop_assert_eq!(taken_from_a(&matches, "b.js"), moved.moved.clone());
+    let block_mutants = moved.moved.len();
+    let in_a = matches["a.js"].iter().flatten();
+    for (path, position) in in_a {
+        prop_assert!(path != "a.js" || *position >= block_mutants);
+    }
+    Ok(())
+}
+
+/// Must hold: a block has no partner if it stays in the old file, is in two places before or after,
+/// git doesn't list one of its files as changed, or the report leaves out the modified or renamed file
+/// it was in.
+fn check_unclear_moves(
+    left: (&str, &str),
+    block: &str,
+    right: &str,
+    shift: usize,
+) -> Result<(), TestCaseError> {
+    let Move { before, after, .. } = Move::new(left, block, right, shift);
+    let (before, after) = (Move::files(&before), Move::files(&after));
+    let changes = changes_between(&before, &after);
+    let found = |before: &[(&str, &FileResult)],
+                 after: &[(&str, &FileResult)],
+                 changes: Option<&Changes>| {
+        let matches = matches_between(before, after, changes);
+        let other_paths = matches.iter().flat_map(|(path, partners)| {
+            let partners = partners.iter().flatten();
+            partners.filter(move |(from, _)| from != path)
+        });
+        other_paths.count()
+    };
+    let file = |files: &[(&str, &FileResult)], path: &str| -> FileResult {
+        let mut files = files.iter();
+        files.find(|(p, _)| *p == path).unwrap().1.clone()
+    };
+    let (old_a, new_b) = (file(&before, "a.js"), file(&after, "b.js"));
+
+    // It stays in `a.js`, which changes elsewhere.
+    let mut stays = old_a.clone();
+    stays.source.push_str("added();\n");
+    let mut copied = without(&after, "a.js");
+    copied.push(("a.js", &stays));
+    let changed = changes_between(&before, &copied);
+    prop_assert_eq!(found(&before, &copied, Some(&changed)), 0, "it stays");
+
+    // It is in two files after.
+    let mut twice = after.clone();
+    twice.push(("c.js", &new_b));
+    let changed = changes_between(&before, &twice);
+    prop_assert_eq!(found(&before, &twice, Some(&changed)), 0, "twice after");
+
+    // It was in two files before.
+    let mut twice = before.clone();
+    twice.push(("c.js", &old_a));
+    let changed = changes_between(&twice, &after);
+    prop_assert_eq!(found(&twice, &after, Some(&changed)), 0, "twice before");
+
+    // Git doesn't list one of the two.
+    for unlisted in ["a.js", "b.js"] {
+        let mut changes = changes.clone();
+        for list in [&mut changes.added, &mut changes.modified] {
+            list.retain(|path| path != unlisted);
+        }
+        prop_assert_eq!(found(&before, &after, Some(&changes)), 0, "{}", unlisted);
+    }
+    prop_assert_eq!(found(&before, &after, None), 0, "no repository");
+
+    // The report leaves out `a.js`.
+    let left_out = without(&after, "a.js");
+    prop_assert_eq!(found(&before, &left_out, Some(&changes)), 0, "left out");
+    // Also if it was renamed: the block can still be in it.
+    let mut renamed = changes.clone();
+    renamed.modified.retain(|path| path != "a.js");
+    renamed.deleted.push("a.js".to_string());
+    renamed.added.push("c.js".to_string());
+    renamed.renamed = renaming("a.js", "c.js").renamed;
+    let pairs = found(&before, &left_out, Some(&renamed));
+    prop_assert_eq!(pairs, 0, "renamed and left out");
+    Ok(())
+}
+
+/// What happens to a file that functions move out of.
+#[derive(Debug, Clone, Copy)]
+enum Fate {
+    Stays,
+    Renamed,
+    Deleted,
+}
+
+/// A file that functions move out of: they follow each other between the code `above` and `below`.
+#[derive(Debug, Clone)]
+struct Origin {
+    above: String,
+    below: String,
+    fate: Fate,
+}
+
+/// A file that functions move to, below the code `above`. That is new too, or was there before.
+#[derive(Debug, Clone)]
+struct Destination {
+    above: String,
+    is_new: bool,
+    /// How far the functions are indented there. It is the same for all of them: else the line diff can
+    /// take the last line of one for the last line of `above`.
+    shift: usize,
+}
+
+/// A function that moves from one of [`ORIGINS`] to one of [`DESTINATIONS`], by their positions.
+#[derive(Debug, Clone)]
+struct MovedFunction {
+    body: String,
+    from: usize,
+    to: usize,
+    /// Whether a blank line is above it, before and after.
+    blank_above: (bool, bool),
+}
+
+/// The path of each file before, and after if it is renamed.
+const ORIGINS: [(&str, &str); 2] = [("a.js", "renamed-a.js"), ("b.js", "renamed-b.js")];
+const DESTINATIONS: [&str; 2] = ["c.js", "d.js"];
+
+fn moved_functions() -> impl Strategy<Value = ([Origin; 2], [Destination; 2], Vec<MovedFunction>)> {
+    let origin = || {
+        let fate = select(&[Fate::Stays, Fate::Renamed, Fate::Deleted][..]);
+        (source(), source(), fate).prop_map(|(above, below, fate)| Origin { above, below, fate })
+    };
+    let destination = || {
+        let above = prop_oneof![1 => Just(String::new()), 3 => source()];
+        // Mostly none: functions that shift by another width don't share their ends.
+        let shift = prop_oneof![3 => Just(0), 1 => Just(2), 1 => Just(4)];
+        (above, any::<bool>(), shift).prop_map(|(above, is_new, shift)| Destination {
+            is_new: is_new || above.is_empty(),
+            above,
+            shift,
+        })
+    };
+    let body = prop::collection::vec(select(STATEMENTS), 1..4);
+    let function = (body, 0..2usize, 0..2usize, any::<(bool, bool)>());
+    let functions = prop::collection::vec(function, 2..5).prop_map(|functions| {
+        let functions = functions.into_iter();
+        functions
+            .map(|(body, from, to, blank_above)| MovedFunction {
+                body: indented(&body, 1),
+                from,
+                to,
+                blank_above,
+            })
+            .collect()
+    });
+    (
+        [origin(), origin()],
+        [destination(), destination()],
+        functions,
+    )
+}
+
+/// A file with functions that move, while it is put together.
+#[derive(Default)]
+struct Draft {
+    source: String,
+    mutants: Vec<(Range<usize>, usize)>,
+    /// The mutants of the functions: the function, which one of its mutants, and the position of that
+    /// in `mutants`.
+    moving: Vec<(usize, usize, usize)>,
+}
+
+impl Draft {
+    /// Adds code that doesn't move, with mutants.
+    fn push(&mut self, path: &str, code: &str) {
+        let start = self.source.len();
+        self.source.push_str(code);
+        let places = places(path, code).into_iter().enumerate();
+        self.mutants.extend(
+            places.map(|(i, place)| (start + place.start..start + place.end, i % KINDS.len())),
+        );
+    }
+
+    fn push_function(&mut self, path: &str, number: usize, body: &str, shift: usize) {
+        let function = format!("function movedAway{number}(v) {{\n{body}}}\n");
+        let pad = " ".repeat(shift);
+        // The whole body is one of the mutants, as in the reports of StrykerJS.
+        let mut places = places(path, &function);
+        places.push(function.find('{').unwrap()..function.len() - 1);
+        let start = self.source.len();
+        let place = |offset: usize| {
+            let lines_before = function[..offset].matches('\n').count();
+            start + offset + (lines_before + 1) * shift
+        };
+        for (i, range) in places.iter().enumerate() {
+            self.moving.push((number, i, self.mutants.len()));
+            let range = place(range.start)..place(range.end);
+            self.mutants.push((range, i % KINDS.len()));
+        }
+        let lines = function.lines().map(|line| format!("{pad}{line}\n"));
+        self.source.extend(lines);
+    }
+
+    fn file(&self, path: &str) -> FileResult {
+        file_result(path, &self.source, &self.mutants)
+    }
+}
+
+/// Must hold: if several functions that follow each other move, each to one of several files, the
+/// mutants of each pair with themselves, and no other mutant takes their history. That includes
+/// functions of two files that move to the same one, and those whose old file is renamed or deleted.
+fn check_moved_functions(
+    origins: &[Origin; 2],
+    destinations: &[Destination; 2],
+    functions: &[MovedFunction],
+) -> Result<(), TestCaseError> {
+    let (mut before, mut after) = (Vec::new(), Vec::new());
+    let mut renamed = Vec::new();
+    // Where each mutant of each function is before, and after.
+    let mut old_places = BTreeMap::new();
+    let mut new_places = BTreeMap::new();
+    for (i, (origin, (path, new_path))) in origins.iter().zip(ORIGINS).enumerate() {
+        let mut old = Draft::default();
+        old.push(path, &origin.above);
+        for (number, function) in functions.iter().enumerate().filter(|(_, f)| f.from == i) {
+            if function.blank_above.0 {
+                old.source.push('\n');
+            }
+            old.push_function(path, number, &function.body, 0);
+        }
+        old.push(path, &origin.below);
+        for &(number, mutant, position) in &old.moving {
+            old_places.insert((number, mutant), (path.to_string(), position));
+        }
+        before.push((path, old.file(path)));
+
+        let mut new = Draft::default();
+        new.push(path, &origin.above);
+        new.push(path, &origin.below);
+        match origin.fate {
+            Fate::Stays => after.push((path, new.file(path))),
+            Fate::Renamed => {
+                after.push((new_path, new.file(new_path)));
+                renamed.extend(renaming(path, new_path).renamed);
+            }
+            Fate::Deleted => {}
+        }
+    }
+    for (i, (destination, path)) in destinations.iter().zip(DESTINATIONS).enumerate() {
+        let mut new = Draft::default();
+        new.push(path, &destination.above);
+        if !destination.is_new {
+            before.push((path, new.file(path)));
+        }
+        for (number, function) in functions.iter().enumerate().filter(|(_, f)| f.to == i) {
+            if function.blank_above.1 {
+                new.source.push('\n');
+            }
+            new.push_function(path, number, &function.body, destination.shift);
+        }
+        for &(number, mutant, position) in &new.moving {
+            new_places.insert((path.to_string(), position), (number, mutant));
+        }
+        after.push((path, new.file(path)));
+    }
+
+    let (before, after) = (Move::files(&before), Move::files(&after));
+    let changes = Changes {
+        renamed,
+        ..changes_between(&before, &after)
+    };
+    let matches = matches_between(&before, &after, Some(&changes));
+
+    let of_functions: HashSet<_> = old_places.values().collect();
+    for (path, partners) in &matches {
+        for (position, partner) in partners.iter().enumerate() {
+            match new_places.get(&(path.clone(), position)) {
+                Some(mutant) => prop_assert_eq!(
+                    partner.as_ref(),
+                    Some(&old_places[mutant]),
+                    "function and mutant {:?} in {}",
+                    mutant,
+                    path
+                ),
+                None => prop_assert!(
+                    partner.as_ref().is_none_or(|p| !of_functions.contains(p)),
+                    "mutant {} of {} takes the history of {:?}",
+                    position,
+                    path,
+                    partner
+                ),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The files but the one at `path`.
+fn without<'a>(
+    files: &[(&'static str, &'a FileResult)],
+    path: &str,
+) -> Vec<(&'static str, &'a FileResult)> {
+    let others = files.iter().filter(|(p, _)| *p != path);
+    others.copied().collect()
+}
+
+/// Files made of pieces of the others, some of them indented, and new lines.
+fn spliced(pool: Vec<String>) -> impl Strategy<Value = Vec<(&'static str, String)>> {
+    let piece = (any::<Index>(), any::<(Index, Index)>(), 0..3usize);
+    let file = prop::collection::vec(piece, 1..4);
+    prop::collection::btree_map(select(&["a.js", "b.js", "c.js", "d.js"][..]), file, 1..4).prop_map(
+        move |files| {
+            let files = files.into_iter().map(|(path, pieces)| {
+                let pieces = pieces.iter().map(|(of, (from, to), shift)| {
+                    let lines: Vec<&str> = pool[of.index(pool.len())].lines().collect();
+                    let (from, to) = (from.index(lines.len() + 1), to.index(lines.len() + 1));
+                    let pad = " ".repeat(*shift * 2);
+                    let lines = lines[from.min(to)..from.max(to)].iter();
+                    lines
+                        .map(|line| format!("{pad}{line}\n"))
+                        .collect::<String>()
+                });
+                (path, pieces.collect())
+            });
+            files.collect()
+        },
+    )
+}
+
+/// Two sets of files with common code, with mutants, and which deleted file git takes for renamed to
+/// which added one.
+type TwoSides = [Vec<(&'static str, FileResult)>; 2];
+
+fn two_sides() -> impl Strategy<Value = (TwoSides, Vec<Index>)> {
+    let pool = prop::collection::vec(source(), 2..4);
+    let sides = pool.prop_flat_map(|pool| (spliced(pool.clone()), spliced(pool)));
+    let picks = prop::collection::vec((any::<Index>(), any::<Index>()), 0..30);
+    let renames = prop::collection::vec(any::<Index>(), 0..3);
+    (sides, picks, renames).prop_map(|((before, after), picks, renames)| {
+        let with_mutants = |files: Vec<(&'static str, String)>| {
+            let files = files.into_iter().map(|(path, source)| {
+                // Pieces of code needn't parse, so only places that there are get mutants.
+                let places = places(path, &source);
+                let mutants: Vec<_> = picks
+                    .iter()
+                    .filter(|_| !places.is_empty())
+                    .map(|(place, kind)| {
+                        (
+                            places[place.index(places.len())].clone(),
+                            kind.index(KINDS.len()),
+                        )
+                    })
+                    .collect();
+                (path, file_result(path, &source, &mutants))
+            });
+            files.collect()
+        };
+        ([with_mutants(before), with_mutants(after)], renames)
+    })
+}
+
+/// Must hold for any two sets of files: the lines of two partners read the same apart from an
+/// indentation that all of them shift by, no mutant has two partners, and the matches at the same
+/// path don't depend on what git says.
+fn check_any_files(sides: &TwoSides, renames: &[Index]) -> Result<(), TestCaseError> {
+    let [before, after] = [0, 1].map(|side| Move::files(&sides[side]));
+    let mut changes = changes_between(&before, &after);
+    let mut added = changes.added.clone();
+    for (from, to) in changes.deleted.iter().zip(renames) {
+        if added.is_empty() {
+            break;
+        }
+        changes.renamed.push(Rename {
+            from: from.clone(),
+            to: added.remove(to.index(added.len())),
+        });
+    }
+    let matches = matches_between(&before, &after, Some(&changes));
+    let without = matches_between(&before, &after, None);
+
+    let mut taken = HashSet::new();
+    for (path, partners) in &matches {
+        let new = &after.iter().find(|(p, _)| p == path).unwrap().1;
+        for (i, partner) in partners.iter().enumerate() {
+            match &without[path][i] {
+                Some(same_path) => prop_assert_eq!(partner.as_ref(), Some(same_path)),
+                None => prop_assert!(partner.as_ref().is_none_or(|(from, _)| from != path)),
+            }
+            let Some((from, position)) = partner else {
+                continue;
+            };
+            prop_assert!(taken.insert((from, position)), "two partners");
+            let old = &before.iter().find(|(p, _)| p == from).unwrap().1;
+            let (old_mutant, new_mutant) = (&old.mutants[*position], &new.mutants[i]);
+            prop_assert_eq!(&old_mutant.mutator_name, &new_mutant.mutator_name);
+            prop_assert!(
+                same_apart_from_a_shift((old, old_mutant), (new, new_mutant)),
+                "{:?} of {} and {:?} of {}",
+                key(new_mutant),
+                path,
+                key(old_mutant),
+                from
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Whether the lines of the two mutants read the same, apart from an indentation that all lines
+/// that aren't blank shift by, and the mutants are at the same place in them.
+fn same_apart_from_a_shift(old: (&FileResult, &Mutant), new: (&FileResult, &Mutant)) -> bool {
+    let lines = |(file, mutant): (&FileResult, &Mutant)| -> Vec<String> {
+        let (first, _, last, ..) = key(mutant);
+        let lines = file.source.lines().skip(first as usize - 1);
+        lines
+            .take((last - first) as usize + 1)
+            .map(str::to_string)
+            .collect()
+    };
+    let indentation = |line: &str| (line.len() - line.trim_start().len()) as isize;
+    let (a, b) = (lines(old), lines(new));
+    let shift = indentation(&b[0]) - indentation(&a[0]);
+    let column = |mutant: &Mutant| mutant.location.start.column.get() as isize;
+    a.len() == b.len()
+        && column(new.1) - column(old.1) == shift
+        && a.iter().zip(&b).all(|(a, b)| {
+            a.trim_start() == b.trim_start()
+                && (a.trim().is_empty() || indentation(b) - indentation(a) == shift)
+        })
+}
+
 fn check_all(
     (path, file): (String, FileResult),
     seed: u64,
@@ -795,6 +1445,7 @@ fn check_all(
     check_new_function(&path, &file, at, true)?;
     check_subset(&path, &file, &keep)?;
     check_same_source(&path, &file, seed, &keep)?;
+    check_renamed(&path, &file, seed, &keep)?;
     Ok(())
 }
 
@@ -840,7 +1491,45 @@ proptest! {
         (path, file) in generated(), lines in any::<(Index, Index)>(), new_lines in new_lines(),
         keep in flags(),
     ) {
-        check_unchanged_lines(&path, &file, lines, &new_lines, &keep)?;
+        check_unchanged_lines((&path, &path), &file, lines, &new_lines, &keep)?;
+    }
+
+    #[test]
+    fn mutants_on_unchanged_lines_of_renamed_files_keep_their_history(
+        (path, file) in generated(), lines in any::<(Index, Index)>(), new_lines in new_lines(),
+        keep in flags(),
+    ) {
+        check_unchanged_lines((&path, &renamed_path(&path)), &file, lines, &new_lines, &keep)?;
+    }
+
+    #[test]
+    fn mutants_of_a_moved_block_keep_their_history(
+        above in source(), below in source(), block in moving_block(), right in source(),
+        into_a_new_file in any::<bool>(), shift in 0..3usize,
+    ) {
+        let right = if into_a_new_file { "" } else { &right };
+        check_moved((&above, &below), &block, right, shift * 2)?;
+    }
+
+    #[test]
+    fn mutants_of_several_moved_functions_keep_their_history(
+        (origins, destinations, functions) in moved_functions(),
+    ) {
+        check_moved_functions(&origins, &destinations, &functions)?;
+    }
+
+    #[test]
+    fn a_block_that_did_not_clearly_move_is_new(
+        above in source(), below in source(), block in moving_block(), right in source(),
+        into_a_new_file in any::<bool>(), shift in 0..3usize,
+    ) {
+        let right = if into_a_new_file { "" } else { &right };
+        check_unclear_moves((&above, &below), &block, right, shift * 2)?;
+    }
+
+    #[test]
+    fn any_two_sets_of_files_keep_the_guarantees((sides, renames) in two_sides()) {
+        check_any_files(&sides, &renames)?;
     }
 
     #[test]
@@ -848,7 +1537,7 @@ proptest! {
         (path, file) in fixture(), lines in any::<(Index, Index)>(), new_lines in new_lines(),
         keep in flags(),
     ) {
-        check_unchanged_lines(&path, &file, lines, &new_lines, &keep)?;
+        check_unchanged_lines((&path, &path), &file, lines, &new_lines, &keep)?;
     }
 
     #[test]

@@ -256,6 +256,11 @@ fn warns_if_git_cannot_tell_whether_code_is_still_there() {
         "{summary}"
     );
     let warnings = String::from_utf8(out.stderr).unwrap();
+    let (uncompared, warnings) = warnings.split_once('\n').unwrap();
+    assert!(
+        uncompared.starts_with("warning: git can't compare the commits of 1 run with those of "),
+        "{uncompared}"
+    );
     assert!(
         warnings.starts_with(
             "warning: git can't tell whether the code of 1 file is still there, so its mutants \
@@ -265,6 +270,32 @@ fn warns_if_git_cannot_tell_whether_code_is_still_there() {
     );
     assert!(warnings.contains("shallow clone"), "{warnings}");
     assert_eq!(warnings.lines().count(), 1, "{warnings}");
+}
+
+#[test]
+fn warns_if_git_cannot_tell_whether_a_file_was_renamed() {
+    let repo = Repo::new(&["src/a.js", "src/b.js"]);
+    let blob = git(repo.path(), &["rev-parse", "HEAD:src/b.js"]);
+    succeeded(&repo.ingest(&bytes(&report(&["src/a.js", "src/b.js"])), &[]));
+    fs::remove_file(repo.path().join("src/b.js")).unwrap();
+    write(repo.path(), "src/c.js", "something else\n");
+    commit_all(repo.path());
+    succeeded(&repo.ingest(&bytes(&report(&["src/a.js"])), &["--mode", "diff"]));
+    // As in a partial clone.
+    let object = format!(".git/objects/{}/{}", &blob[..2], &blob[2..]);
+    fs::remove_file(repo.path().join(object)).unwrap();
+
+    let out = repo.mutrends("", &["rebuild"]);
+
+    succeeded(&out);
+    let warnings = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        warnings.starts_with(
+            "warning: git can't tell whether 1 file was deleted or only renamed, so the mutants \
+             there left the current state. The first is src/b.js. "
+        ),
+        "{warnings}"
+    );
 }
 
 #[test]

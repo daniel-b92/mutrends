@@ -6,13 +6,18 @@
 //! any order. For each two runs, there is a mutant of `a.js` that only those two tested, so its row
 //! says which of them counts as later. `a.js` is not in the repository, so none of it is retired.
 //!
-//! The repository has other files: each commit changes one line of `lines.js` and deletes one of
-//! the `gone*.js` files, or replaces it by a submodule. A merge has the changes of both parents, so
-//! whether code is still there at a commit follows from its ancestors.
+//! The repository has other files: each commit changes one line of `lines.js`, deletes one of the
+//! `gone*.js` files, or replaces it by a submodule, and renames one of the `moved*.js` files, or
+//! two: most are renamed twice. Some runs leave those out, so the matching misses some renames. A merge
+//! has the changes of both parents, so whether code is still there, and at which path, follows from
+//! its ancestors. The `gone*.js` and `moved*.js` files read so differently that git can't take one
+//! for another.
 //!
 //! For what git can't tell, `filtered.js` and `empty.js` have other content in the repository than in
 //! the reports, as with Git LFS, and the repository can lack the last commits. `empty.js` has no
-//! mutants.
+//! mutants. It can also be a partial clone, which has all commits but no contents. Each commit deletes
+//! a file `old*.js` and adds a file `new*.js`, which no report has, so git would have to compare contents
+//! to find the renames between any two commits.
 //!
 //! Each rule is one `check_*` function, and compares the rows with the ancestors of the commits.
 
@@ -27,7 +32,7 @@ use proptest::test_runner::Config;
 use rusqlite::Connection;
 use tempfile::TempDir;
 
-use common::{History, file, function, git, run, some};
+use common::{History, file, function, git, partial_clone, run, some};
 use mutrends_ingest::git::Commits;
 use mutrends_store::rebuild;
 
@@ -60,8 +65,13 @@ struct Case {
     /// Whether each run leaves `lines.js` out, as an engine does with a file without mutants. Only
     /// matters for runs in the history.
     without_lines: Vec<bool>,
+    /// Whether each run leaves the `moved*.js` files out, as one of another package does. Then the
+    /// matching misses a rename of its commit. Only matters for runs in the history.
+    without_moved: Vec<bool>,
     /// The repository doesn't have the commits from this one on.
     missing_from: usize,
+    /// The repository is a partial clone.
+    partial: bool,
 }
 
 /// The first commit from `wanted` on that the repository can lack without the order of the runs
@@ -75,6 +85,38 @@ fn missing_from(wanted: usize, runs: &[(usize, bool)]) -> usize {
 }
 
 fn cases() -> impl Strategy<Value = Case> {
+    let histories = prop_oneof![9 => any_history(), 1 => missed_renames()];
+    (histories, prop::bool::weighted(0.3)).prop_map(|(case, partial)| Case { partial, ..case })
+}
+
+/// Commits in a row where the matching misses a rename, and only a `diff` run has the next one of the
+/// same file. That is rare in [`any_history`].
+fn missed_renames() -> impl Strategy<Value = Case> {
+    let commits = (1..COMMITS - 1).prop_flat_map(|second| (0..second, Just(second)));
+    let commits =
+        commits.prop_flat_map(|(first, second)| (Just(first), Just(second), second + 1..COMMITS));
+    commits.prop_map(|(first, second, last)| {
+        // The first run of the second commit leaves the files out, and is the base of the other one.
+        let runs = vec![
+            (first, false),
+            (second, false),
+            (second, false),
+            (last, true),
+        ];
+        Case {
+            graph: (0..COMMITS)
+                .map(|commit| commit.checked_sub(1).into_iter().collect())
+                .collect(),
+            without_lines: vec![false; runs.len()],
+            without_moved: vec![false, true, false, false],
+            runs,
+            missing_from: COMMITS,
+            partial: false,
+        }
+    })
+}
+
+fn any_history() -> impl Strategy<Value = Case> {
     let graph: Vec<_> = (0..COMMITS)
         .map(|commit| select(possible_parents(commit)))
         .collect();
@@ -83,21 +125,24 @@ fn cases() -> impl Strategy<Value = Case> {
     let first = prop_oneof![2 => Just(None), 1 => any::<bool>().prop_map(Some)];
     let other = prop_oneof![1 => Just(None), 3 => Just(Some(false)), 1 => Just(Some(true))];
     let once = (first, prop::collection::vec(other, COMMITS - 1));
-    let again = prop::collection::vec((0..COMMITS, any::<bool>()), 0..=2);
+    let again = prop::collection::vec((0..COMMITS, prop::bool::weighted(0.3)), 0..=3);
     let runs = (once, again).prop_map(|((first, others), again)| {
         let once = std::iter::once(first).chain(others).enumerate();
         let once = once.filter_map(|(commit, diff)| Some((commit, diff?)));
         once.chain(again).collect::<Vec<_>>()
     });
     let runs = runs.prop_filter("no run", |runs| !runs.is_empty());
-    let without_lines = prop::collection::vec(prop::bool::weighted(0.3), COMMITS + 2);
+    let left_out = |weight| prop::collection::vec(prop::bool::weighted(weight), COMMITS + 3);
     let missing = prop_oneof![2 => Just(COMMITS), 1 => 0..COMMITS];
-    (graph, runs.prop_shuffle(), without_lines, missing).prop_map(
-        |(graph, runs, without_lines, missing)| Case {
+    let runs = runs.prop_shuffle();
+    (graph, runs, left_out(0.3), left_out(0.4), missing).prop_map(
+        |(graph, runs, without_lines, without_moved, missing)| Case {
             graph,
             missing_from: missing_from(missing, &runs),
+            partial: false,
             runs,
             without_lines,
+            without_moved,
         },
     )
 }
@@ -117,9 +162,34 @@ fn changed(ancestors: &[BTreeSet<usize>], commit: usize, change: usize) -> bool 
     commit == change || ancestors[commit].contains(&change)
 }
 
+/// A function of its own for each file, with one mutant on line 2.
+fn own_source(name: &str, number: usize) -> String {
+    let marker = format!("{name}{number}{number}{number}");
+    let lines = [
+        format!("{marker}(v > 0);"),
+        format!("{marker}.first();"),
+        format!("{marker}.second();"),
+    ];
+    function(&marker, &lines.each_ref().map(String::as_str))
+}
+
+/// The path of the file `moved{number}.js` at a commit. That one renames it, and the next one renames it
+/// again. `has` says whether the commit has the change of another one.
+fn moved_path(number: usize, has: impl Fn(usize) -> bool) -> String {
+    let name = if number + 1 < COMMITS && has(number + 1) {
+        "again"
+    } else if has(number) {
+        "renamed"
+    } else {
+        "moved"
+    };
+    format!("{name}{number}.js")
+}
+
 /// The files that the repository has at a commit as the reports have them, by path: `lines.js`, whose
-/// line `i` is changed by commit `i`, and `gone{i}.js`, which that commit deletes. `has` says whether the commit has the
-/// change of another one. All commits have that of the first, so `gone0.js` never exists.
+/// line `i` is changed by commit `i`, `gone{i}.js`, which that commit deletes, and `moved{i}.js`,
+/// which it renames, see [`moved_path`]. `has` says whether the commit has the change of another one.
+/// All commits have that of the first, so `gone0.js` and `moved0.js` never exist.
 fn files_at(has: impl Fn(usize) -> bool) -> Vec<(String, String)> {
     let lines: Vec<String> = (0..COMMITS)
         .map(|line| {
@@ -129,12 +199,11 @@ fn files_at(has: impl Fn(usize) -> bool) -> Vec<(String, String)> {
         .collect();
     let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
     let gone = (0..COMMITS).filter(|&gone| !has(gone));
-    let gone = gone.map(|gone| {
-        let source = function("f", &["gone(v > 0);"]);
-        (format!("gone{gone}.js"), source)
-    });
+    let gone = gone.map(|gone| (format!("gone{gone}.js"), own_source("gone", gone)));
+    let moved = (0..COMMITS).map(|moved| (moved_path(moved, &has), own_source("moved", moved)));
     std::iter::once(("lines.js".to_string(), function("f", &lines)))
         .chain(gone)
+        .chain(moved)
         .collect()
 }
 
@@ -150,6 +219,8 @@ const FILTERED: [&str; 2] = ["filtered.js", "empty.js"];
 /// A repository with the commits of all graphs.
 struct Repository {
     dir: TempDir,
+    /// The same without the contents of the files.
+    partial: TempDir,
     /// The id of the last commit of each graph with up to [`COMMITS`] commits.
     ids: HashMap<Graph, String>,
 }
@@ -195,7 +266,11 @@ impl Repository {
                 .map(|i| if has(i) { '1' } else { '0' })
                 .collect();
             let filtered = FILTERED.map(|path| (path.to_string(), pointer.clone()));
-            for (path, source) in files_at(has).into_iter().chain(filtered) {
+            let new = (0..COMMITS).map(|number| {
+                let name = if has(number) { "new" } else { "old" };
+                (format!("{name}{number}.js"), own_source(name, number))
+            });
+            for (path, source) in files_at(has).into_iter().chain(filtered).chain(new) {
                 import += &format!("M 100644 inline {path}\ndata {}\n{source}\n", source.len());
             }
             for gone in (0..COMMITS).filter(|&gone| has(gone) && becomes_submodule(gone)) {
@@ -217,12 +292,19 @@ impl Repository {
                 (mark.parse().unwrap(), id)
             })
             .collect();
-        let ids = graphs
+        let ids: HashMap<Graph, String> = graphs
             .into_iter()
             .enumerate()
             .map(|(i, graph)| (graph, ids[&(i + 1)].to_string()))
             .collect();
-        Self { dir, ids }
+        // A clone only has the commits of branches. Graphs with the same ancestors share one.
+        let branches: String = BTreeSet::from_iter(ids.values())
+            .into_iter()
+            .map(|id| format!("create refs/heads/{id} {id}\n"))
+            .collect();
+        git(dir.path(), &["update-ref", "--stdin"], &branches);
+        let partial = partial_clone(dir.path());
+        Self { dir, partial, ids }
     }
 
     /// The id of a commit of the case. The repository has none like that if it is missing.
@@ -244,8 +326,8 @@ struct Rebuilt {
     ancestors: Vec<BTreeSet<usize>>,
     /// The base of each run.
     base: Vec<Option<usize>>,
-    /// The last run of the chain that has the mutants. All runs in the history have them, so that
-    /// is the tip.
+    /// The last run of the chain that has the mutants of `a.js`. All runs in the history have them,
+    /// so that is the tip.
     tip: usize,
     /// The run that the status of the mutant of each pair is from.
     tested: BTreeMap<(usize, usize), Option<usize>>,
@@ -253,6 +335,10 @@ struct Rebuilt {
     others: BTreeSet<(String, usize, usize)>,
     /// The paths in `Summary::unchecked`.
     unchecked: Vec<String>,
+    /// `Summary::maybe_renamed`.
+    maybe_renamed: Vec<String>,
+    /// The mutant of each file that moves, in every run of the chain that reports it.
+    moved: Vec<BTreeSet<i64>>,
 }
 
 /// The line of the mutant that only these two runs tested, or only one if they are the same.
@@ -297,6 +383,7 @@ impl Rebuilt {
                 let in_report = in_repository
                     .iter()
                     .filter(|(path, _)| path != "lines.js" || !case.without_lines[i])
+                    .filter(|(_, source)| !source.contains("moved") || !case.without_moved[i])
                     .map(|(path, source)| file(path, source));
                 let filtered = file("filtered.js", &function("f", &["filtered(v > 0);"]));
                 let empty = some("empty.js", &function("f", &["empty(v > 0);"]), &[]);
@@ -304,9 +391,15 @@ impl Rebuilt {
                 history.add(run.incremental(), &files);
             }
         }
-        let commits = Commits::open(repository.dir.path()).unwrap();
+        let dir = if case.partial {
+            &repository.partial
+        } else {
+            &repository.dir
+        };
+        let commits = Commits::open(dir.path()).unwrap();
         let db_path = history.db_path();
         let summary = rebuild(&history.archive, Some(&commits), "main", &db_path).unwrap();
+        let maybe_renamed = summary.maybe_renamed;
         let unchecked = summary
             .unchecked
             .into_iter()
@@ -353,14 +446,40 @@ impl Rebuilt {
         assert_eq!(tips.len(), 1, "the tip has all mutants: {case:?}");
         assert_eq!(tested.len(), pairs.len(), "one row per mutant: {case:?}");
 
+        let tip = tips[0].unwrap();
+        let chain: Vec<usize> = std::iter::successors(Some(tip), |&run| base[run]).collect();
+        let moved = (0..COMMITS)
+            .map(|number| {
+                let mut query = db
+                    .prepare(
+                        "SELECT mutant_id FROM results JOIN files ON files.id = file_id
+                         WHERE run_id = ?1 AND path = ?2",
+                    )
+                    .unwrap();
+                let ancestors = ancestors(&case.graph);
+                chain
+                    .iter()
+                    .filter(|&&run| !case.without_moved[run])
+                    .map(|&run| {
+                        let commit = case.runs[run].0;
+                        let path = moved_path(number, |change| changed(&ancestors, commit, change));
+                        let run = run as i64 + 1;
+                        query.query_row((run, path), |row| row.get(0)).unwrap()
+                    })
+                    .collect()
+            })
+            .collect();
+
         Some(Self {
             ancestors: ancestors(&case.graph),
             case,
             base,
-            tip: tips[0].unwrap(),
+            tip,
             tested: pairs.into_iter().zip(tested).collect(),
             others,
             unchecked,
+            maybe_renamed,
+            moved,
         })
     }
 
@@ -407,6 +526,76 @@ impl Rebuilt {
     fn is_comparable(&self, run: usize) -> bool {
         let (commit, head) = (self.commit(run), self.head());
         commit == head || commit.max(head) < self.case.missing_from
+    }
+
+    /// Whether git can't say which files were renamed between `run` and the head, although it has both
+    /// commits.
+    fn renames_are_unknown(&self, run: usize) -> bool {
+        self.case.partial && self.is_comparable(run) && self.commit(run) != self.head()
+    }
+
+    /// Whether `moved{number}.js` has the same path at the commit of `run` and at the head.
+    fn is_at_its_path(&self, number: usize, run: usize) -> bool {
+        let at_head = moved_path(number, |change| {
+            changed(&self.ancestors, self.head(), change)
+        });
+        self.moved_path(number, run) == at_head
+    }
+
+    /// The path of `moved{number}.js` at the commit of `run`.
+    fn moved_path(&self, number: usize, run: usize) -> String {
+        moved_path(number, |change| {
+            changed(&self.ancestors, self.commit(run), change)
+        })
+    }
+
+    /// The runs of the chain that report the files that move, each with the one before it that does,
+    /// from the last one on.
+    fn reports_of_moved(&self) -> Vec<(usize, Option<usize>)> {
+        let chain = std::iter::successors(Some(self.tip), |&run| self.base[run]);
+        let reports: Vec<usize> = chain.filter(|&run| !self.case.without_moved[run]).collect();
+        let before = reports.iter().skip(1).map(|&run| Some(run));
+        let before = before.chain([None]);
+        reports.iter().copied().zip(before).collect()
+    }
+
+    /// Whether the matching misses a rename of `moved{number}.js`: a run of the chain reports it at
+    /// another path than the last run before it that did, and git doesn't show that between the
+    /// run and its base. That is a known limitation: its mutant counts as new.
+    fn rename_is_missed(&self, number: usize) -> bool {
+        let path = |run| self.moved_path(number, run);
+        let mut reports = self.reports_of_moved().into_iter();
+        reports.any(|(run, before)| {
+            before.is_some_and(|before| {
+                let base = self.base[run].expect("a run is before it");
+                let known = self.commit(run).max(self.commit(base)) < self.case.missing_from;
+                path(before) != path(run) && (path(base) != path(before) || !known)
+            })
+        })
+    }
+
+    /// Whether the matching misses a rename of `moved{number}.js`, and the repository lacks the
+    /// commit of the head, of the last run that reported it, or of one that reported it at another
+    /// path. That is a known limitation: git can't say that both paths lead to the same one at the
+    /// head, so the mutants of both can stay.
+    fn old_path_is_unknown(&self, number: usize) -> bool {
+        let reports = self.reports_of_moved();
+        let path = |run| self.moved_path(number, run);
+        let matters = |run| run == reports[0].0 || path(run) != path(reports[0].0);
+        self.rename_is_missed(number)
+            && reports.iter().any(|&(run, _)| {
+                let unknown = !self.is_comparable(run) || self.renames_are_unknown(run);
+                matters(run) && unknown
+            })
+    }
+
+    /// Whether the path is one of a file of which git can't say where it is now.
+    fn is_left_out(&self, path: &str) -> bool {
+        (0..COMMITS).any(|number| {
+            let names = ["moved", "renamed", "again"];
+            let mut paths = names.iter().map(|name| format!("{name}{number}.js"));
+            self.old_path_is_unknown(number) && paths.any(|p| p == path)
+        })
     }
 
     /// Whether the run is one of those the state is made of: those of the chain, and the `diff`
@@ -492,7 +681,9 @@ fn check_only_code_that_is_still_there_stays(rebuilt: &Rebuilt) -> Result<(), Te
     if let Some(run) = rebuilt.reported(|run| !rebuilt.case.without_lines[run]) {
         for line in 0..COMMITS {
             let unchanged = has(rebuilt.commit(run), line) == has(head, line);
-            if unchanged || !rebuilt.is_comparable(run) {
+            // A partial clone doesn't have the lines.
+            let unknown = !rebuilt.is_comparable(run) || rebuilt.renames_are_unknown(run);
+            if unchanged || unknown {
                 // After the line with the name of the function.
                 expected.insert(("lines.js".to_string(), line + 2, run));
             }
@@ -507,13 +698,42 @@ fn check_only_code_that_is_still_there_stays(rebuilt: &Rebuilt) -> Result<(), Te
     }
     // All runs in the history have it, and git never has its code.
     expected.insert(("filtered.js".to_string(), 2, rebuilt.tip));
-    prop_assert_eq!(&rebuilt.others, &expected, "{:?}", rebuilt);
+    // A renamed file is once in the state, at the path that the last run with it reported, wherever
+    // it is at the head, and also if the matching missed a rename. In a partial clone, it counts as
+    // deleted, which is a known limitation.
+    if let Some(run) = rebuilt.reported(|run| !rebuilt.case.without_moved[run]) {
+        let stays = |&number: &usize| {
+            !rebuilt.renames_are_unknown(run) || rebuilt.is_at_its_path(number, run)
+        };
+        let paths = (0..COMMITS).filter(stays);
+        let paths = paths.map(|number| rebuilt.moved_path(number, run));
+        expected.extend(paths.map(|path| (path, 2, run)));
+    }
+    expected.retain(|(path, ..)| !rebuilt.is_left_out(path));
+    let others: BTreeSet<_> = rebuilt
+        .others
+        .iter()
+        .filter(|(path, ..)| !rebuilt.is_left_out(path))
+        .cloned()
+        .collect();
+    prop_assert_eq!(&others, &expected, "{:?}", rebuilt);
+    Ok(())
+}
+
+/// A renamed file keeps the number of its mutant in all runs of the chain, unless the matching misses
+/// a rename.
+fn check_renamed_files_keep_their_numbers(rebuilt: &Rebuilt) -> Result<(), TestCaseError> {
+    for (number, mutants) in rebuilt.moved.iter().enumerate() {
+        if !rebuilt.rename_is_missed(number) {
+            prop_assert!(mutants.len() <= 1, "of moved{}.js: {:?}", number, rebuilt);
+        }
+    }
     Ok(())
 }
 
 /// The unchecked files are those with mutants for which git can't tell what is still there at the
-/// head: all that were reported at another commit if the repository lacks one of the two, and
-/// `filtered.js` if its content changed.
+/// head: all that were reported at another commit if the repository lacks one of the two,
+/// `filtered.js` if its content changed, and `lines.js` if it did in a partial clone.
 fn check_only_what_git_cannot_tell_is_unchecked(rebuilt: &Rebuilt) -> Result<(), TestCaseError> {
     let has = |run, change| changed(&rebuilt.ancestors, rebuilt.commit(run), change);
     // The run that reported each file with mutants last.
@@ -527,19 +747,68 @@ fn check_only_what_git_cannot_tell_is_unchecked(rebuilt: &Rebuilt) -> Result<(),
         ("filtered.js".to_string(), Some(rebuilt.tip)),
         ("lines.js".to_string(), lines),
     ];
+    let moved = rebuilt.reported(|run| !rebuilt.case.without_moved[run]);
+    let moved = (0..COMMITS).filter_map(|number| Some((rebuilt.moved_path(number, moved?), moved)));
     let mut expected: Vec<String> = files
         .into_iter()
         .chain(gone)
+        .chain(moved)
+        .filter(|(path, _)| !rebuilt.is_left_out(path))
         .filter(|(path, run)| {
             run.is_some_and(|run| {
                 let differs = rebuilt.commit(run) != rebuilt.head();
-                !rebuilt.is_comparable(run) || (path == "filtered.js" && differs)
+                let lines = path == "lines.js" && rebuilt.renames_are_unknown(run);
+                !rebuilt.is_comparable(run) || (path == "filtered.js" && differs) || lines
             })
         })
         .map(|(path, _)| path)
         .collect();
     expected.sort();
-    prop_assert_eq!(&rebuilt.unchecked, &expected, "{:?}", rebuilt);
+    let unchecked: Vec<String> = rebuilt
+        .unchecked
+        .iter()
+        .filter(|path| !rebuilt.is_left_out(path))
+        .cloned()
+        .collect();
+    prop_assert_eq!(&unchecked, &expected, "{:?}", rebuilt);
+    Ok(())
+}
+
+/// If git shows that a file with mutants was deleted after the tip, but can't tell whether it was
+/// renamed, it is named, and no other file is.
+fn check_files_that_may_be_renamed_are_named(rebuilt: &Rebuilt) -> Result<(), TestCaseError> {
+    let has = |commit, change| changed(&rebuilt.ancestors, commit, change);
+    let mut expected = Vec::new();
+    for gone in 0..COMMITS {
+        if let Some(run) = rebuilt.reported(|run| !has(rebuilt.commit(run), gone))
+            && has(rebuilt.head(), gone)
+            && !has(rebuilt.commit(rebuilt.tip), gone)
+            && rebuilt.renames_are_unknown(run)
+            // Git never takes a file for renamed that a submodule replaced.
+            && !becomes_submodule(gone)
+        {
+            expected.push(format!("gone{gone}.js"));
+        }
+    }
+    if let Some(run) = rebuilt.reported(|run| !rebuilt.case.without_moved[run])
+        && rebuilt.renames_are_unknown(run)
+        && rebuilt.renames_are_unknown(rebuilt.tip)
+    {
+        let left = (0..COMMITS).filter(|&number| {
+            let at_tip = rebuilt.moved_path(number, rebuilt.tip);
+            !rebuilt.is_at_its_path(number, run) && at_tip == rebuilt.moved_path(number, run)
+        });
+        expected.extend(left.map(|number| rebuilt.moved_path(number, run)));
+    }
+    expected.retain(|path| !rebuilt.is_left_out(path));
+    expected.sort();
+    let named: Vec<String> = rebuilt
+        .maybe_renamed
+        .iter()
+        .filter(|path| !rebuilt.is_left_out(path))
+        .cloned()
+        .collect();
+    prop_assert_eq!(&named, &expected, "{:?}", rebuilt);
     Ok(())
 }
 
@@ -558,6 +827,8 @@ fn the_state_follows_the_order_of_the_commits() {
             check_the_later_run_wins(&rebuilt)?;
             check_only_code_that_is_still_there_stays(&rebuilt)?;
             check_only_what_git_cannot_tell_is_unchecked(&rebuilt)?;
+            check_files_that_may_be_renamed_are_named(&rebuilt)?;
+            check_renamed_files_keep_their_numbers(&rebuilt)?;
         }
     });
 }

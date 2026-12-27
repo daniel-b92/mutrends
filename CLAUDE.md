@@ -40,7 +40,8 @@
 
 ## Matching (`crates/store/src/history.rs`, `crates/ingest/src/matching.rs`, `crates/ingest/src/lines.rs`)
 
-- Same line, same history. Changed line, new mutant. These are the guarantees to protect:
+- Same line, same history. Changed line, new mutant. That also holds for renamed files and for
+  blocks of lines that move to another file. These are the guarantees to protect:
   `fingerprint_properties.rs` checks them, so run the 20,000 cases above here too.
 - Don't bring back pairing by the code around a mutant. It added 0.02% of matches on real reports,
   and every change to its rules broke other cases (see task 9 in `ROADMAP.md`).

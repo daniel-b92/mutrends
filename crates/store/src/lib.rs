@@ -22,12 +22,14 @@
 //! processed after their base, and otherwise in the order they were recorded.
 //!
 //! **Against the base**, mutants are paired file by file: a mutant on an unchanged line keeps its
-//! history, and one on a changed line is another mutant (see [`mutrends_ingest::matching`]). A run
-//! keeps the files of its base that its report doesn't have.
+//! history, and one on a changed line is another mutant (see [`mutrends_ingest::matching`]). So it
+//! is for a file that git takes for renamed between the two commits, and for a block of lines that
+//! moved from one file to another. A run keeps the files of its base that its report doesn't have,
+//! without the mutants that it has at another path: a mutant is at one path at a time.
 //!
 //! **Mutants the base doesn't know** are looked up in the last run in the history that had the file
-//! with the same source. That finds them again after a revert, also those on changed lines. The rest
-//! are new.
+//! with the same source, apart from those that the base has at another path. That finds them again
+//! after a revert, also those on changed lines. The rest are new.
 //!
 //! # Current state
 //!
@@ -50,12 +52,15 @@
 //! **Which mutants:** those the history has after the tip, which includes those of the files that
 //! later runs of the chain left out, except the **retired** ones: git shows that their code is gone
 //! or changed at the head. For each file, the commit of the run that reported it last is compared
-//! with the head:
+//! with the head. If that leads several files of an engine to the same path, as when the matching
+//! missed a rename, only the mutants of the one that was reported last stay, and the others are all
+//! retired. For that one:
 //!
 //! | Git shows | Mutants of the file |
 //! |---|---|
 //! | the same commit, or that the file didn't change | stay |
-//! | that the file is deleted or renamed, or a submodule replaced it | are all retired |
+//! | that the file is deleted, or a submodule replaced it | are all retired |
+//! | that the file is renamed | as for one that changed, compared with the file at the new path |
 //! | that it changed, and at the reporting commit it has the report's source | those on lines that changed or are no longer together are retired |
 //! | that it changed, but it had other content than the report's source, as with Git LFS | stay, unchecked |
 //! | no answer: the repository doesn't have or can't read a commit or the file, or it is a symlink there | stay, unchecked |
@@ -65,6 +70,10 @@
 //! are compared, so a line that changed and changed back is unchanged. Retiring only changes
 //! `current_state`, not the history, so a revert brings a retired mutant back. Without a
 //! repository, none is retired.
+//!
+//! The row of a mutant points to the result of the run that reported it last
+//! (`reported_run_id`). So it has the path and location of then, also if the file was renamed
+//! since.
 //!
 //! **Which runs count:** those of the chain, and the `diff` runs of clean commits on the main branch
 //! whose base is in the chain. A `diff` run doesn't count if its base is only the last run recorded
@@ -99,11 +108,14 @@
 //! - A result that the engine took over from an earlier run is marked as `reused`, as far as
 //!   [`mutrends_ingest::scope`] can tell.
 //! - Every mutant of every report is in `results`, or counted in `skipped_files`.
-//! - No run has a mutant twice.
+//! - No run has a mutant twice, and after no run does the history have one at two paths.
 //! - Every mutant that the history has after the tip is in `current_state` once, unless it is
 //!   retired, and no other.
-//! - A mutant is only retired if git shows that its file is deleted or renamed, or that its lines
-//!   changed or are no longer together, between the commit that reported it last and the head.
+//! - A mutant is only retired if git shows that its file is deleted, or that its lines changed or are
+//!   no longer together, between the commit that reported it last and the head, or that a file that
+//!   was reported later is at the same path at the head.
+//! - The mutants of a renamed file are in `current_state` at one path only, as far as git can tell
+//!   where the file is at the head.
 //! - `tested_run_id` never names a run that reused the result.
 //! - The tip is never of a commit that is an ancestor of that of another run in the history that
 //!   nothing continues in that sense, as far as the parents are known.
@@ -168,8 +180,12 @@
 //!   left out of the report. Its mutants and their statuses stay those of the earlier runs, apart
 //!   from the retired ones, until such a run has the file again and it isn't skipped.
 //! - Between a `diff` run that changes lines and the next full or incremental run, the old mutants
-//!   are retired and the new ones are not there yet.
-//! - A renamed file loses its mutants (task 13 of the roadmap).
+//!   are retired and the new ones are not there yet. So are those that moved to another file, unless
+//!   the whole file was renamed: the history has them as the same ones, but the state doesn't follow
+//!   them there.
+//! - If git can't compare the contents, as in a partial clone, it can't say that a file is renamed.
+//!   The mutants of the old path are then retired. [`Summary::maybe_renamed`] names those that
+//!   were deleted after the tip.
 //! - The line diff can take one of two identical lines for the other, as in the matching, so the
 //!   mutant of the deleted one can stay, and that of the other one be retired.
 //! - A mutant whose line stays but whose node type changes, because of new code before it, stays
@@ -231,30 +247,46 @@
 //!
 //! - The limitations of [`mutrends_ingest::matching`] apply. Any change to a line loses the history
 //!   of its mutants, also reformatting it. A line that a deleted function and a new one have in common
-//!   passes its history on, and a renamed file or code that moves to another file loses it.
+//!   passes its history on, and code that moves to another file only keeps it with a renamed file or
+//!   in a clear enough block.
+//! - A rename counts if git sees it between the commits of a run and its base. So the mutants of a
+//!   file count as new if it was renamed before the base's commit, after its last report: the base
+//!   can be a run of another engine or run directory, such as another package of the same commit.
+//! - A rename or a moved block between commits that the repository doesn't have isn't seen. The
+//!   mutants of the new path are then new, and those of the old one can stay beside them. At least
+//!   one of the two files is unchecked. In a partial clone, a rename isn't seen either, but a moved
+//!   block is. [`Summary::uncompared`] counts the runs in the history where one of these can be so.
+//! - If a file is renamed, then deleted, and later restored at its first path, its mutants count as
+//!   new: the history still has them at the other path. The same goes for code that moves to another
+//!   file and is then deleted there, if that leaves the file without mutants.
 //! - In a `diff` run, a mutant that isn't on an unchanged line is never taken for one that the base
 //!   has. If a revert moves a line back to where it was, its mutant can count as new there, although
 //!   a full run would find it by the source. The current state then misses its result: the mutant
 //!   keeps the older status, also if later runs reuse the new one.
+//! - Nor is a mutant found by its source that the base has at another path. So if code moves back to
+//!   a file in a `diff` run whose report leaves out the file it comes from, it counts as new in that
+//!   run.
 //! - If a revert brings back the exact source of a file, the mutants that the base doesn't have are
 //!   those of the last processed run in the history with that source. If the file had it more than
 //!   once, identical mutants can get each other's history. Matches with the base come first, so if
 //!   the base has only some of several identical mutants, one can get the history of another, which
-//!   then counts as new.
+//!   then counts as new. For the same reason, a mutant that counted as new when its code moved to
+//!   another file, such as in a block that was too small, keeps that newer history if the block is
+//!   found when the move is reverted.
 
 mod current;
 mod history;
 mod lineage;
 mod retire;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use mutrends_archive::{Archive, ArchiveError, Mode, Origin, RunId, RunMetadata, shown, shown_in};
-use mutrends_ingest::git::Commits;
+use mutrends_ingest::git::{Changes, Commits};
 use mutrends_ingest::matching::Mutants;
 use mutrends_ingest::report::{MutantStatus, Report, ReportError};
 use rusqlite::{Connection, Transaction, params};
@@ -269,7 +301,7 @@ use crate::retire::Retirement;
 /// that readers can ask for a rebuild: if the schema, the matching, the fingerprints, the choice of
 /// the bases, the rules of the current state or those for reused results
 /// ([`mutrends_ingest::scope`]) change.
-pub const DB_VERSION: u32 = 5;
+pub const DB_VERSION: u32 = 6;
 
 // New fingerprints give other mutants: raise `DB_VERSION` along with them.
 const _: () = assert!(mutrends_ingest::fingerprint::VERSION == 1);
@@ -332,6 +364,15 @@ pub struct Summary {
     /// How many of those were tested by none of the runs that count, see the module docs. A run that
     /// doesn't count, such as one of a pull request, may have tested them.
     pub never_tested: usize,
+    /// How many runs in the history could not be compared with the run they continue, since the
+    /// repository doesn't have one of the two commits or the contents of the files, or can't read
+    /// them. Mutants of renamed files and moved code may have lost their history there. 0 without a
+    /// repository.
+    pub uncompared: usize,
+    /// The files whose mutants are retired since git shows that they were deleted after the tip,
+    /// although it can't tell whether they were renamed, by path. See [`Changes::maybe_renamed`].
+    /// [`Summary::uncompared`] counts the runs up to the tip that such a file can be missing from.
+    pub maybe_renamed: Vec<String>,
     /// The files of the current state that could not be compared with the head, by path, see the
     /// module docs. Their mutants stay, even if their code is gone. Empty without a repository.
     pub unchecked: Vec<Unchecked>,
@@ -626,15 +667,26 @@ fn fill(
             path: archive.path(&ids[i]),
             source,
         })?;
+        let in_history = in_history(&run.metadata, main);
         let changes = match (commits, base) {
-            // The histories don't need the changes, so a damaged or partial clone that can't
-            // compare the commits is like one that doesn't have them.
-            (Some(commits), Some(base)) => commits
-                .changes(&runs[base].commit, &runs[i].commit)
-                .unwrap_or(None),
+            // Also if the repository doesn't have the commit.
+            (Some(_), Some(base)) if runs[base].commit == runs[i].commit => {
+                Some(Changes::default())
+            }
+            // Without the changes, only renamed files and moved code lose their history. So a
+            // damaged clone that can't compare the commits is like one that doesn't have them.
+            (Some(commits), Some(base)) => {
+                let changes = commits
+                    .changes(&runs[base].commit, &runs[i].commit)
+                    .unwrap_or(None);
+                let compared = changes.as_ref().is_some_and(|c| c.maybe_renamed.is_empty());
+                if !compared && in_history {
+                    writer.summary.uncompared += 1;
+                }
+                changes
+            }
             _ => None,
         };
-        let in_history = in_history(&run.metadata, main);
         let placed = history.add(i, in_history, base, &run.metadata, report, changes.as_ref());
         observations.add(i, &placed);
         writer.write(i, &ids[i], in_history, base, &run.metadata, placed)?;
@@ -642,9 +694,33 @@ fn fill(
     if let (Some(tip), Some(head)) = (lineage.tip, lineage.head) {
         let mut retirement = Retirement::new(commits, &runs[head].commit);
         let mut unchecked = BTreeMap::new();
-        for (path, file) in history.files_after(tip) {
+        let mut maybe_renamed = BTreeSet::new();
+        // If a rename was missed, the history has the file at both paths. So of the files that are at
+        // the same path at the head, only the one that was reported last is still there.
+        let mut place = vec![0; runs.len()];
+        for (i, &run) in lineage.order.iter().enumerate() {
+            place[run] = i;
+        }
+        let mut last: HashMap<(&str, String), (usize, bool, &str)> = HashMap::new();
+        for (engine, path, file) in history.files_after(tip) {
+            let reported = &runs[file.run].commit;
+            if let Some(now) = retirement.path_at_head(path, reported) {
+                let candidate = (place[file.run], now == path, path);
+                let last = last.entry((engine, now)).or_insert(candidate);
+                *last = candidate.max(*last);
+            } else if !file.mutants.is_empty() && retirement.may_be_renamed(path, &runs[tip].commit)
+            {
+                // If it was gone at the tip already, that is counted in `uncompared`.
+                maybe_renamed.insert(path.to_string());
+            }
+        }
+        let current: HashSet<(&str, &str)> = last
+            .into_iter()
+            .map(|((engine, _), (.., path))| (engine, path))
+            .collect();
+        for (engine, path, file) in history.files_after(tip) {
             // Nothing of it is in the state, so it must not count as unchecked.
-            if file.mutants.is_empty() {
+            if file.mutants.is_empty() || !current.contains(&(engine, path)) {
                 continue;
             }
             let mutants = Mutants {
@@ -662,6 +738,7 @@ fn fill(
             let left = left.filter_map(|(&mutant, stays)| stays.then_some(mutant));
             writer.write_current(left, file.run, &observations)?;
         }
+        writer.summary.maybe_renamed = maybe_renamed.into_iter().collect();
         writer.summary.unchecked = unchecked
             .into_iter()
             .map(|(path, reason)| Unchecked { path, reason })

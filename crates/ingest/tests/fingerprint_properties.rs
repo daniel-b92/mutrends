@@ -1283,7 +1283,6 @@ proptest! {
     }
 
     #[test]
-    #[ignore = "moved blocks are step 5 of task 13"]
     fn mutants_of_a_moved_block_keep_their_history(
         above in source(), below in source(), block in moving_block(), right in source(),
         into_a_new_file in any::<bool>(), shift in 0..3usize,

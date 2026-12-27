@@ -80,26 +80,29 @@ fn a_reverted_rename_gives_the_mutants_back() {
 }
 
 #[test]
-#[ignore = "moved blocks are step 5 of task 13"]
 fn a_function_keeps_its_mutants_when_it_moves_to_another_file_and_back() {
     let moving = function("moving", &[A, B]);
     let staying = function("staying", &[C]);
-    let other = function("other", &["n();"]);
+    // It has a mutant, so that the report has `b.js` also without the moved function.
+    let other = function("other", &["other.check(v > 0);"]);
     for existing in [false, true] {
         let repo = Repo::new();
         let both = format!("{staying}{moving}");
         let old = existing.then_some(other.as_str());
         let mut files = vec![("a.js", Some(both.as_str()))];
+        let mut report = vec![file("a.js", &both)];
         files.extend(old.map(|old| ("b.js", Some(old))));
+        report.extend(old.map(|old| file("b.js", old)));
         let first = repo.commit(&files);
-        repo.history.add(run(&first, ""), &[file("a.js", &both)]);
+        repo.history.add(run(&first, ""), &report);
         let moved = format!("{}{moving}", old.unwrap_or_default());
         let second = repo.commit(&[("a.js", Some(&staying)), ("b.js", Some(&moved))]);
         let files = [file("a.js", &staying), file("b.js", &moved)];
         repo.history.add(run(&second, &first), &files);
         let third = repo.commit(&[("a.js", Some(&both)), ("b.js", old)]);
-        repo.history
-            .add(run(&third, &second), &[file("a.js", &both)]);
+        let mut report = vec![file("a.js", &both)];
+        report.extend(old.map(|old| file("b.js", old)));
+        repo.history.add(run(&third, &second), &report);
 
         let db = repo.rebuild();
 
@@ -108,6 +111,27 @@ fn a_function_keeps_its_mutants_when_it_moves_to_another_file_and_back() {
         assert_eq!((after[A], after[B]), (before[A], before[B]), "{existing}");
         assert_eq!(db.mutants(2, "a.js", &both), before, "{existing}");
     }
+}
+
+#[test]
+fn a_function_that_leaves_a_file_without_mutants_has_new_ones() {
+    let moving = function("moving", &[A, B]);
+    let staying = function("staying", &["n();"]);
+    let repo = Repo::new();
+    let both = format!("{staying}{moving}");
+    let first = repo.commit(&[("a.js", Some(&both))]);
+    repo.history.add(run(&first, ""), &[file("a.js", &both)]);
+    let second = repo.commit(&[("a.js", Some(&staying)), ("b.js", Some(&moving))]);
+    // StrykerJS leaves `a.js` out. A known limitation: nothing says what it has now.
+    repo.history
+        .add(run(&second, &first), &[file("b.js", &moving)]);
+
+    let db = repo.rebuild();
+
+    let after = db.mutants(1, "b.js", &moving);
+    assert!(db.is_new(1, after[A]) && db.is_new(1, after[B]));
+    // The old ones are still retired.
+    assert_eq!(rows(&db), at("b.js", &[2, 3]));
 }
 
 #[test]

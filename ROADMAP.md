@@ -90,7 +90,7 @@ Plus a **fuzzy key** (all fields except the file path, the enclosing function na
 occurrence index, and without the indentation of the lines after the first), so that renaming a
 function or a file doesn't break the history of every mutant inside it. From commit to commit, a
 mutant keeps its history if its lines didn't change and the key is the same, at the same path or in a
-file that git takes for renamed.
+file that git takes for renamed, or in a block of lines that moved to another file.
 
 ### 2. Input format: mutation-testing-elements JSON
 The Stryker report schema. Supported natively by StrykerJS, Stryker.NET, Stryker4s,
@@ -378,22 +378,25 @@ archive nor SQLite.
     tables don't change, and a rebuild still takes about 3 s.
 
 **D: Follow mutants across files**
-- [ ] **13. Match across files:** pair the mutants left unmatched in files that were renamed,
+- [x] **13. Match across files:** pair the mutants left unmatched in files that were renamed,
       shrunk or deleted with those in files that are new or grew at the same commit –
       *needs 6, 9*
-  - Renamed files are done: `match_files` follows the renames that git reports (`Changes::renamed`),
-    `History` in `crates/store` keeps a mutant at one path at a time, and retiring (task 12)
-    compares a renamed file with the one at its new path. In task 5, #564 renamed 20 files: all 640
-    mutants that were lost with them match now. Open: moved blocks.
-  - Code moved into new files with other content, which git doesn't take for a rename: in
-    task 5, up to about 60% of the lost mutants of #552 and #556 had the same mutant in a new
-    file of the same commit (an upper bound), 9% of those of #558.
-  - Identical mutants are common across files (e.g. `?? []`), so the fuzzy key without the
-    path is not enough. A lost history is better than one passed to the wrong mutant, so start with
-    exact rules (git renames, moved blocks of identical lines), not with similarity scores: those
-    failed within a file (task 9).
-  - In partial reports, a missing file is not a deleted one: match only across files that git
-    shows as changed (see task 10).
+  - Two exact rules, after the mutants at the same path: `match_files` follows the renames that git
+    reports (`Changes::renamed`), then moved blocks (`MovedBlocks` in `crates/ingest/src/lines.rs`):
+    lines that follow each other, removed from one file and added to another, also with another
+    indentation. The module docs of `matching.rs` have the rules and the limits.
+  - No similarity scores: those failed within a file (task 9). Identical mutants are common across
+    files (e.g. `?? []`), so the fuzzy key alone is not enough. A lost history is better than one
+    passed to the wrong mutant.
+  - Only files that git lists as changed take part. In partial reports, a missing file is not a
+    deleted one (see task 10).
+  - `current_state` follows renames, but not moved blocks, for changes that only a `diff` run
+    covers. Those mutants are missing until the next full or incremental run.
+  - On the 14 reports of task 5: the 640 mutants of the 20 files that #564 renamed match, and 885
+    more through moved blocks, of 428 in #552, 208 in #556 and 157 in #565. The matches at the same
+    path are unchanged. All blocks of 3 to 5 lines and a random sample of 30 places of the larger
+    ones were reviewed: all were the same code, moved. A rebuild still takes about 3 s, `mutants`
+    has 24,410 rows instead of 25,935, and `current_state` the same 23,153.
 
 **E: Other platforms**
 - [x] **14. CI on Windows and macOS** – *needs nothing, do it before 11*
@@ -407,8 +410,9 @@ archive nor SQLite.
 
 Tasks 6 and 7 don't depend on group A and can be done in parallel.
 
-**Known limitation:** code that moves into another file loses its mutants' history, unless the
-whole file is renamed. Follow-up: task 13.
+**Known limitation:** code that moves into another file keeps its mutants' history only with a
+whole renamed file, or in a block that is clear enough (task 13). Code that moves within a file
+loses it.
 
 **Crates:** `serde`, `serde_json`, `tree-sitter`, `tree-sitter-javascript`,
 `tree-sitter-typescript`, `rusqlite`, `gix`, `clap`, `anyhow`/`thiserror`, `sha2` or `blake3`

@@ -23,9 +23,9 @@
 //!
 //! **Against the base**, mutants are paired file by file: a mutant on an unchanged line keeps its
 //! history, and one on a changed line is another mutant (see [`mutrends_ingest::matching`]). So it
-//! is for a file that git takes for renamed between the two commits. A run keeps the files of its
-//! base that its report doesn't have, without the mutants that it has at another path: a mutant is
-//! at one path at a time.
+//! is for a file that git takes for renamed between the two commits, and for a block of lines that
+//! moved from one file to another. A run keeps the files of its base that its report doesn't have,
+//! without the mutants that it has at another path: a mutant is at one path at a time.
 //!
 //! **Mutants the base doesn't know** are looked up in the last run in the history that had the file
 //! with the same source, apart from those that the base has at another path. That finds them again
@@ -177,7 +177,9 @@
 //!   left out of the report. Its mutants and their statuses stay those of the earlier runs, apart
 //!   from the retired ones, until such a run has the file again and it isn't skipped.
 //! - Between a `diff` run that changes lines and the next full or incremental run, the old mutants
-//!   are retired and the new ones are not there yet.
+//!   are retired and the new ones are not there yet. So are those that moved to another file, unless
+//!   the whole file was renamed: the history has them as the same ones, but the state doesn't follow
+//!   them there.
 //! - If git can't compare the contents, as in a partial clone, it can't say that a file is renamed.
 //!   The mutants of the old path are then retired.
 //! - The line diff can take one of two identical lines for the other, as in the matching, so the
@@ -241,19 +243,23 @@
 //!
 //! - The limitations of [`mutrends_ingest::matching`] apply. Any change to a line loses the history
 //!   of its mutants, also reformatting it. A line that a deleted function and a new one have in common
-//!   passes its history on, and code that moves to another file loses it, unless the whole file is
-//!   renamed.
+//!   passes its history on, and code that moves to another file only keeps it with a renamed file or
+//!   in a clear enough block.
 //! - A rename counts if git sees it between the commits of a run and its base. So the mutants of a
 //!   file count as new if it was renamed before the base's commit, after its last report: the base
 //!   can be a run of another engine or run directory, such as another package of the same commit.
-//! - A rename between commits that the repository doesn't have isn't seen. The mutants of the new
-//!   path are then new, and those of the old one can stay beside them, unchecked.
+//! - A rename or a moved block between commits that the repository doesn't have isn't seen. The
+//!   mutants of the new path are then new, and those of the old one can stay beside them,
+//!   unchecked.
 //! - If a file is renamed, then deleted, and later restored at its first path, its mutants count as
 //!   new: the history still has them at the other path.
 //! - In a `diff` run, a mutant that isn't on an unchanged line is never taken for one that the base
 //!   has. If a revert moves a line back to where it was, its mutant can count as new there, although
 //!   a full run would find it by the source. The current state then misses its result: the mutant
 //!   keeps the older status, also if later runs reuse the new one.
+//! - Nor is a mutant found by its source that the base has at another path. So if code moves back to
+//!   a file in a `diff` run whose report leaves out the file it comes from, it counts as new in that
+//!   run.
 //! - If a revert brings back the exact source of a file, the mutants that the base doesn't have are
 //!   those of the last processed run in the history with that source. If the file had it more than
 //!   once, identical mutants can get each other's history. Matches with the base come first, so if

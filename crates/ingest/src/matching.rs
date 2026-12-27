@@ -18,6 +18,25 @@
 //! Then, for each file that git takes for renamed ([`Changes::renamed`]), the mutants that are
 //! left pair by the same line diff, between the file at its old path and the one at its new path.
 //!
+//! Last, the mutants that are still left pair through **moved blocks**: lines that follow each
+//! other, removed from one file and added to another.
+//!
+//! - Only files that [`Changes`] lists take part. Lines are removed from deleted files and from
+//!   modified ones that the report has, and added to added and modified files. A modified file that
+//!   the report leaves out is unknown, not empty.
+//! - The line diff says which lines of a file are removed and added. For a renamed file, it compares
+//!   the old path with the new one.
+//! - A block grows from 3 lines that are only once among all removed lines and only once among all
+//!   added ones, in both directions while the lines are the same.
+//! - Lines are the same if they only differ in their indentation, and all lines of a block shift by
+//!   the same width. Blank lines fit any shift.
+//! - A block needs 20 letters and digits, the minimum of `git diff --color-moved`. A line that is in
+//!   two blocks belongs to none.
+//! - A mutant pairs if all its lines are in the block, and it has the same `fuzzy_key` at the same
+//!   place in them.
+//!
+//! Nothing pairs this way within a file, or within a renamed one.
+//!
 //! All others stay without a partner. Nothing in the reports says whether a mutant on a changed line
 //! is the old one or another one like it, so this doesn't guess.
 //!
@@ -35,8 +54,15 @@
 //!   - The mutants keep their node type (new code can change how the lines after it are parsed).
 //! - **A renamed file keeps its mutants:** what holds above also holds between the file at its old
 //!   path and at its new one, if git takes it for renamed.
-//! - **A mutant on a changed line has no partner.** The lines of two partners read the same, and
-//!   both mutants are at the same place in them.
+//! - **A function that moves to another file keeps its mutants**, also with another indentation: if
+//!   it moves below the code of that file, or into a new one, its first line is in no other code,
+//!   and it has 20 letters and digits. None of its mutants goes to another one.
+//! - **Nothing pairs across files** if the block stays in the old file, if a second file reads the
+//!   same as the one it is in, before or after, if [`Changes`] doesn't list one of the two files, or
+//!   if the report leaves out the modified file the block was in.
+//! - **A mutant on a changed line has no partner.** The lines of two partners read the same, apart
+//!   from an indentation that all of them shift by, and both mutants are at the same place in them.
+//! - No mutant has two partners, and `changes` don't change which ones pair at the same path.
 //! - LF and CRLF are the same, if the file has no syntax errors. Else they can change node types,
 //!   see the limitations of [`fingerprint`](crate::fingerprint).
 //!
@@ -53,7 +79,8 @@
 //!   mutants on that line. [`on_unchanged_lines`] ignores it.
 //! - New code can change how the unchanged lines after it are parsed, for example if it breaks the
 //!   syntax. A mutant whose node type changes that way loses its history.
-//! - Code that moves within a file loses its history, since a diff shows it as deleted and added.
+//! - Code that moves within a file, or within a renamed one, loses its history, since a diff shows
+//!   it as deleted and added.
 //! - Lines that swap places, or that are deleted next to identical ones, are ambiguous: a diff can
 //!   take either of two lines for the one that stays. If a line is deleted on one side of a
 //!   mutant and one that reads the same is added on the other side, the diff can take that one for
@@ -63,11 +90,34 @@
 //!   the copy takes over the history, and the old one counts as new.
 //! - A line that a deleted function and a new one next to it have in common counts as unchanged,
 //!   so the new function's mutant takes over the history, as in `git blame`.
-//! - Code that moves to another file loses its history, unless the whole file is renamed (moved
-//!   blocks are still open in task 13 of the roadmap).
-//! - A renamed file is only followed if git takes it for renamed. Without a repository, or without
-//!   the two commits and their contents, it isn't, and neither is a file that changed too much, or
-//!   one that is renamed in uncommitted changes.
+//! - A renamed file is only followed as a whole if git takes it for renamed. Without a repository,
+//!   or without the two commits and their contents, it isn't, and neither is a file that changed
+//!   too much. Else only its moved blocks are found.
+//!
+//! Code that moves to another file loses its history:
+//!
+//! - in a block of fewer than 3 lines or 20 letters and digits, or one without 3 lines that are
+//!   only once among the removed and the added ones,
+//! - on lines that changed on the way, also if the indentation doesn't shift by the same width on
+//!   all of them, as when tabs become spaces,
+//! - for a mutant whose lines aren't all in one block,
+//! - out of a file that the report leaves out. StrykerJS leaves out a file without mutants, and a
+//!   run limited to a diff often has no file whose lines were only removed.
+//! - in uncommitted changes, or between commits that the repository doesn't have.
+//!
+//! Rarely, a history goes to the wrong mutant through a moved block:
+//!
+//! - A block is deleted in one file, and the same code is written anew in another one. Nothing tells
+//!   that from a move. The same goes for several identical files that are renamed at once.
+//! - A new line that reads like one of a moved block, next to it, can be taken for the moved one.
+//! - The line diff within a file comes first. If it takes one of two identical lines for the other,
+//!   the block of the moved one passes the wrong history on.
+//! - A report that leaves out files with the same code can make a block look like the only one.
+//! - A template literal that spans lines counts as the same if only its indentation shifts,
+//!   although its value changes.
+//!
+//! Also:
+//!
 //! - `changes` are those between the two commits. A rename that happened before that, after the
 //!   report that the files `before` are from, isn't seen. That can be so if the last run before this
 //!   one is of another engine or run directory, such as another package.
@@ -80,7 +130,7 @@ use sha2::{Digest, Sha256};
 
 use crate::fingerprint::Fingerprint;
 use crate::git::{Changes, Rename};
-use crate::lines::Unchanged;
+use crate::lines::{Changed, MovedBlocks, Unchanged};
 
 /// A file's source, as far as matching is concerned: CRLF and LF are the same.
 #[derive(Debug, Clone)]
@@ -161,8 +211,11 @@ pub fn match_files<'a>(
             (path, partners)
         })
         .collect();
-    for rename in changes.iter().flat_map(|changes| &changes.renamed) {
-        match_renamed(before, after, rename, &mut matches);
+    if let Some(changes) = changes {
+        for rename in &changes.renamed {
+            match_renamed(before, after, rename, &mut matches);
+        }
+        match_moved(before, after, changes, &mut matches);
     }
     matches
 }
@@ -201,6 +254,115 @@ fn match_renamed<'a>(
                 path: from,
                 position,
             });
+        }
+    }
+}
+
+/// Gives the mutants that have no partner yet those of blocks of lines that moved from another
+/// file, among the files that `changes` lists.
+fn match_moved<'a>(
+    before: &Files<'a>,
+    after: &Files<'a>,
+    changes: &Changes,
+    matches: &mut Matches<'a>,
+) {
+    let set = |paths: &'_ [String]| -> HashSet<String> { paths.iter().cloned().collect() };
+    let (added, deleted) = (set(&changes.added), set(&changes.deleted));
+    let modified = set(&changes.modified);
+    let renames = changes.renamed.iter();
+    let renamed_to: HashMap<&str, &str> = renames
+        .clone()
+        .map(|rename| (rename.from.as_str(), rename.to.as_str()))
+        .collect();
+    let renamed_from: HashMap<&str, &str> = renames
+        .map(|rename| (rename.to.as_str(), rename.from.as_str()))
+        .collect();
+
+    // The files that lines can have moved from, and to. A modified file that the report leaves
+    // out is unknown, not empty.
+    let sources: Vec<(&str, &Mutants)> = before
+        .iter()
+        .map(|(&path, file)| (path, file))
+        .filter(|&(path, _)| {
+            deleted.contains(path) || modified.contains(path) && after.contains_key(path)
+        })
+        .collect();
+    let targets: Vec<(&str, &Mutants)> = after
+        .iter()
+        .map(|(&path, file)| (path, file))
+        .filter(|&(path, _)| added.contains(path) || modified.contains(path))
+        .collect();
+    let taken: HashSet<Partner> = matches.values().flatten().flatten().copied().collect();
+    let any_left = sources.iter().any(|&(path, file)| {
+        let mut positions = 0..file.fingerprints.len();
+        positions.any(|position| !taken.contains(&Partner { path, position }))
+    });
+    let any_new = targets
+        .iter()
+        .any(|(path, _)| matches[path].contains(&None));
+    // Else there is nothing to pair, and the files don't need to be compared.
+    if !any_left || !any_new {
+        return;
+    }
+
+    let removed: Vec<Changed> = sources
+        .iter()
+        .map(|&(path, file)| {
+            let now = after.get(path).or_else(|| after.get(renamed_to.get(path)?));
+            let old = &file.source.text;
+            match now {
+                Some(now) => Changed::removed(old, &Unchanged::between(old, &now.source.text)),
+                None => Changed::all(old),
+            }
+        })
+        .collect();
+    let new: Vec<Changed> = targets
+        .iter()
+        .map(|&(path, file)| {
+            let renamed = renamed_from.get(path).and_then(|from| before.get(from));
+            // An added file is new, also if the history still has one at its path.
+            let old = renamed.or_else(|| before.get(path).filter(|_| !added.contains(path)));
+            let new = &file.source.text;
+            match old {
+                Some(old) => Changed::added(new, &Unchanged::between(&old.source.text, new)),
+                None => Changed::all(new),
+            }
+        })
+        .collect();
+    let blocks = MovedBlocks::between(&removed, &new);
+
+    // The mutants of the moved blocks, by the place they have after. Those at the same place that
+    // match in every field pair in the order of the reports.
+    let mut places: HashMap<_, VecDeque<Partner>> = HashMap::new();
+    for (source, &(path, file)) in sources.iter().enumerate() {
+        for (position, mutant) in file.fingerprints.iter().enumerate() {
+            let partner = Partner { path, position };
+            let place = mutant.place;
+            if taken.contains(&partner) {
+                continue;
+            }
+            let Some(to) = blocks.after(source, place.first_line..=place.last_line) else {
+                continue;
+            };
+            let target = targets[to.file].0;
+            // Code that moves within a file, or within a renamed one, is no move here.
+            if target == path || renamed_to.get(path) == Some(&target) {
+                continue;
+            }
+            if let Some(column) = place.column.checked_add_signed(to.shift) {
+                let mutants = places.entry((to.file, to.first_line, column, mutant.fuzzy_key));
+                mutants.or_default().push_back(partner);
+            }
+        }
+    }
+    for (target, &(path, file)) in targets.iter().enumerate() {
+        let partners = matches.get_mut(path).expect("each file after has partners");
+        for (partner, mutant) in partners.iter_mut().zip(file.fingerprints) {
+            if partner.is_none() {
+                let place = mutant.place;
+                let place = (target, place.first_line, place.column, mutant.fuzzy_key);
+                *partner = places.get_mut(&place).and_then(VecDeque::pop_front);
+            }
         }
     }
 }

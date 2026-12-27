@@ -42,9 +42,8 @@ The report still has each file's source and each mutant's location, mutator and 
 | `results/measure/<a>..<b>.renames` | The renames that `git diff -M` detects, which `match_reports` reads |
 
 `measure.sh` prints one line per pair. The **same-path** rate decides the checkpoint. Outside their
-own path, mutants only match in a file that git takes for renamed (`renamed`) or, once task 13 of
-the roadmap has that, in lines that moved to another file (`moved`, 0 until then). The mutants of
-files that only one report has are counted in `only-old` and `only-new`, also those that match
+own path, mutants only match in a file that git takes for renamed (`renamed`) or in lines that
+moved to another file (`moved`). The mutants of files that only one report has are counted in `only-old` and `only-new`, also those that match
 through a rename. A file of an unsupported type, such as `App.vue`, is skipped: its mutants are
 counted apart, and `skipped` is the number of such files.
 
@@ -67,30 +66,31 @@ Run on 2026-12-22: StrykerJS 10.2.0, TypeScript 6.0.3, concurrency 10, about 2.5
 commit (4.5 for the first one). Every report is complete: 22,831 to 23,153 mutants in 604 to
 638 files, all `Survived`. The matches were measured again on the same reports on 2026-12-24,
 after `match_files` was reduced to a line diff (a mutant on a changed line is a new one), and on
-2026-12-27, after it started to follow renames.
+2026-12-27, after it started to follow renames and moved blocks.
 
 **The checkpoint is met.** The Dependabot commits (#560–#562) don't touch the source, so
 anything below 100% there would be a bug in mutrends: they match 100%. No miss is outside the diff
 hunks.
 
-| Pair    | PR    | Before | After  | Matched | Renamed | Same path | Only old | Only new | Skipped | Outside |
-|---------|-------|-------:|-------:|--------:|--------:|----------:|---------:|---------:|--------:|--------:|
-| 00..01  | #552  | 22,831 | 22,833 | 22,141  | 0       | 96.98%    | 0        | 665      | 0       | 0       |
-| 01..02  | #555  | 22,833 | 22,843 | 22,830  | 0       | 99.99%    | 0        | 10       | 0       | 0       |
-| 02..03  | #556  | 22,843 | 22,850 | 22,504  | 0       | 98.52%    | 0        | 297      | 0       | 0       |
-| 03..04  | #542  | 22,850 | 22,828 | 22,752  | 0       | 99.57%    | 0        | 0        | 0       | 0       |
-| 04..05  | #557  | 22,828 | 22,853 | 22,598  | 0       | 98.99%    | 0        | 39       | 0       | 0       |
-| 05..06  | #558  | 22,853 | 23,108 | 22,591  | 0       | 99.38%    | 120      | 357      | 0       | 0       |
-| 06..07  | #560  | 23,108 | 23,108 | 23,108  | 0       | 100.00%   | 0        | 0        | 0       | 0       |
-| 07..08  | #561  | 23,108 | 23,108 | 23,108  | 0       | 100.00%   | 0        | 0        | 0       | 0       |
-| 08..09  | #562  | 23,108 | 23,108 | 23,108  | 0       | 100.00%   | 0        | 0        | 0       | 0       |
-| 09..10  | #563  | 23,108 | 23,105 | 23,071  | 0       | 99.84%    | 0        | 0        | 0       | 0       |
-| 10..11  | #564  | 23,105 | 23,073 | 22,856  | 640     | 98.89%    | 640      | 782      | 0       | 0       |
-| 11..12  | #565  | 23,073 | 23,080 | 22,898  | 0       | 99.24%    | 0        | 181      | 0       | 0       |
-| 12..13  | #567  | 23,080 | 23,153 | 23,021  | 0       | 99.74%    | 0        | 54       | 0       | 0       |
-| 00..13  | all   | 22,831 | 23,153 | 20,899  | 640     | 91.79%    | 760      | 2,396    | 0       | 0       |
+| Pair    | PR    | Before | After  | Matched | Renamed | Moved | Same path | Only old | Only new | Skipped | Outside |
+|---------|-------|-------:|-------:|--------:|--------:|------:|----------:|---------:|---------:|--------:|--------:|
+| 00..01  | #552  | 22,831 | 22,833 | 22,569  | 0       | 428   | 96.98%    | 0        | 665      | 0       | 0       |
+| 01..02  | #555  | 22,833 | 22,843 | 22,830  | 0       | 0     | 99.99%    | 0        | 10       | 0       | 0       |
+| 02..03  | #556  | 22,843 | 22,850 | 22,712  | 0       | 208   | 98.52%    | 0        | 297      | 0       | 0       |
+| 03..04  | #542  | 22,850 | 22,828 | 22,752  | 0       | 0     | 99.57%    | 0        | 0        | 0       | 0       |
+| 04..05  | #557  | 22,828 | 22,853 | 22,616  | 0       | 18    | 98.99%    | 0        | 39       | 0       | 0       |
+| 05..06  | #558  | 22,853 | 23,108 | 22,620  | 0       | 29    | 99.38%    | 120      | 357      | 0       | 0       |
+| 06..07  | #560  | 23,108 | 23,108 | 23,108  | 0       | 0     | 100.00%   | 0        | 0        | 0       | 0       |
+| 07..08  | #561  | 23,108 | 23,108 | 23,108  | 0       | 0     | 100.00%   | 0        | 0        | 0       | 0       |
+| 08..09  | #562  | 23,108 | 23,108 | 23,108  | 0       | 0     | 100.00%   | 0        | 0        | 0       | 0       |
+| 09..10  | #563  | 23,108 | 23,105 | 23,071  | 0       | 0     | 99.84%    | 0        | 0        | 0       | 0       |
+| 10..11  | #564  | 23,105 | 23,073 | 22,901  | 640     | 45    | 98.89%    | 640      | 782      | 0       | 0       |
+| 11..12  | #565  | 23,073 | 23,080 | 23,055  | 0       | 157   | 99.24%    | 0        | 181      | 0       | 0       |
+| 12..13  | #567  | 23,080 | 23,153 | 23,021  | 0       | 0     | 99.74%    | 0        | 54       | 0       | 0       |
+| 00..13  | all   | 22,831 | 23,153 | 21,702  | 640     | 803   | 91.79%    | 760      | 2,396    | 0       | 0       |
 
 - *Renamed*: matches in a file that git takes for renamed.
+- *Moved*: matches in another file that the lines of the mutant moved to.
 - *Same path*: the share of the old report's mutants, in files that the new report still has and
   that aren't skipped, that matched at their path.
 - *Only old* / *only new*: mutants in files that only the old or only the new report has, without
@@ -130,35 +130,27 @@ Before `match_files` compared the lines, there were 8 others, which match now:
 
 ### Moved functions and renames
 
-Moved functions go unmatched, nearly always because they moved to another file: apart from renames,
-a mutant is only looked for at its own path. Moving within a file loses the history too, but is rare
-here.
-A renamed function only affects the mutants on the line with its name.
+A function that moves to another file keeps the history of its mutants if its lines stay as they
+are, apart from the indentation (task 13 of the roadmap). Moving within a file loses the history,
+but is rare here. A renamed function only affects the mutants on the line with its name.
 
-- **#552**: 690 mutants removed inside hunks, all of them in
-  `client/src/treeView/internal/collectionExplorer.ts` (−1,746 lines). 665 are in the 13 new
-  files under `client/src/treeView/internal/explorer/`.
-- **#556**: 339 removed, 331 of them in `shared/fileSystemCache/external/collectionItemProvider.ts`.
-  297 are in 5 new files, such as `collectionFileChangeHandler.ts`.
-- **#558**: 120 mutants in 2 deleted files (`fileSystemCacheSyncingHelper.ts`,
-  `waitForFilesFromFolderToBeInSync.ts`), 357 in 5 new ones (`collectionModelMirror.ts`,
-  `collectionModelPublisher.ts`, `baseCollectionModel.ts` and others).
-- **#564**: 20 renames (11 source files, 9 tests), 640 mutants only before and 782 only after.
-  All 640 match through git's rename detection. That doesn't help the functions of #552, #556 and
-  #558: they moved into new files with other content, which git does not take for renames.
+| PR   | What happened | Found again |
+|------|---------------|------------:|
+| #552 | 690 mutants left `collectionExplorer.ts` (−1,746 lines), 665 came in 13 new files under `explorer/` | 428 |
+| #556 | 339 left, 331 of them `collectionItemProvider.ts`; 297 came in 5 new files | 208 |
+| #558 | 120 in 2 deleted files, 357 in 5 new ones, mostly new code (the server's collection model) | 29 |
+| #564 | 20 renames (11 source files, 9 tests): 640 mutants only before, 782 only after | 640 (renames), 45 (blocks) |
+| #565 | functions extracted from `server.ts`: 175 lost at their path | 157 |
 
-How much of that code moved and how much was rewritten: of the mutants lost from the shrunk
-and deleted files, this many have a mutant with the same mutator, replacement and original text
-in the new files of the same commit (a multiset comparison, so an upper bound for moved code):
+A moved mutant is not found if its lines changed on the way, such as `this.logger` that became
+`logger`, or if its block is not clear enough.
 
-| PR   | Lost | Same mutant in a new file |
-|------|-----:|--------------------------:|
-| #552 | 690  | 416 (60%)                 |
-| #556 | 331  | 197 (60%)                 |
-| #558 | 120  | 11 (9%)                   |
+All 24 places in blocks of 3 to 5 lines and a random sample of 30 places in larger blocks were
+reviewed, from the consecutive pairs: each was the same code, moved. So the minimum of 3 lines
+stays.
 
-Over the whole range, 91.79% of the mutants at the same path keep their history, and 91.54% of
-all mutants (88.73% without renames). Most of the remaining losses come from code that moved into
-new files. To keep that history, matching has to follow moved lines across files (task 13 of the
-roadmap). In #552 and #556 that could be worth up to about 60% of the lost mutants, in #558
-little: the server's collection model is new code, not moved code.
+A rebuild of the 14 reports with their repository takes about 3 s, as before. The table `mutants`
+has 24,410 rows instead of 25,935, and `current_state` the same 23,153 mutants.
+
+From the first commit to the last, 95.06% of all mutants keep their history (88.73% with neither
+renames nor moved blocks).

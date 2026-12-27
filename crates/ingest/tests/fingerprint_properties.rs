@@ -494,6 +494,7 @@ fn changes_between(before: &[(&str, &FileResult)], after: &[(&str, &FileResult)]
         deleted: missing(&old, &new),
         modified: modified.map(|(path, _)| path.to_string()).collect(),
         renamed: Vec::new(),
+        maybe_renamed: Vec::new(),
     }
 }
 
@@ -507,6 +508,7 @@ fn renaming(from: &str, to: &str) -> Changes {
             from: from.to_string(),
             to: to.to_string(),
         }],
+        maybe_renamed: Vec::new(),
     }
 }
 

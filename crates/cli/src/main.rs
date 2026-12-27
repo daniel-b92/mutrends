@@ -293,8 +293,19 @@ fn run_rebuild(main: &str) -> Result<(), Box<dyn Error>> {
             io::stderr(),
             "warning: git can't compare the commits of {} with those of the runs before, so \
              mutants of renamed files or moved code may have lost their history there. The \
-             repository may be a shallow clone.",
+             repository may be a shallow or partial clone.",
             count(summary.uncompared, "run")
+        );
+    }
+    if let Some(first) = summary.maybe_renamed.first() {
+        let _ = writeln!(
+            io::stderr(),
+            "warning: git can't tell whether {} deleted or only renamed, so the mutants there left \
+             the current state. The first is {first}. The repository may be a partial clone.",
+            match summary.maybe_renamed.len() {
+                1 => "1 file was".to_string(),
+                files => format!("{} were", count(files, "file")),
+            }
         );
     }
     if let Some(first) = summary.unchecked.first() {

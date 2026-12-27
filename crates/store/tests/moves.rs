@@ -4,7 +4,7 @@ mod common;
 
 use std::fs;
 
-use common::{Repo, at, file, function, git, rows, run, some};
+use common::{Repo, at, file, function, git, partial_clone, rows, run, some};
 use tempfile::TempDir;
 
 const A: &str = "first.check(v > 0);";
@@ -458,6 +458,61 @@ fn without_git_a_renamed_file_has_new_mutants() {
         "",
     );
     new_and_old(repo.history.rebuild_in(clone.path()), 1);
+}
+
+#[test]
+fn a_partial_clone_says_that_it_may_have_missed_a_rename() {
+    let (repo, first) = one_file();
+    let changed = changed();
+    let second = rename(&repo, "a.js", "b.js", &changed);
+    let diff = run(&second, &first).diff();
+    repo.history.add(diff, &[some("b.js", &changed, &[C])]);
+    let clone = partial_clone(repo.dir.path());
+
+    let db = repo.history.rebuild_in(clone.path());
+
+    // The `diff` run is not in the history.
+    assert_eq!(db.summary.uncompared, 0);
+    assert_eq!(db.summary.maybe_renamed, ["a.js"]);
+    assert_eq!(rows(&db), []);
+    drop(db);
+
+    repo.history
+        .add(run(&second, &first), &[file("b.js", &changed)]);
+
+    let db = repo.history.rebuild_in(clone.path());
+
+    assert_eq!(db.summary.uncompared, 1);
+    // The state has the file at its new path now.
+    assert_eq!(db.summary.maybe_renamed, [""; 0]);
+    assert_eq!(rows(&db), at("b.js", &[2, 3]));
+    drop(db);
+
+    // With the contents, git sees the rename.
+    let db = repo.rebuild();
+    assert_eq!(db.summary.uncompared, 0);
+    assert_eq!(db.summary.maybe_renamed, [""; 0]);
+}
+
+#[test]
+fn runs_of_one_commit_never_count_as_uncompared() {
+    let repo = Repo::new();
+    let source = source();
+    // The repository doesn't have it.
+    let missing = "1".repeat(40);
+    for dir in ["", "", "sub"] {
+        let run = run(&missing, "").dir(dir);
+        let path = if dir.is_empty() { "a.js" } else { "sub/a.js" };
+        repo.history.add(run, &[file(path, &source)]);
+    }
+
+    let db = repo.rebuild();
+
+    assert_eq!(db.summary.uncompared, 0);
+    assert_eq!(
+        db.mutants(1, "a.js", &source),
+        db.mutants(0, "a.js", &source)
+    );
 }
 
 #[test]

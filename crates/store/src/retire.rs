@@ -37,6 +37,12 @@ impl<'a> Retirement<'a> {
         renamed_to(changes, path).map(str::to_string)
     }
 
+    /// Whether git shows that the file is deleted that `commit` had at `path`, but can't tell
+    /// whether it was renamed.
+    pub(crate) fn may_be_renamed(&mut self, path: &str, commit: &'a str) -> bool {
+        matches!(self.changes(commit), Ok(Some(changes)) if lists(&changes.maybe_renamed, path))
+    }
+
     /// What differs between the commit `reported` and the head. `None` if they are the same, or if
     /// there is no repository. If git can't tell, the error says why.
     fn changes(&mut self, reported: &'a str) -> Result<Option<&Changes>, String> {

@@ -107,7 +107,9 @@ shows up in the table with the next full or incremental run. A mutant of a renam
 listed at the old path until a full or incremental run reports it at the new one. One whose code
 moved to another file is missing from the table between a `--mode diff` run and the next full or
 incremental one. If git can't tell whether a line changed, for example in a shallow clone or for
-files in Git LFS, the mutant stays, and `rebuild` warns you.
+files in Git LFS, the mutant stays, and `rebuild` warns you. In a partial clone, git may not be able
+to tell that a file was renamed. Its mutants then leave the table like those of a deleted one, and
+`rebuild` warns you too.
 
 The history is made of the full and incremental runs on your main branch. If that isn't called
 `main`, name it: `mutrends rebuild --main-branch master`. All other runs, such as those of pull

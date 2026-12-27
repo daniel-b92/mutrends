@@ -430,6 +430,16 @@ impl Repo {
     }
 }
 
+/// A clone of the repository in `dir` with all its branches, but without the contents of its files.
+pub fn partial_clone(dir: &Path) -> TempDir {
+    let clone = TempDir::new().unwrap();
+    git(dir, &["config", "uploadpack.allowFilter", "true"], "");
+    let url = format!("file://{}", dir.display());
+    let arguments = ["clone", "-q", "--bare", "--filter=blob:none", &url, "."];
+    git(clone.path(), &arguments, "");
+    clone
+}
+
 /// The file and line of each mutant of the current state.
 pub fn rows(db: &Db) -> Vec<(String, i64)> {
     db.current().into_keys().collect()

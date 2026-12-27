@@ -184,7 +184,8 @@
 //!   the whole file was renamed: the history has them as the same ones, but the state doesn't follow
 //!   them there.
 //! - If git can't compare the contents, as in a partial clone, it can't say that a file is renamed.
-//!   The mutants of the old path are then retired.
+//!   The mutants of the old path are then retired. [`Summary::maybe_renamed`] names those that
+//!   were deleted after the tip.
 //! - The line diff can take one of two identical lines for the other, as in the matching, so the
 //!   mutant of the deleted one can stay, and that of the other one be retired.
 //! - A mutant whose line stays but whose node type changes, because of new code before it, stays
@@ -253,8 +254,8 @@
 //!   can be a run of another engine or run directory, such as another package of the same commit.
 //! - A rename or a moved block between commits that the repository doesn't have isn't seen. The
 //!   mutants of the new path are then new, and those of the old one can stay beside them. At least
-//!   one of the two files is unchecked. [`Summary::uncompared`] counts the runs in the history where
-//!   that can be so.
+//!   one of the two files is unchecked. In a partial clone, a rename isn't seen either, but a moved
+//!   block is. [`Summary::uncompared`] counts the runs in the history where one of these can be so.
 //! - If a file is renamed, then deleted, and later restored at its first path, its mutants count as
 //!   new: the history still has them at the other path. The same goes for code that moves to another
 //!   file and is then deleted there, if that leaves the file without mutants.
@@ -285,7 +286,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use mutrends_archive::{Archive, ArchiveError, Mode, Origin, RunId, RunMetadata, shown, shown_in};
-use mutrends_ingest::git::Commits;
+use mutrends_ingest::git::{Changes, Commits};
 use mutrends_ingest::matching::Mutants;
 use mutrends_ingest::report::{MutantStatus, Report, ReportError};
 use rusqlite::{Connection, Transaction, params};
@@ -364,9 +365,14 @@ pub struct Summary {
     /// doesn't count, such as one of a pull request, may have tested them.
     pub never_tested: usize,
     /// How many runs in the history could not be compared with the run they continue, since the
-    /// repository doesn't have one of the two commits or can't read it. Mutants of renamed files
-    /// and moved code lost their history there. 0 without a repository.
+    /// repository doesn't have one of the two commits or the contents of the files, or can't read
+    /// them. Mutants of renamed files and moved code may have lost their history there. 0 without a
+    /// repository.
     pub uncompared: usize,
+    /// The files whose mutants are retired since git shows that they were deleted after the tip,
+    /// although it can't tell whether they were renamed, by path. See [`Changes::maybe_renamed`].
+    /// [`Summary::uncompared`] counts the runs up to the tip that such a file can be missing from.
+    pub maybe_renamed: Vec<String>,
     /// The files of the current state that could not be compared with the head, by path, see the
     /// module docs. Their mutants stay, even if their code is gone. Empty without a repository.
     pub unchecked: Vec<Unchecked>,
@@ -663,13 +669,18 @@ fn fill(
         })?;
         let in_history = in_history(&run.metadata, main);
         let changes = match (commits, base) {
+            // Also if the repository doesn't have the commit.
+            (Some(_), Some(base)) if runs[base].commit == runs[i].commit => {
+                Some(Changes::default())
+            }
             // Without the changes, only renamed files and moved code lose their history. So a
             // damaged clone that can't compare the commits is like one that doesn't have them.
             (Some(commits), Some(base)) => {
                 let changes = commits
                     .changes(&runs[base].commit, &runs[i].commit)
                     .unwrap_or(None);
-                if changes.is_none() && in_history {
+                let compared = changes.as_ref().is_some_and(|c| c.maybe_renamed.is_empty());
+                if !compared && in_history {
                     writer.summary.uncompared += 1;
                 }
                 changes
@@ -683,6 +694,7 @@ fn fill(
     if let (Some(tip), Some(head)) = (lineage.tip, lineage.head) {
         let mut retirement = Retirement::new(commits, &runs[head].commit);
         let mut unchecked = BTreeMap::new();
+        let mut maybe_renamed = BTreeSet::new();
         // If a rename was missed, the history has the file at both paths. So of the files that are at
         // the same path at the head, only the one that was reported last is still there.
         let mut place = vec![0; runs.len()];
@@ -696,6 +708,10 @@ fn fill(
                 let candidate = (place[file.run], now == path, path);
                 let last = last.entry((engine, now)).or_insert(candidate);
                 *last = candidate.max(*last);
+            } else if !file.mutants.is_empty() && retirement.may_be_renamed(path, &runs[tip].commit)
+            {
+                // If it was gone at the tip already, that is counted in `uncompared`.
+                maybe_renamed.insert(path.to_string());
             }
         }
         let current: HashSet<(&str, &str)> = last
@@ -722,6 +738,7 @@ fn fill(
             let left = left.filter_map(|(&mutant, stays)| stays.then_some(mutant));
             writer.write_current(left, file.run, &observations)?;
         }
+        writer.summary.maybe_renamed = maybe_renamed.into_iter().collect();
         writer.summary.unchecked = unchecked
             .into_iter()
             .map(|(path, reason)| Unchecked { path, reason })

@@ -197,9 +197,11 @@ pub struct Changes {
     /// similarity, no copies and a limit of 1000. Past that limit, only files with the same content
     /// are found, and those that are at least 75% similar and whose file name is only once among the
     /// other deleted files and only once among the other added ones. No git attributes apply, so the
-    /// contents alone say whether a file is binary. It is empty if the repository can't compare the
-    /// contents, such as a partial clone.
+    /// contents alone say whether a file is binary.
     pub renamed: Vec<Rename>,
+    /// The `deleted` files that may have been renamed, if the repository can't compare the contents,
+    /// such as a partial clone. Then `renamed` is empty. Else this is.
+    pub maybe_renamed: Vec<String>,
 }
 
 /// A file that was renamed, or moved to another directory.
@@ -249,6 +251,8 @@ impl Commits {
 
         use gix::object::tree::diff::ChangeDetached as Change;
         let mut changes = Changes::default();
+        // The files that a submodule replaces: git never takes them for renamed.
+        let mut replaced = Vec::new();
         let add = |list: &mut Vec<String>, mode: gix::objs::tree::EntryMode, path: &[u8]| {
             // Directories are listed too, along with their files.
             if mode.is_blob_or_symlink() {
@@ -279,6 +283,7 @@ impl Commits {
                     } else {
                         // At most one of the two is a file: the other is a submodule.
                         add(&mut changes.deleted, *previous_entry_mode, location);
+                        add(&mut replaced, *previous_entry_mode, location);
                         add(&mut changes.added, *entry_mode, location);
                     }
                 }
@@ -299,13 +304,20 @@ impl Commits {
         changes.deleted.sort();
         changes.modified.sort();
         if !changes.added.is_empty() && !changes.deleted.is_empty() {
-            changes.renamed = self.renames(&from, &to);
+            match self.renames(&from, &to) {
+                Some(renamed) => changes.renamed = renamed,
+                None => {
+                    let gone = changes.deleted.iter();
+                    let gone = gone.filter(|path| !replaced.contains(*path));
+                    changes.maybe_renamed = gone.cloned().collect();
+                }
+            }
         }
         Ok(Some(changes))
     }
 
-    /// The renames between two trees, sorted. Empty if the contents can't be compared.
-    fn renames(&self, from: &gix::Tree, to: &gix::Tree) -> Vec<Rename> {
+    /// The renames between two trees, sorted. `None` if the contents can't be compared.
+    fn renames(&self, from: &gix::Tree, to: &gix::Tree) -> Option<Vec<Rename>> {
         // Not from the user's config, so that every rebuild finds the same ones.
         let rewrites = gix::diff::Rewrites {
             copies: None,
@@ -343,11 +355,9 @@ impl Commits {
             },
             options.into(),
         );
-        if diff.is_err() {
-            return Vec::new();
-        }
+        diff.ok()?;
         renames.sort();
-        renames
+        Some(renames)
     }
 
     /// What the rename detection reads the files through: their contents as they are stored, with

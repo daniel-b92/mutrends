@@ -314,6 +314,10 @@ impl MovedBlocks {
 /// How many of the first `lines` end code that starts in the lines `above` them: those up to the last
 /// closing bracket at the start of a line that is less indented than all code before it in `lines`,
 /// if a line `above` is indented no more than the bracket.
+///
+/// The text of a template literal or a comment that spans lines counts as code too. If it is indented
+/// no more than the bracket after it, that doesn't end the code. That is a known limitation of
+/// [`matching`](crate::matching).
 fn end_of_code_above(above: &[&str], lines: &[&str]) -> usize {
     let start = above.iter().filter_map(|line| code(line).1).min();
     let Some(start) = start else {

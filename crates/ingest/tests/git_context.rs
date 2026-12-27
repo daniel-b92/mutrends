@@ -395,6 +395,7 @@ fn lists_the_changed_files_and_a_renamed_one_as_deleted_and_added() {
             deleted: files(&["src/b.txt"]),
             modified: files(&["a.txt"]),
             renamed: vec![rename("src/b.txt", "lib/c.txt")],
+            maybe_renamed: Vec::new(),
         })
     );
     assert_eq!(
@@ -522,14 +523,21 @@ fn git_attributes_do_not_change_what_is_renamed() {
 }
 
 #[test]
-fn a_partial_clone_without_the_contents_has_no_renames() {
+fn a_partial_clone_without_the_contents_does_not_know_the_renames() {
     let dir = repo();
     fs::write(dir.path().join("one"), lines("one")).unwrap();
     let first = commit_all(dir.path());
     fs::remove_file(dir.path().join("one")).unwrap();
     let edited = lines("one").replace("number 3", "number three");
     fs::write(dir.path().join("moved"), edited).unwrap();
-    let second = commit_all(dir.path());
+    commit_all(dir.path());
+    // A submodule replaces another file.
+    let entry = format!("160000,{first},a.txt");
+    git(dir.path(), &["rm", "-q", "--cached", "a.txt"]);
+    let arguments = ["update-index", "--add", "--cacheinfo", &entry];
+    git(dir.path(), &arguments);
+    git(dir.path(), &["commit", "-q", "-m", "change"]);
+    let second = git(dir.path(), &["rev-parse", "HEAD"]);
     // As in a partial clone.
     let blob = git(dir.path(), &["rev-parse", &format!("{first}:one")]);
     let object = format!(".git/objects/{}/{}", &blob[..2], &blob[2..]);
@@ -539,7 +547,9 @@ fn a_partial_clone_without_the_contents_has_no_renames() {
 
     let expected = Changes {
         added: files(&["moved"]),
-        deleted: files(&["one"]),
+        deleted: files(&["a.txt", "one"]),
+        // Not `a.txt`.
+        maybe_renamed: files(&["one"]),
         ..Changes::default()
     };
     assert_eq!(changes, Some(expected));

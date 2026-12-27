@@ -61,8 +61,9 @@
 //! - **A function that moves to another file keeps its mutants**, also with another indentation: if
 //!   it moves below the code of that file, or into a new one, its first line is in no other code,
 //!   and it has at least 3 lines and 20 letters and digits. So do several that follow each other, also
-//!   if they move to different files, if those that move to the same one shift by the same width. None
-//!   of their mutants goes to another one.
+//!   if they move to different files, under two conditions: those that move to the same one shift by the
+//!   same width, and all lines between the first and the last one of each are blank or indented more
+//!   than these two. None of their mutants goes to another one.
 //! - **Nothing pairs across files** if the block stays in the old file, if a second file reads the
 //!   same as the one it is in, before or after, if [`Changes`] doesn't list one of the two files, or
 //!   if the report leaves out the modified or renamed file the block was in.
@@ -107,6 +108,9 @@
 //! - on lines that changed on the way, also if the indentation doesn't shift by the same width on
 //!   all of them, as when tabs become spaces,
 //! - for a mutant whose lines aren't all in one block,
+//! - at the end of a function, if the one that followed it moves to another file, below one that ends
+//!   the same way, and that end has a line that is indented no more than the closing bracket, such as
+//!   the text of a template literal that spans lines,
 //! - out of a file that the report leaves out. StrykerJS leaves out a file without mutants, and a
 //!   run limited to a diff often has no file whose lines were only removed.
 //! - in uncommitted changes, or between commits that the repository doesn't have.
@@ -196,6 +200,26 @@ pub struct Partner<'a> {
 /// For each file after, the partner of each of its mutants, in their order.
 pub type Matches<'a> = BTreeMap<&'a str, Vec<Option<Partner<'a>>>>;
 
+/// The line diffs between files before and files after. Each is only computed once, since several
+/// steps of the matching need it.
+#[derive(Default)]
+struct Diffs<'a> {
+    /// By the paths before and after.
+    known: HashMap<(&'a str, &'a str), Unchanged>,
+}
+
+impl<'a> Diffs<'a> {
+    /// The diff between a file before and one after, each with its path.
+    fn between(
+        &mut self,
+        (from, before): (&'a str, &Mutants),
+        (to, after): (&'a str, &Mutants),
+    ) -> &Unchanged {
+        let diff = || Unchanged::between(&before.source.text, &after.source.text);
+        self.known.entry((from, to)).or_insert_with(diff)
+    }
+}
+
 /// Pairs the mutants of `after` with those of `before`. No mutant of `before` gets two partners.
 /// Mutants without a partner are new, as far as `before` knows.
 ///
@@ -206,11 +230,12 @@ pub fn match_files<'a>(
     after: &Files<'a>,
     changes: Option<&Changes>,
 ) -> Matches<'a> {
+    let mut diffs = Diffs::default();
     let mut matches: Matches = after
         .iter()
         .map(|(&path, mutants)| {
             let partners = match before.get(path) {
-                Some(before) => match_file(before, mutants),
+                Some(before) => match_file(path, before, mutants, &mut diffs),
                 None => vec![None; mutants.fingerprints.len()],
             };
             let partners = partners
@@ -222,9 +247,9 @@ pub fn match_files<'a>(
         .collect();
     if let Some(changes) = changes {
         for rename in &changes.renamed {
-            match_renamed(before, after, rename, &mut matches);
+            match_renamed(before, after, rename, &mut diffs, &mut matches);
         }
-        match_moved(before, after, changes, &mut matches);
+        match_moved(before, after, changes, &mut diffs, &mut matches);
     }
     matches
 }
@@ -235,6 +260,7 @@ fn match_renamed<'a>(
     before: &Files<'a>,
     after: &Files<'a>,
     rename: &Rename,
+    diffs: &mut Diffs<'a>,
     matches: &mut Matches<'a>,
 ) {
     let (Some((&from, old)), Some((&to, new))) = (
@@ -253,7 +279,7 @@ fn match_renamed<'a>(
         .map(|partner| partner.position)
         .collect();
     // Also if the sources are the same: `same_source_key` has the path in it.
-    let found = match_unchanged_lines(old, new);
+    let found = match_unchanged_lines(old, new, diffs.between((from, old), (to, new)));
     let partners = matches.get_mut(to).expect("each file after has partners");
     for (partner, position) in partners.iter_mut().zip(found) {
         if partner.is_none()
@@ -273,6 +299,7 @@ fn match_moved<'a>(
     before: &Files<'a>,
     after: &Files<'a>,
     changes: &Changes,
+    diffs: &mut Diffs<'a>,
     matches: &mut Matches<'a>,
 ) {
     let set = |paths: &'_ [String]| -> HashSet<String> { paths.iter().cloned().collect() };
@@ -289,8 +316,12 @@ fn match_moved<'a>(
 
     // The files that lines can have moved from, and to. A modified or renamed file that the report
     // leaves out is unknown, not empty.
-    let now = |path: &str| after.get(path).or_else(|| after.get(renamed_to.get(path)?));
-    let sources: Vec<(&str, &Mutants)> = before
+    let now = |path: &str| {
+        let found = after.get_key_value(path);
+        let found = found.or_else(|| after.get_key_value(*renamed_to.get(path)?));
+        found.map(|(&path, file)| (path, file))
+    };
+    let sources: Vec<(&'a str, &Mutants)> = before
         .iter()
         .map(|(&path, file)| (path, file))
         .filter(|&(path, _)| {
@@ -299,7 +330,7 @@ fn match_moved<'a>(
             gone || changed && now(path).is_some()
         })
         .collect();
-    let targets: Vec<(&str, &Mutants)> = after
+    let targets: Vec<(&'a str, &Mutants)> = after
         .iter()
         .map(|(&path, file)| (path, file))
         .filter(|&(path, _)| added.contains(path) || modified.contains(path))
@@ -322,7 +353,7 @@ fn match_moved<'a>(
         .map(|&(path, file)| {
             let old = &file.source.text;
             match now(path) {
-                Some(now) => Changed::removed(old, &Unchanged::between(old, &now.source.text)),
+                Some(now) => Changed::removed(old, diffs.between((path, file), now)),
                 None => Changed::all(old),
             }
         })
@@ -330,12 +361,14 @@ fn match_moved<'a>(
     let new: Vec<Changed> = targets
         .iter()
         .map(|&(path, file)| {
-            let renamed = renamed_from.get(path).and_then(|from| before.get(from));
+            let renamed = renamed_from.get(path);
+            let renamed = renamed.and_then(|&from| before.get_key_value(from));
             // An added file is new, also if the history still has one at its path.
-            let old = renamed.or_else(|| before.get(path).filter(|_| !added.contains(path)));
+            let same_path = || before.get_key_value(path).filter(|_| !added.contains(path));
+            let old = renamed.or_else(same_path);
             let new = &file.source.text;
             match old {
-                Some(old) => Changed::added(new, &Unchanged::between(&old.source.text, new)),
+                Some((&from, old)) => Changed::added(new, diffs.between((from, old), (path, file))),
                 None => Changed::all(new),
             }
         })
@@ -410,17 +443,26 @@ pub fn on_unchanged_lines(mutants: &Mutants, after: &Source) -> Vec<bool> {
         .collect()
 }
 
-/// For each mutant of `after`, the position of its partner.
-fn match_file(before: &Mutants, after: &Mutants) -> Vec<Option<usize>> {
+/// For each mutant of `after`, the position of its partner. Both are the file at `path`.
+fn match_file<'a>(
+    path: &'a str,
+    before: &Mutants,
+    after: &Mutants,
+    diffs: &mut Diffs<'a>,
+) -> Vec<Option<usize>> {
     if before.source.hash == after.source.hash {
         return match_same_source(before.fingerprints, after.fingerprints);
     }
-    match_unchanged_lines(before, after)
+    match_unchanged_lines(before, after, diffs.between((path, before), (path, after)))
 }
 
 /// For each mutant of `after`, the position of its partner, if their lines didn't change.
-fn match_unchanged_lines(before: &Mutants, after: &Mutants) -> Vec<Option<usize>> {
-    let lines = Unchanged::between(&before.source.text, &after.source.text);
+/// `lines` is the diff between the two files.
+fn match_unchanged_lines(
+    before: &Mutants,
+    after: &Mutants,
+    lines: &Unchanged,
+) -> Vec<Option<usize>> {
     // The mutants at each place, with the line it has after. Those at the same place that match in
     // every field pair in the order of the reports.
     let mut places: HashMap<_, VecDeque<usize>> = HashMap::new();

@@ -253,9 +253,11 @@
 //!   can be a run of another engine or run directory, such as another package of the same commit.
 //! - A rename or a moved block between commits that the repository doesn't have isn't seen. The
 //!   mutants of the new path are then new, and those of the old one can stay beside them. At least
-//!   one of the two files is unchecked.
+//!   one of the two files is unchecked. [`Summary::uncompared`] counts the runs in the history where
+//!   that can be so.
 //! - If a file is renamed, then deleted, and later restored at its first path, its mutants count as
-//!   new: the history still has them at the other path.
+//!   new: the history still has them at the other path. The same goes for code that moves to another
+//!   file and is then deleted there, if that leaves the file without mutants.
 //! - In a `diff` run, a mutant that isn't on an unchanged line is never taken for one that the base
 //!   has. If a revert moves a line back to where it was, its mutant can count as new there, although
 //!   a full run would find it by the source. The current state then misses its result: the mutant
@@ -267,7 +269,9 @@
 //!   those of the last processed run in the history with that source. If the file had it more than
 //!   once, identical mutants can get each other's history. Matches with the base come first, so if
 //!   the base has only some of several identical mutants, one can get the history of another, which
-//!   then counts as new.
+//!   then counts as new. For the same reason, a mutant that counted as new when its code moved to
+//!   another file, such as in a block that was too small, keeps that newer history if the block is
+//!   found when the move is reverted.
 
 mod current;
 mod history;
@@ -359,6 +363,10 @@ pub struct Summary {
     /// How many of those were tested by none of the runs that count, see the module docs. A run that
     /// doesn't count, such as one of a pull request, may have tested them.
     pub never_tested: usize,
+    /// How many runs in the history could not be compared with the run they continue, since the
+    /// repository doesn't have one of the two commits or can't read it. Mutants of renamed files
+    /// and moved code lost their history there. 0 without a repository.
+    pub uncompared: usize,
     /// The files of the current state that could not be compared with the head, by path, see the
     /// module docs. Their mutants stay, even if their code is gone. Empty without a repository.
     pub unchecked: Vec<Unchecked>,
@@ -653,15 +661,21 @@ fn fill(
             path: archive.path(&ids[i]),
             source,
         })?;
+        let in_history = in_history(&run.metadata, main);
         let changes = match (commits, base) {
-            // The histories don't need the changes, so a damaged or partial clone that can't
-            // compare the commits is like one that doesn't have them.
-            (Some(commits), Some(base)) => commits
-                .changes(&runs[base].commit, &runs[i].commit)
-                .unwrap_or(None),
+            // Without the changes, only renamed files and moved code lose their history. So a
+            // damaged clone that can't compare the commits is like one that doesn't have them.
+            (Some(commits), Some(base)) => {
+                let changes = commits
+                    .changes(&runs[base].commit, &runs[i].commit)
+                    .unwrap_or(None);
+                if changes.is_none() && in_history {
+                    writer.summary.uncompared += 1;
+                }
+                changes
+            }
             _ => None,
         };
-        let in_history = in_history(&run.metadata, main);
         let placed = history.add(i, in_history, base, &run.metadata, report, changes.as_ref());
         observations.add(i, &placed);
         writer.write(i, &ids[i], in_history, base, &run.metadata, placed)?;

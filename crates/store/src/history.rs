@@ -4,6 +4,7 @@
 //! starts from those of its base. See the module docs of the crate for the rules.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
 use std::rc::Rc;
 
 use mutrends_archive::{Mode, RunMetadata};
@@ -124,6 +125,41 @@ struct Current {
     mutants: Vec<Option<usize>>,
 }
 
+/// What a full or incremental run says about the mutants of the base that have no partner in it.
+struct Rest<'a> {
+    run_dir: &'a str,
+    /// The files of the report that can be used.
+    reported: &'a HashSet<String>,
+    skipped: &'a [SkippedFile],
+    changes: Option<&'a Changes>,
+}
+
+impl Rest<'_> {
+    /// Whether such a mutant may still be in the file that the base has at `path`. It isn't if the
+    /// report has the file, or if git lists the file as changed and the report leaves it out, since
+    /// engines do that with a file that has no mutants left.
+    fn may_be_left_at(&self, path: &str) -> bool {
+        let mut now = path;
+        let mut changed = false;
+        if let Some(changes) = self.changes {
+            let renamed = changes.renamed.iter().find(|rename| rename.from == path);
+            let has = |paths: &[String]| paths.iter().any(|changed| changed == path);
+            if let Some(renamed) = renamed {
+                now = &renamed.to;
+            } else if has(&changes.deleted) {
+                return false;
+            }
+            changed = renamed.is_some() || has(&changes.modified);
+        }
+        if self.reported.contains(now) {
+            return false;
+        }
+        // The report has nothing to say about a file that was skipped or is outside its directory.
+        let skipped = self.skipped.iter().any(|file| file.path == now);
+        !changed || skipped || !Path::new(now).starts_with(self.run_dir)
+    }
+}
+
 /// The history of the runs added so far.
 pub(crate) struct History {
     mutants: usize,
@@ -179,13 +215,23 @@ impl History {
             .iter()
             .flat_map(|(path, file)| file.mutants.iter().map(|&mutant| (mutant, &**path)))
             .collect();
+        let reported: HashSet<String> = current.iter().map(|file| file.path.clone()).collect();
+        let rest = Rest {
+            run_dir: &metadata.run_dir,
+            reported: &reported,
+            skipped: &skipped,
+            changes,
+        };
         for file in &mut current {
-            // A mutant that the base has at another path is there, not here. One that a partial
-            // report leaves out may still be there too, on another line than in the earlier run.
+            // A mutant that the base has at another path is there, not here, unless the report shows
+            // that it's gone from there. One that a partial report leaves out may still be there too,
+            // on another line than in the earlier run.
             let path = file.path.clone();
             let elsewhere = |mutant| {
                 let at = in_base.get(&mutant);
-                at.is_some_and(|&at| metadata.mode == Mode::Diff || at != path)
+                at.is_some_and(|&at| {
+                    metadata.mode == Mode::Diff || at != path && rest.may_be_left_at(at)
+                })
             };
             self.find_by_source(file, engine, elsewhere, &mut taken);
         }

@@ -77,8 +77,9 @@
 //! - The `fuzzy_key` takes mutants for the same whose code only differs in the indentation of the
 //!   lines after the first, such as in a template literal, where that changes the value. The same
 //!   goes for their `replacement` or `description`. If an engine has two mutants at the same place
-//!   that only differ like that, and a partial report leaves out one of them, the other can get its
-//!   history.
+//!   that only differ like that, and the file changes, they pair in the order of the reports. So
+//!   they trade their histories if a report has them in another order, and if a partial report leaves
+//!   out one of them, the other can get its history.
 //! - Tree-sitter can recover from a syntax error in another way if the line endings differ. Then
 //!   mutants after the error can get another node type or function, and with it other IDs. Engines
 //!   rarely have mutants in such a file, since they parse it too.

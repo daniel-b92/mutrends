@@ -288,6 +288,15 @@ fn run_rebuild(main: &str) -> Result<(), Box<dyn Error>> {
             first.reason
         );
     }
+    if summary.uncompared > 0 {
+        let _ = writeln!(
+            io::stderr(),
+            "warning: git can't compare the commits of {} with those of the runs before, so \
+             mutants of renamed files or moved code may have lost their history there. The \
+             repository may be a shallow clone.",
+            count(summary.uncompared, "run")
+        );
+    }
     if let Some(first) = summary.unchecked.first() {
         let _ = writeln!(
             io::stderr(),

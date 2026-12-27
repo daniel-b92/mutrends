@@ -161,8 +161,10 @@ It loses its history and shows up as a new mutant when:
 
 mutrends doesn't guess whether a mutant on a changed line is still the same one: a lost history is
 better than one that belongs to another mutant. If a commit is reverted and a file has exactly the
-source of an earlier run again, its mutants get their old history back. Only if some of them are
-identical, one of these can still count as new.
+source of an earlier run again, its mutants get their old history back in the next full or
+incremental run. There are rare exceptions: if some of them are identical, one of these can still
+count as new, one that had already lost its history when its code moved can keep the newer one, and
+one whose code moved to another file and was then deleted there can count as new.
 
 Rarely, a mutant's history goes to the wrong mutant: when some lines read the same and one of them is
 deleted, moved or a new copy, when a function is deleted and a new one next to it has some of the

@@ -256,6 +256,11 @@ fn warns_if_git_cannot_tell_whether_code_is_still_there() {
         "{summary}"
     );
     let warnings = String::from_utf8(out.stderr).unwrap();
+    let (uncompared, warnings) = warnings.split_once('\n').unwrap();
+    assert!(
+        uncompared.starts_with("warning: git can't compare the commits of 1 run with those of "),
+        "{uncompared}"
+    );
     assert!(
         warnings.starts_with(
             "warning: git can't tell whether the code of 1 file is still there, so its mutants \

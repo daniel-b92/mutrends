@@ -114,6 +114,68 @@ fn a_function_keeps_its_mutants_when_it_moves_to_another_file_and_back() {
 }
 
 #[test]
+fn a_reverted_move_out_of_a_file_without_other_mutants_gives_the_mutants_back() {
+    let moving = function("moving", &[A, B]);
+    let staying = function("staying", &[C]);
+    let other = function("other", &["n();"]);
+    let both = format!("{staying}{moving}");
+    let moved = format!("{other}{moving}");
+    let repo = Repo::new();
+    let first = repo.commit(&[("a.js", Some(&both)), ("b.js", Some(&other))]);
+    repo.history.add(run(&first, ""), &[file("a.js", &both)]);
+    let second = repo.commit(&[("a.js", Some(&staying)), ("b.js", Some(&moved))]);
+    let files = [file("a.js", &staying), file("b.js", &moved)];
+    repo.history.add(run(&second, &first), &files);
+    // StrykerJS leaves `b.js` out again.
+    let third = repo.commit(&[("a.js", Some(&both)), ("b.js", Some(&other))]);
+    repo.history
+        .add(run(&third, &second), &[file("a.js", &both)]);
+
+    let db = repo.rebuild();
+
+    let before = db.mutants(0, "a.js", &both);
+    let after = db.mutants(1, "b.js", &moved);
+    assert_eq!((after[A], after[B]), (before[A], before[B]));
+    assert_eq!(db.mutants(2, "a.js", &both), before);
+    assert_eq!(rows(&db), at("a.js", &[2, 5, 6]));
+}
+
+#[test]
+fn a_copy_takes_no_mutant_from_a_changed_file_that_the_report_does_not_cover() {
+    let moving = function("moving", &[A, B]);
+    let staying = function("staying", &[C]);
+    let both = format!("{staying}{moving}");
+    let edited = format!("{moving}{}", function("other", &["n();"]));
+    for skipped in [false, true] {
+        let repo = Repo::new();
+        let first = repo.commit(&[("a/x.js", Some(&both))]);
+        repo.history.add(run(&first, ""), &[file("a/x.js", &both)]);
+        let second = repo.commit(&[("a/x.js", Some(&staying)), ("b/y.js", Some(&moving))]);
+        let files = [file("a/x.js", &staying), file("b/y.js", &moving)];
+        repo.history.add(run(&second, &first), &files);
+        // `moving` is copied back, and `b/y.js` still has it.
+        let third = repo.commit(&[("a/x.js", Some(&both)), ("b/y.js", Some(&edited))]);
+        if skipped {
+            let mut report = common::report(&[file("a/x.js", &both), file("b/y.js", &edited)]);
+            let mutant = &mut report["files"]["b/y.js"]["mutants"][0];
+            mutant["location"]["end"]["line"] = 999.into();
+            let report = report.to_string();
+            repo.history
+                .add_report(run(&third, &second), report.as_bytes());
+        } else {
+            repo.history
+                .add(run(&third, &second).dir("a"), &[file("x.js", &both)]);
+        }
+
+        let db = repo.rebuild();
+
+        assert_eq!(db.summary.skipped.len(), usize::from(skipped));
+        let copy = db.mutants(2, "a/x.js", &both);
+        assert!(db.is_new(2, copy[A]) && db.is_new(2, copy[B]), "{skipped}");
+    }
+}
+
+#[test]
 fn a_function_that_leaves_a_file_without_mutants_has_new_ones() {
     let moving = function("moving", &[A, B]);
     let staying = function("staying", &["n();"]);
@@ -375,7 +437,8 @@ fn without_git_a_renamed_file_has_new_mutants() {
     let second = rename(&repo, "a.js", "b.js", &source);
     repo.history
         .add(run(&second, &first), &[file("b.js", &source)]);
-    let new_and_old = |db: common::Db| {
+    let new_and_old = |db: common::Db, uncompared: usize| {
+        assert_eq!(db.summary.uncompared, uncompared);
         let after = db.mutants(1, "b.js", &source);
         assert!(db.is_new(1, after[A]) && db.is_new(1, after[B]));
         assert_eq!(
@@ -384,7 +447,8 @@ fn without_git_a_renamed_file_has_new_mutants() {
         );
     };
 
-    new_and_old(repo.history.rebuild());
+    // That is what the caller chose, so nothing is counted.
+    new_and_old(repo.history.rebuild(), 0);
 
     let clone = TempDir::new().unwrap();
     let url = format!("file://{}", repo.dir.path().display());
@@ -393,7 +457,7 @@ fn without_git_a_renamed_file_has_new_mutants() {
         &["clone", "-q", "--depth", "1", &url, "."],
         "",
     );
-    new_and_old(repo.history.rebuild_in(clone.path()));
+    new_and_old(repo.history.rebuild_in(clone.path()), 1);
 }
 
 #[test]

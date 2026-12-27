@@ -374,8 +374,7 @@ archive nor SQLite.
     says for how many files and names the first.
   - On the 14 reports of task 5: 760 mutants leave the state, 120 of files deleted in #558 and 640
     of the files that #564 renamed (before task 13 followed renames). It then has the 23,153 mutants
-    of the last report. The other
-    tables don't change, and a rebuild still takes about 3 s.
+    of the last report. The other tables don't change, and a rebuild still takes about 3 s.
 
 **D: Follow mutants across files**
 - [x] **13. Match across files:** pair the mutants left unmatched in files that were renamed,
@@ -392,11 +391,11 @@ archive nor SQLite.
     deleted one (see task 10).
   - `current_state` follows renames, but not moved blocks, for changes that only a `diff` run
     covers. Those mutants are missing until the next full or incremental run.
-  - On the 14 reports of task 5: the 640 mutants of the 20 files that #564 renamed match, and 885
-    more through moved blocks, of 428 in #552, 208 in #556 and 157 in #565. The matches at the same
+  - On the 14 reports of task 5: the 640 mutants of the 20 files that #564 renamed match, and 888
+    more through moved blocks, of 428 in #552, 208 in #556 and 160 in #565. The matches at the same
     path are unchanged. All blocks of 3 to 5 lines and a random sample of 30 places of the larger
     ones were reviewed: all were the same code, moved. A rebuild still takes about 3 s, `mutants`
-    has 24,410 rows instead of 25,935, and `current_state` the same 23,153.
+    has 24,407 rows instead of 25,935, and `current_state` the same 23,153.
 
 **E: Other platforms**
 - [x] **14. CI on Windows and macOS** – *needs nothing, do it before 11*

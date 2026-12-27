@@ -210,6 +210,96 @@ fn a_rename_that_the_matching_does_not_see_leaves_no_mutant_twice() {
 }
 
 #[test]
+fn a_file_that_was_renamed_twice_is_once_in_the_state() {
+    let (repo, first) = one_file();
+    let source = source();
+    let second = rename(&repo, "a.js", "b.js", &source);
+    // As above: the matching misses this rename, so the history has both paths.
+    repo.history.add(run(&second, &first).dir("other"), &[]);
+    repo.history
+        .add(run(&second, &first), &[file("b.js", &source)]);
+    // Both lead to `c.js`, which the history doesn't have yet.
+    let third = rename(&repo, "b.js", "c.js", &source);
+    repo.history
+        .add(run(&third, &second).diff(), &[file("c.js", &source)]);
+
+    assert_eq!(rows(&repo.rebuild()), at("b.js", &[2, 3]));
+}
+
+#[test]
+fn a_deleted_file_does_not_retire_one_that_takes_its_path() {
+    let repo = Repo::new();
+    let (source, old) = (source(), function("old", &[C, "n();", "m();"]));
+    let first = repo.commit(&[("b.js", Some(&old))]);
+    repo.history.add(run(&first, ""), &[file("b.js", &old)]);
+    let second = repo.commit(&[("b.js", None), ("a.js", Some(&source))]);
+    repo.history
+        .add(run(&second, &first), &[file("a.js", &source)]);
+    // The history still has the deleted `b.js`, but `a.js` was reported later.
+    let third = rename(&repo, "a.js", "b.js", &source);
+    repo.history
+        .add(run(&third, &second).diff(), &[file("b.js", &source)]);
+
+    assert_eq!(rows(&repo.rebuild()), at("a.js", &[2, 3]));
+}
+
+#[test]
+fn a_copy_of_code_whose_renamed_file_is_not_reported_is_new() {
+    let (repo, first) = one_file();
+    let source = source();
+    let copy = format!("{}{source}", function("other", &["n();", "m();"]));
+    let files = [
+        ("a.js", None),
+        ("b.js", Some(source.as_str())),
+        ("c.js", Some(copy.as_str())),
+    ];
+    let second = repo.commit(&files);
+    repo.history
+        .add(run(&second, &first), &[file("c.js", &copy)]);
+    let third = repo.commit(&[("README.md", Some("read me\n"))]);
+    let files = [file("b.js", &source), file("c.js", &copy)];
+    repo.history.add(run(&third, &second), &files);
+
+    let db = repo.rebuild();
+
+    let after = db.mutants(1, "c.js", &copy);
+    assert!(db.is_new(1, after[A]) && db.is_new(1, after[B]));
+    assert_eq!(db.mutants(2, "c.js", &copy), after);
+}
+
+#[test]
+fn two_functions_that_end_the_same_way_can_move_to_different_files() {
+    let repo = Repo::new();
+    let end = "return v > 0;";
+    let first_function = function("first", &[A, end]);
+    let second_function = function("second", &[B, "n();", "m();"]);
+    let other = function("other", &["k();", end]);
+    // So much else that git doesn't take the old file for one of the new ones.
+    let filler = |name: &str| -> String { (0..40).map(|i| format!("{name}({i});\n")).collect() };
+    let old = format!("{}{first_function}\n{second_function}", filler("before"));
+    let new = format!("{}{other}\n{second_function}", filler("after"));
+    let first = repo.commit(&[("a.js", Some(&old))]);
+    repo.history.add(run(&first, ""), &[file("a.js", &old)]);
+    let files = [
+        ("a.js", None),
+        ("b.js", Some(first_function.as_str())),
+        ("c.js", Some(new.as_str())),
+    ];
+    let second = repo.commit(&files);
+    let files = [file("b.js", &first_function), file("c.js", &new)];
+    repo.history.add(run(&second, &first), &files);
+
+    let db = repo.rebuild();
+
+    let before = db.mutants(0, "a.js", &old);
+    let first = db.mutants(1, "b.js", &first_function);
+    assert_eq!((first[A], first[end]), (before[A], before[end]));
+    let second = db.mutants(1, "c.js", &new);
+    assert_eq!(second[B], before[B]);
+    assert!(db.is_new(1, second[end]));
+}
+
+#[test]
 fn a_copy_at_the_old_path_takes_no_mutant_from_the_new_one() {
     for with_the_new_path in [false, true] {
         let (repo, first) = one_file();

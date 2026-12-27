@@ -21,11 +21,12 @@
 //!
 //! It says which files changed. Without it, mutants only match at the same path. With it, the
 //! mutants that stay unmatched are split into those inside a changed hunk, which are expected, and
-//! those outside every hunk, which are listed one by one: each of them is worth a look. Without `--histogram`, git can take other lines for unchanged than `match_files` does. With
-//! it, that is rare, but still possible if many lines repeat. The same goes for `-U0`: git then cuts
-//! off the common end of both files before it compares them, and can place a hunk near that cut on
-//! other lines than `match_files` does. More unchanged lines than with `-U1` do no harm.
-//! `GIT_DIFF_OPTS` would override the number.
+//! those outside every hunk, which are listed one by one: each of them is worth a look. Without
+//! `--histogram`, git can take other lines for unchanged than `match_files` does. With it, that is
+//! rare, but still possible if many lines repeat. The same goes for `-U0`: git then cuts off the
+//! common end of both files before it compares them, and can place a hunk near that cut on other
+//! lines than `match_files` does. More unchanged lines than with `-U1` do no harm. `GIT_DIFF_OPTS`
+//! would override the number.
 //!
 //! The other options override the user's git config and attributes: without the indent heuristic,
 //! git can place a hunk on other lines, too, and paths need their prefixes and must be relative to

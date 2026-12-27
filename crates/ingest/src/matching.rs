@@ -22,16 +22,19 @@
 //! other, removed from one file and added to another.
 //!
 //! - Only files that [`Changes`] lists take part. Lines are removed from deleted files and from
-//!   modified ones that the report has, and added to added and modified files. A modified file that
-//!   the report leaves out is unknown, not empty.
+//!   modified or renamed ones that the report has, and added to added and modified files. A modified
+//!   or renamed file that the report leaves out is unknown, not empty.
 //! - The line diff says which lines of a file are removed and added. For a renamed file, it compares
 //!   the old path with the new one.
 //! - A block grows from 3 lines that are only once among all removed lines and only once among all
 //!   added ones, in both directions while the lines are the same.
 //! - Lines are the same if they only differ in their indentation, and all lines of a block shift by
 //!   the same width. Blank lines fit any shift.
-//! - A block needs 20 letters and digits, the minimum of `git diff --color-moved`. A line that is in
-//!   two blocks belongs to none.
+//! - A block needs 20 letters and digits, the minimum of `git diff --color-moved`.
+//! - A line that is in two blocks belongs to none, with one exception: the block of a function also
+//!   grows over the end of the one above it, if another function above its new place, or its old one,
+//!   ends the same way. Lines up to a closing bracket whose code starts in only one of the two blocks
+//!   belong to that one. The indentation says where it starts.
 //! - A mutant pairs if all its lines are in the block, and it has the same `fuzzy_key` at the same
 //!   place in them.
 //!
@@ -56,10 +59,12 @@
 //!   path and at its new one, if git takes it for renamed.
 //! - **A function that moves to another file keeps its mutants**, also with another indentation: if
 //!   it moves below the code of that file, or into a new one, its first line is in no other code,
-//!   and it has 20 letters and digits. None of its mutants goes to another one.
+//!   and it has at least 3 lines and 20 letters and digits. So do several that follow each other, also
+//!   if they move to different files, if those that move to the same one shift by the same width. None
+//!   of their mutants goes to another one.
 //! - **Nothing pairs across files** if the block stays in the old file, if a second file reads the
 //!   same as the one it is in, before or after, if [`Changes`] doesn't list one of the two files, or
-//!   if the report leaves out the modified file the block was in.
+//!   if the report leaves out the modified or renamed file the block was in.
 //! - **A mutant on a changed line has no partner.** The lines of two partners read the same, apart
 //!   from an indentation that all of them shift by, and both mutants are at the same place in them.
 //! - No mutant has two partners, and `changes` don't change which ones pair at the same path.
@@ -278,13 +283,16 @@ fn match_moved<'a>(
         .map(|rename| (rename.to.as_str(), rename.from.as_str()))
         .collect();
 
-    // The files that lines can have moved from, and to. A modified file that the report leaves
-    // out is unknown, not empty.
+    // The files that lines can have moved from, and to. A modified or renamed file that the report
+    // leaves out is unknown, not empty.
+    let now = |path: &str| after.get(path).or_else(|| after.get(renamed_to.get(path)?));
     let sources: Vec<(&str, &Mutants)> = before
         .iter()
         .map(|(&path, file)| (path, file))
         .filter(|&(path, _)| {
-            deleted.contains(path) || modified.contains(path) && after.contains_key(path)
+            let gone = deleted.contains(path) && !renamed_to.contains_key(path);
+            let changed = deleted.contains(path) || modified.contains(path);
+            gone || changed && now(path).is_some()
         })
         .collect();
     let targets: Vec<(&str, &Mutants)> = after
@@ -308,9 +316,8 @@ fn match_moved<'a>(
     let removed: Vec<Changed> = sources
         .iter()
         .map(|&(path, file)| {
-            let now = after.get(path).or_else(|| after.get(renamed_to.get(path)?));
             let old = &file.source.text;
-            match now {
+            match now(path) {
                 Some(now) => Changed::removed(old, &Unchanged::between(old, &now.source.text)),
                 None => Changed::all(old),
             }

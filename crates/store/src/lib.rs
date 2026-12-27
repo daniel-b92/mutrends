@@ -52,14 +52,15 @@
 //! **Which mutants:** those the history has after the tip, which includes those of the files that
 //! later runs of the chain left out, except the **retired** ones: git shows that their code is gone
 //! or changed at the head. For each file, the commit of the run that reported it last is compared
-//! with the head:
+//! with the head. If that leads several files of an engine to the same path, as when the matching
+//! missed a rename, only the mutants of the one that was reported last stay, and the others are all
+//! retired. For that one:
 //!
 //! | Git shows | Mutants of the file |
 //! |---|---|
 //! | the same commit, or that the file didn't change | stay |
 //! | that the file is deleted, or a submodule replaced it | are all retired |
-//! | that the file is renamed, and the history has a file of the engine at the new path | are all retired |
-//! | that it is renamed otherwise | as for one that changed, compared with the file at the new path |
+//! | that the file is renamed | as for one that changed, compared with the file at the new path |
 //! | that it changed, and at the reporting commit it has the report's source | those on lines that changed or are no longer together are retired |
 //! | that it changed, but it had other content than the report's source, as with Git LFS | stay, unchecked |
 //! | no answer: the repository doesn't have or can't read a commit or the file, or it is a symlink there | stay, unchecked |
@@ -110,9 +111,11 @@
 //! - No run has a mutant twice, and after no run does the history have one at two paths.
 //! - Every mutant that the history has after the tip is in `current_state` once, unless it is
 //!   retired, and no other.
-//! - A mutant is only retired if git shows that its file is deleted, or renamed to a path that the
-//!   history has a file at, or that its lines changed or are no longer together, between the commit
-//!   that reported it last and the head.
+//! - A mutant is only retired if git shows that its file is deleted, or that its lines changed or are
+//!   no longer together, between the commit that reported it last and the head, or that a file that
+//!   was reported later is at the same path at the head.
+//! - The mutants of a renamed file are in `current_state` at one path only, as far as git can tell
+//!   where the file is at the head.
 //! - `tested_run_id` never names a run that reused the result.
 //! - The tip is never of a commit that is an ancestor of that of another run in the history that
 //!   nothing continues in that sense, as far as the parents are known.
@@ -249,8 +252,8 @@
 //!   file count as new if it was renamed before the base's commit, after its last report: the base
 //!   can be a run of another engine or run directory, such as another package of the same commit.
 //! - A rename or a moved block between commits that the repository doesn't have isn't seen. The
-//!   mutants of the new path are then new, and those of the old one can stay beside them,
-//!   unchecked.
+//!   mutants of the new path are then new, and those of the old one can stay beside them. At least
+//!   one of the two files is unchecked.
 //! - If a file is renamed, then deleted, and later restored at its first path, its mutants count as
 //!   new: the history still has them at the other path.
 //! - In a `diff` run, a mutant that isn't on an unchanged line is never taken for one that the base
@@ -271,7 +274,7 @@ mod history;
 mod lineage;
 mod retire;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -666,9 +669,28 @@ fn fill(
     if let (Some(tip), Some(head)) = (lineage.tip, lineage.head) {
         let mut retirement = Retirement::new(commits, &runs[head].commit);
         let mut unchecked = BTreeMap::new();
+        // If a rename was missed, the history has the file at both paths. So of the files that are at
+        // the same path at the head, only the one that was reported last is still there.
+        let mut place = vec![0; runs.len()];
+        for (i, &run) in lineage.order.iter().enumerate() {
+            place[run] = i;
+        }
+        let mut last: HashMap<(&str, String), (usize, bool, &str)> = HashMap::new();
+        for (engine, path, file) in history.files_after(tip) {
+            let reported = &runs[file.run].commit;
+            if let Some(now) = retirement.path_at_head(path, reported) {
+                let candidate = (place[file.run], now == path, path);
+                let last = last.entry((engine, now)).or_insert(candidate);
+                *last = candidate.max(*last);
+            }
+        }
+        let current: HashSet<(&str, &str)> = last
+            .into_iter()
+            .map(|((engine, _), (.., path))| (engine, path))
+            .collect();
         for (engine, path, file) in history.files_after(tip) {
             // Nothing of it is in the state, so it must not count as unchecked.
-            if file.mutants.is_empty() {
+            if file.mutants.is_empty() || !current.contains(&(engine, path)) {
                 continue;
             }
             let mutants = Mutants {
@@ -676,9 +698,8 @@ fn fill(
                 fingerprints: &file.fingerprints,
             };
             let reported = &runs[file.run].commit;
-            let has = |path: &str| history.has_file(tip, engine, path);
             let stays = retirement
-                .stays(path, reported, &mutants, has)
+                .stays(path, reported, &mutants)
                 .unwrap_or_else(|reason| {
                     unchecked.entry(path.to_string()).or_insert(reason);
                     vec![true; file.mutants.len()]

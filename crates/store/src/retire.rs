@@ -27,27 +27,24 @@ impl<'a> Retirement<'a> {
         }
     }
 
-    /// Whether each of the `mutants` of the file at `path` is still there at the head. They are as
-    /// the commit `reported` had the file, according to its report.
-    ///
-    /// A renamed file is compared with the one at its new path, unless the state `has` one there.
-    /// Then the mutants of that one are the current ones, and none of these stay.
-    ///
-    /// If git can't tell, the error says why.
-    pub(crate) fn stays(
-        &mut self,
-        path: &str,
-        reported: &'a str,
-        mutants: &Mutants,
-        has: impl Fn(&str) -> bool,
-    ) -> Result<Vec<bool>, String> {
-        let all = |stays| Ok(vec![stays; mutants.fingerprints.len()]);
-        let Some(commits) = self.commits else {
-            return all(true);
+    /// Where the file is at the head that the commit `reported` had at `path`: `None` if it is
+    /// deleted. If git can't tell, it counts as still there: [`Retirement::stays`] says why.
+    pub(crate) fn path_at_head(&mut self, path: &str, reported: &'a str) -> Option<String> {
+        let changes = match self.changes(reported) {
+            Ok(Some(changes)) if lists(&changes.deleted, path) => changes,
+            _ => return Some(path.to_string()),
         };
-        let head = self.head;
+        renamed_to(changes, path).map(str::to_string)
+    }
+
+    /// What differs between the commit `reported` and the head. `None` if they are the same, or if
+    /// there is no repository. If git can't tell, the error says why.
+    fn changes(&mut self, reported: &'a str) -> Result<Option<&Changes>, String> {
+        let (Some(commits), head) = (self.commits, self.head) else {
+            return Ok(None);
+        };
         if reported == head {
-            return all(true);
+            return Ok(None);
         }
         let changes = self.changes.entry(reported).or_insert_with(|| {
             let changes = commits.changes(reported, head).map_err(|e| e.to_string())?;
@@ -58,19 +55,39 @@ impl<'a> Retirement<'a> {
                 )
             })
         });
-        let changes = changes.as_ref().map_err(String::clone)?;
-        let lists = |files: &[String]| files.binary_search_by(|file| file.as_str().cmp(path));
-        // Where the file is at the head.
-        let mut now = path;
-        if lists(&changes.deleted).is_ok() {
-            let renamed = &changes.renamed;
-            match renamed.binary_search_by(|rename| rename.from.as_str().cmp(path)) {
-                Ok(i) if !has(&renamed[i].to) => now = &renamed[i].to,
-                _ => return all(false),
-            }
-        } else if lists(&changes.modified).is_err() {
+        changes.as_ref().map(Some).map_err(String::clone)
+    }
+
+    /// Whether each of the `mutants` of the file at `path` is still there at the head. They are as
+    /// the commit `reported` had the file, according to its report. A renamed file is compared with
+    /// the one at its new path.
+    ///
+    /// If git can't tell, the error says why.
+    pub(crate) fn stays(
+        &mut self,
+        path: &str,
+        reported: &'a str,
+        mutants: &Mutants,
+    ) -> Result<Vec<bool>, String> {
+        let all = |stays| Ok(vec![stays; mutants.fingerprints.len()]);
+        let head = self.head;
+        let Some(commits) = self.commits else {
             return all(true);
-        }
+        };
+        let Some(changes) = self.changes(reported)? else {
+            return all(true);
+        };
+        // Where the file is at the head.
+        let now = if lists(&changes.deleted, path) {
+            match renamed_to(changes, path) {
+                Some(now) => now,
+                None => return all(false),
+            }
+        } else if lists(&changes.modified, path) {
+            path
+        } else {
+            return all(true);
+        };
 
         let read = |commit: &str, path: &str| -> Result<Source, String> {
             let content = commits.file(commit, path).map_err(|e| e.to_string())?;
@@ -91,4 +108,17 @@ impl<'a> Retirement<'a> {
         }
         Ok(on_unchanged_lines(mutants, &read(head, now)?))
     }
+}
+
+/// Whether the sorted `files` have the one at `path`.
+fn lists(files: &[String], path: &str) -> bool {
+    let found = files.binary_search_by(|file| file.as_str().cmp(path));
+    found.is_ok()
+}
+
+/// The new path of the file that was at `path`, if it is renamed.
+fn renamed_to<'a>(changes: &'a Changes, path: &str) -> Option<&'a str> {
+    let renamed = &changes.renamed;
+    let found = renamed.binary_search_by(|rename| rename.from.as_str().cmp(path));
+    found.ok().map(|i| renamed[i].to.as_str())
 }

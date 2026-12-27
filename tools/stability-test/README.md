@@ -42,10 +42,10 @@ The report still has each file's source and each mutant's location, mutator and 
 | `results/measure/<a>..<b>.renames` | The renames that `git diff -M` detects, which `match_reports` reads |
 
 `measure.sh` prints one line per pair. The **same-path** rate decides the checkpoint. Outside their
-own path, mutants only match in a file that git takes for renamed (`renamed`) or in lines that
-moved to another file (`moved`). The mutants of files that only one report has are counted in `only-old` and `only-new`, also those that match
-through a rename. A file of an unsupported type, such as `App.vue`, is skipped: its mutants are
-counted apart, and `skipped` is the number of such files.
+own path, mutants only match in a file that git takes for renamed (`renamed`) or in lines that moved
+to another file (`moved`). The mutants of files that only one report has are counted in `only-old`
+and `only-new`, also those that match through a rename. A file of an unsupported type, such as
+`App.vue`, is skipped: its mutants are counted apart, and `skipped` is the number of such files.
 
 ## Setup
 
@@ -85,9 +85,9 @@ hunks.
 | 08..09  | #562  | 23,108 | 23,108 | 23,108  | 0       | 0     | 100.00%   | 0        | 0        | 0       | 0       |
 | 09..10  | #563  | 23,108 | 23,105 | 23,071  | 0       | 0     | 99.84%    | 0        | 0        | 0       | 0       |
 | 10..11  | #564  | 23,105 | 23,073 | 22,901  | 640     | 45    | 98.89%    | 640      | 782      | 0       | 0       |
-| 11..12  | #565  | 23,073 | 23,080 | 23,055  | 0       | 157   | 99.24%    | 0        | 181      | 0       | 0       |
+| 11..12  | #565  | 23,073 | 23,080 | 23,058  | 0       | 160   | 99.24%    | 0        | 181      | 0       | 0       |
 | 12..13  | #567  | 23,080 | 23,153 | 23,021  | 0       | 0     | 99.74%    | 0        | 54       | 0       | 0       |
-| 00..13  | all   | 22,831 | 23,153 | 21,702  | 640     | 803   | 91.79%    | 760      | 2,396    | 0       | 0       |
+| 00..13  | all   | 22,831 | 23,153 | 21,705  | 640     | 806   | 91.79%    | 760      | 2,396    | 0       | 0       |
 
 - *Renamed*: matches in a file that git takes for renamed.
 - *Moved*: matches in another file that the lines of the mutant moved to.
@@ -140,7 +140,7 @@ but is rare here. A renamed function only affects the mutants on the line with i
 | #556 | 339 left, 331 of them `collectionItemProvider.ts`; 297 came in 5 new files | 208 |
 | #558 | 120 in 2 deleted files, 357 in 5 new ones, mostly new code (the server's collection model) | 29 |
 | #564 | 20 renames (11 source files, 9 tests): 640 mutants only before, 782 only after | 640 (renames), 45 (blocks) |
-| #565 | functions extracted from `server.ts`: 175 lost at their path | 157 |
+| #565 | functions extracted from `server.ts`: 175 lost at their path | 160 |
 
 A moved mutant is not found if its lines changed on the way, such as `this.logger` that became
 `logger`, or if its block is not clear enough.
@@ -150,7 +150,7 @@ reviewed, from the consecutive pairs: each was the same code, moved. So the mini
 stays.
 
 A rebuild of the 14 reports with their repository takes about 3 s, as before. The table `mutants`
-has 24,410 rows instead of 25,935, and `current_state` the same 23,153 mutants.
+has 24,407 rows instead of 25,935, and `current_state` the same 23,153 mutants.
 
-From the first commit to the last, 95.06% of all mutants keep their history (88.73% with neither
+From the first commit to the last, 95.07% of all mutants keep their history (88.73% with neither
 renames nor moved blocks).

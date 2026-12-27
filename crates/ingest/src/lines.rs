@@ -107,7 +107,8 @@ const LETTERS_AND_DIGITS: usize = 20;
 /// - A block grows from [`SEED`] lines that are only once among all removed lines and only once
 ///   among all added ones, in both directions while the lines are the same.
 /// - It needs [`LETTERS_AND_DIGITS`].
-/// - A line that is in two blocks belongs to none.
+/// - A line that is in two blocks belongs to none, unless it ends code that starts in only one of
+///   them: then it belongs to that one. See [`end_of_code_above`].
 ///
 /// A block can also be within a file. It is up to the caller whether that is a move.
 pub(crate) struct MovedBlocks {
@@ -126,6 +127,7 @@ struct Block {
     from: At,
     /// Its first line, among the added ones.
     to: At,
+    lines: usize,
     /// How many bytes its indentation grew by.
     shift: isize,
 }
@@ -163,38 +165,55 @@ impl MovedBlocks {
         };
         let (before, after) = (count(removed), count(added));
 
-        let owners = |files: &[Changed]| -> Vec<Vec<Owner>> {
-            let files = files.iter();
-            files
-                .map(|file| vec![Owner::Nobody; file.lines.len()])
-                .collect()
-        };
-        let mut moved = Self {
-            blocks: Vec::new(),
-            from: owners(removed),
-            to: owners(added),
-        };
-        // The pairs of lines that a block has grown over. Seeds there would give the same block.
+        let mut blocks = Vec::new();
+        // The pairs of lines that a block has grown over. A seed of such pairs would give the same
+        // block. One of them isn't enough: a blank line fits any shift, so it can be at the end of a
+        // block with another one.
         let mut grown: HashSet<(At, At)> = HashSet::new();
         for (from, seed) in seeds(removed) {
             let (Some(&(1, _)), Some(&(1, to))) = (before.get(&seed), after.get(&seed)) else {
                 continue;
             };
-            if !grown.contains(&(from, to)) {
-                moved.grow(removed, added, (from, to), &mut grown);
+            let line = |n: usize| ((from.0, from.1 + n), (to.0, to.1 + n));
+            if (0..SEED).all(|n| grown.contains(&line(n))) {
+                continue;
+            }
+            let (block, letters_and_digits) = Self::grow(removed, added, (from, to));
+            for n in 0..block.lines {
+                let (from, to) = (block.from, block.to);
+                grown.insert(((from.0, from.1 + n), (to.0, to.1 + n)));
+            }
+            if letters_and_digits >= LETTERS_AND_DIGITS {
+                blocks.push(block);
             }
         }
-        moved
+        Self::cut_shared_ends(&mut blocks, removed, added);
+
+        let owners = |files: &[Changed], start: fn(&Block) -> At| -> Vec<Vec<Owner>> {
+            let mut owners: Vec<_> = files
+                .iter()
+                .map(|file| vec![Owner::Nobody; file.lines.len()])
+                .collect();
+            for (i, block) in blocks.iter().enumerate() {
+                let (file, first) = start(block);
+                for owner in &mut owners[file][first..first + block.lines] {
+                    *owner = match owner {
+                        Owner::Nobody => Owner::One(i),
+                        Owner::One(_) | Owner::Several => Owner::Several,
+                    };
+                }
+            }
+            owners
+        };
+        let (from, to) = (
+            owners(removed, |block| block.from),
+            owners(added, |block| block.to),
+        );
+        Self { blocks, from, to }
     }
 
-    /// Adds the block around a seed that starts at these lines.
-    fn grow(
-        &mut self,
-        removed: &[Changed],
-        added: &[Changed],
-        (from, to): (At, At),
-        grown: &mut HashSet<(At, At)>,
-    ) {
+    /// The block around a seed that starts at these lines, and how many letters and digits it has.
+    fn grow(removed: &[Changed], added: &[Changed], (from, to): (At, At)) -> (Block, usize) {
         let (old, new) = (&removed[from.0], &added[to.0]);
         let shift = (0..SEED).find_map(|i| {
             let indentation = |file: &Changed, line: usize| code(file.lines[line]).1;
@@ -214,33 +233,50 @@ impl MovedBlocks {
         let below = (SEED..).take_while(|&n| same(from.1 + n, to.1 + n)).count();
         let (start, end) = ((from.0, from.1 - above), from.1 + SEED + below);
         let to = (to.0, to.1 - above);
-
-        let lines = end - start.1;
-        for n in 0..lines {
-            grown.insert(((start.0, start.1 + n), (to.0, to.1 + n)));
-        }
         let letters_and_digits = old.lines[start.1..end]
             .iter()
             .flat_map(|line| line.chars())
             .filter(|c| c.is_alphanumeric())
             .count();
-        if letters_and_digits < LETTERS_AND_DIGITS {
-            return;
-        }
-        let block = self.blocks.len();
-        let own = |owner: &mut Owner| {
-            *owner = match owner {
-                Owner::Nobody => Owner::One(block),
-                Owner::One(_) | Owner::Several => Owner::Several,
-            };
-        };
-        self.from[start.0][start.1..end].iter_mut().for_each(own);
-        self.to[to.0][to.1..to.1 + lines].iter_mut().for_each(own);
-        self.blocks.push(Block {
+        let block = Block {
             from: start,
             to,
+            lines: end - start.1,
             shift,
-        });
+        };
+        (block, letters_and_digits)
+    }
+
+    /// Takes the lines that two blocks share from the lower one, if they end code that starts in the
+    /// upper one. Two functions often end the same way, so a block of a function also grows over the
+    /// end of the one above it, if that is above it on both sides.
+    fn cut_shared_ends(blocks: &mut [Block], removed: &[Changed], added: &[Changed]) {
+        let mut cut = vec![0; blocks.len()];
+        for (side, files) in [removed, added].into_iter().enumerate() {
+            let start = |block: &Block| [block.from, block.to][side];
+            let mut order: Vec<usize> = (0..blocks.len()).collect();
+            order.sort_by_key(|&i| start(&blocks[i]));
+            for (n, &upper) in order.iter().enumerate() {
+                let (file, first) = start(&blocks[upper]);
+                let end = first + blocks[upper].lines;
+                for &lower in &order[n + 1..] {
+                    let (lower_file, lower_first) = start(&blocks[lower]);
+                    if lower_file != file || lower_first >= end {
+                        break;
+                    }
+                    let end = end.min(lower_first + blocks[lower].lines);
+                    let lines = &files[file].lines;
+                    let shared =
+                        end_of_code_above(&lines[first..lower_first], &lines[lower_first..end]);
+                    cut[lower] = shared.max(cut[lower]);
+                }
+            }
+        }
+        for (block, cut) in blocks.iter_mut().zip(cut) {
+            block.from.1 += cut;
+            block.to.1 += cut;
+            block.lines -= cut;
+        }
     }
 
     /// Where these lines of the file at position `file` of the removed ones are now, if all of
@@ -262,6 +298,29 @@ impl MovedBlocks {
             shift: block.shift,
         })
     }
+}
+
+/// How many of the first `lines` end code that starts in the lines `above` them: those up to the last
+/// closing bracket at the start of a line that is less indented than all code before it in `lines`,
+/// if a line `above` is indented no more than the bracket.
+fn end_of_code_above(above: &[&str], lines: &[&str]) -> usize {
+    let start = above.iter().filter_map(|line| code(line).1).min();
+    let Some(start) = start else {
+        return 0;
+    };
+    let mut end = 0;
+    let mut least = isize::MAX;
+    for (i, line) in lines.iter().enumerate() {
+        let (code, Some(indentation)) = code(line) else {
+            continue;
+        };
+        if !code.starts_with(['}', ')', ']']) {
+            least = least.min(indentation);
+        } else if start <= indentation && indentation < least {
+            end = i + 1;
+        }
+    }
+    end
 }
 
 /// The code of a line without its indentation, and how many bytes that has. A blank line has no
@@ -299,6 +358,8 @@ fn lines(source: &str) -> impl Iterator<Item = &str> {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
 
     #[test]
@@ -444,6 +505,47 @@ mod tests {
     }
 
     #[test]
+    fn the_end_of_a_function_belongs_to_the_block_with_its_start() {
+        let a = "function first(v) {\n  firstCall(v);\n  return v;\n}\n";
+        let b = "function second(v) {\n  secondCall(v);\n  return -v;\n}";
+        let other = "function other(v) {\n  return v;\n}\n";
+        let both = format!("{a}\n{b}");
+        let below_other = format!("{other}\n{b}");
+
+        // Out of one file, where the block of `second` grows over the end of `first`.
+        let apart = moves(&[&both], &[a, &below_other]);
+        let first = (0..4).map(|line| Some((0, line, 0)));
+        // The blank line is in both.
+        let second = (4..8).map(|line| Some((1, line, 0)));
+        let expected: Vec<_> = first.chain([None]).chain(second).collect();
+        assert_eq!(apart[0], expected);
+
+        // And into one file.
+        let together = moves(&[a, &below_other], &[&both]);
+        let first: Vec<_> = (0..4).map(|line| Some((0, line, 0))).collect();
+        assert_eq!(together[0][..4], first);
+        let second: Vec<_> = (5..9).map(|line| Some((0, line, 0))).collect();
+        assert_eq!(together[1][..4], [None; 4]);
+        assert_eq!(together[1][4..], second);
+    }
+
+    #[test]
+    fn an_end_of_code_that_starts_in_no_block_belongs_to_none() {
+        // The three calls move to another function, and what is left of theirs to another file.
+        let end = "  return v;\n}\nfunction second(v) {\n  secondCall(v);\n}";
+        let calls = "  firstCall();\n  secondCall();\n  thirdCall();\n";
+        let removed = format!("{calls}{end}");
+        let helper = format!("function helper(v) {{\n{calls}  return v;\n}}");
+        let rest = format!("function first(v) {{\n{end}");
+
+        let moved = moves(&[&removed], &[&helper, &rest]);
+
+        let to: Vec<_> = moved[0].iter().map(|to| to.map(|to| to.0)).collect();
+        let (calls, second) = ([Some(0); 3], [Some(1); 3]);
+        assert_eq!(to, [&calls[..], &[None; 2], &second].concat());
+    }
+
+    #[test]
     fn only_changed_lines_are_in_a_block() {
         let before = format!("{BLOCK}\nstays();");
         let after = "stays();";
@@ -455,5 +557,59 @@ mod tests {
         assert!(blocks.after(0, 0..=2).is_some());
         assert!(blocks.after(0, 3..=3).is_none());
         assert!(blocks.after(0, 0..=3).is_none());
+    }
+
+    /// Two files, made of the same few pieces: 2 or 3 lines with enough letters and digits for a
+    /// block, each piece indented by a width of its own, and some blank lines between them.
+    fn two_files() -> impl Strategy<Value = [String; 2]> {
+        let piece = (0..3usize, 2..4usize, 0..2usize, 0..2usize);
+        let file = || {
+            prop::collection::vec(piece.clone(), 1..4).prop_map(|pieces| {
+                let pieces = pieces.iter().map(|&(piece, lines, depth, blank)| {
+                    let pad = "  ".repeat(depth);
+                    let lines = (0..lines)
+                        .map(|line| format!("{pad}piece{piece}HasTheStatement{line}();\n"));
+                    lines.collect::<String>() + &"\n".repeat(blank)
+                });
+                pieces.collect()
+            })
+        };
+        [file(), file()]
+    }
+
+    proptest! {
+        // Quick, and few cases have two blocks with another shift next to each other.
+        #![proptest_config(ProptestConfig {
+            cases: ProptestConfig::default().cases.max(2048),
+            ..ProptestConfig::default()
+        })]
+
+        /// Must hold: lines that are only once among the removed and the added ones are in a block
+        /// that shifts as they do, whatever is around them.
+        #[test]
+        fn every_unique_seed_is_in_a_block([removed, added] in two_files()) {
+            let (old, new) = ([Changed::all(&removed)], [Changed::all(&added)]);
+            let blocks = MovedBlocks::between(&old, &new).blocks;
+            let (before, after): (Vec<_>, Vec<_>) = (seeds(&old).collect(), seeds(&new).collect());
+            for (from, seed) in &before {
+                let to: Vec<At> = after.iter().filter(|(_, s)| s == seed).map(|s| s.0).collect();
+                let once = before.iter().filter(|(_, s)| s == seed).count() == 1;
+                let (true, &[to]) = (once, &to[..]) else {
+                    continue;
+                };
+                let line = (0..SEED).find(|n| !old[from.0].lines[from.1 + n].is_empty()).unwrap();
+                let indentation = |file: &Changed, line: usize| code(file.lines[line]).1.unwrap();
+                let shift = indentation(&new[to.0], to.1 + line)
+                    - indentation(&old[from.0], from.1 + line);
+                let found = blocks.iter().any(|block| {
+                    let lines = block.from.1..block.from.1 + block.lines;
+                    (block.from.0, block.to.0, block.shift) == (from.0, to.0, shift)
+                        && lines.contains(&from.1)
+                        && lines.contains(&(from.1 + SEED - 1))
+                        && from.1 - block.from.1 + block.to.1 == to.1
+                });
+                prop_assert!(found, "{seed:?} at {from:?} and {to:?}");
+            }
+        }
     }
 }

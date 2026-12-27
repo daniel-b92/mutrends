@@ -1013,8 +1013,8 @@ fn check_moved(
 }
 
 /// Must hold: a block has no partner if it stays in the old file, is in two places before or after,
-/// git doesn't list one of its files as changed, or the report leaves out the modified file it was
-/// in.
+/// git doesn't list one of its files as changed, or the report leaves out the modified or renamed file
+/// it was in.
 fn check_unclear_moves(
     left: (&str, &str),
     block: &str,
@@ -1073,6 +1073,224 @@ fn check_unclear_moves(
     // The report leaves out `a.js`.
     let left_out = without(&after, "a.js");
     prop_assert_eq!(found(&before, &left_out, Some(&changes)), 0, "left out");
+    // Also if it was renamed: the block can still be in it.
+    let mut renamed = changes.clone();
+    renamed.modified.retain(|path| path != "a.js");
+    renamed.deleted.push("a.js".to_string());
+    renamed.added.push("c.js".to_string());
+    renamed.renamed = renaming("a.js", "c.js").renamed;
+    let pairs = found(&before, &left_out, Some(&renamed));
+    prop_assert_eq!(pairs, 0, "renamed and left out");
+    Ok(())
+}
+
+/// What happens to a file that functions move out of.
+#[derive(Debug, Clone, Copy)]
+enum Fate {
+    Stays,
+    Renamed,
+    Deleted,
+}
+
+/// A file that functions move out of: they follow each other between the code `above` and `below`.
+#[derive(Debug, Clone)]
+struct Origin {
+    above: String,
+    below: String,
+    fate: Fate,
+}
+
+/// A file that functions move to, below the code `above`. That is new too, or was there before.
+#[derive(Debug, Clone)]
+struct Destination {
+    above: String,
+    is_new: bool,
+    /// How far the functions are indented there. It is the same for all of them: else the line diff can
+    /// take the last line of one for the last line of `above`.
+    shift: usize,
+}
+
+/// A function that moves from one of [`ORIGINS`] to one of [`DESTINATIONS`], by their positions.
+#[derive(Debug, Clone)]
+struct MovedFunction {
+    body: String,
+    from: usize,
+    to: usize,
+    /// Whether a blank line is above it, before and after.
+    blank_above: (bool, bool),
+}
+
+/// The path of each file before, and after if it is renamed.
+const ORIGINS: [(&str, &str); 2] = [("a.js", "renamed-a.js"), ("b.js", "renamed-b.js")];
+const DESTINATIONS: [&str; 2] = ["c.js", "d.js"];
+
+fn moved_functions() -> impl Strategy<Value = ([Origin; 2], [Destination; 2], Vec<MovedFunction>)> {
+    let origin = || {
+        let fate = select(&[Fate::Stays, Fate::Renamed, Fate::Deleted][..]);
+        (source(), source(), fate).prop_map(|(above, below, fate)| Origin { above, below, fate })
+    };
+    let destination = || {
+        let above = prop_oneof![1 => Just(String::new()), 3 => source()];
+        // Mostly none: functions that shift by another width don't share their ends.
+        let shift = prop_oneof![3 => Just(0), 1 => Just(2), 1 => Just(4)];
+        (above, any::<bool>(), shift).prop_map(|(above, is_new, shift)| Destination {
+            is_new: is_new || above.is_empty(),
+            above,
+            shift,
+        })
+    };
+    let body = prop::collection::vec(select(STATEMENTS), 1..4);
+    let function = (body, 0..2usize, 0..2usize, any::<(bool, bool)>());
+    let functions = prop::collection::vec(function, 2..5).prop_map(|functions| {
+        let functions = functions.into_iter();
+        functions
+            .map(|(body, from, to, blank_above)| MovedFunction {
+                body: indented(&body, 1),
+                from,
+                to,
+                blank_above,
+            })
+            .collect()
+    });
+    (
+        [origin(), origin()],
+        [destination(), destination()],
+        functions,
+    )
+}
+
+/// A file with functions that move, while it is put together.
+#[derive(Default)]
+struct Draft {
+    source: String,
+    mutants: Vec<(Range<usize>, usize)>,
+    /// The mutants of the functions: the function, which one of its mutants, and the position of that
+    /// in `mutants`.
+    moving: Vec<(usize, usize, usize)>,
+}
+
+impl Draft {
+    /// Adds code that doesn't move, with mutants.
+    fn push(&mut self, path: &str, code: &str) {
+        let start = self.source.len();
+        self.source.push_str(code);
+        let places = places(path, code).into_iter().enumerate();
+        self.mutants.extend(
+            places.map(|(i, place)| (start + place.start..start + place.end, i % KINDS.len())),
+        );
+    }
+
+    fn push_function(&mut self, path: &str, number: usize, body: &str, shift: usize) {
+        let function = format!("function movedAway{number}(v) {{\n{body}}}\n");
+        let pad = " ".repeat(shift);
+        // The whole body is one of the mutants, as in the reports of StrykerJS.
+        let mut places = places(path, &function);
+        places.push(function.find('{').unwrap()..function.len() - 1);
+        let start = self.source.len();
+        let place = |offset: usize| {
+            let lines_before = function[..offset].matches('\n').count();
+            start + offset + (lines_before + 1) * shift
+        };
+        for (i, range) in places.iter().enumerate() {
+            self.moving.push((number, i, self.mutants.len()));
+            let range = place(range.start)..place(range.end);
+            self.mutants.push((range, i % KINDS.len()));
+        }
+        let lines = function.lines().map(|line| format!("{pad}{line}\n"));
+        self.source.extend(lines);
+    }
+
+    fn file(&self, path: &str) -> FileResult {
+        file_result(path, &self.source, &self.mutants)
+    }
+}
+
+/// Must hold: if several functions that follow each other move, each to one of several files, the
+/// mutants of each pair with themselves, and no other mutant takes their history. That includes
+/// functions of two files that move to the same one, and those whose old file is renamed or deleted.
+fn check_moved_functions(
+    origins: &[Origin; 2],
+    destinations: &[Destination; 2],
+    functions: &[MovedFunction],
+) -> Result<(), TestCaseError> {
+    let (mut before, mut after) = (Vec::new(), Vec::new());
+    let mut renamed = Vec::new();
+    // Where each mutant of each function is before, and after.
+    let mut old_places = BTreeMap::new();
+    let mut new_places = BTreeMap::new();
+    for (i, (origin, (path, new_path))) in origins.iter().zip(ORIGINS).enumerate() {
+        let mut old = Draft::default();
+        old.push(path, &origin.above);
+        for (number, function) in functions.iter().enumerate().filter(|(_, f)| f.from == i) {
+            if function.blank_above.0 {
+                old.source.push('\n');
+            }
+            old.push_function(path, number, &function.body, 0);
+        }
+        old.push(path, &origin.below);
+        for &(number, mutant, position) in &old.moving {
+            old_places.insert((number, mutant), (path.to_string(), position));
+        }
+        before.push((path, old.file(path)));
+
+        let mut new = Draft::default();
+        new.push(path, &origin.above);
+        new.push(path, &origin.below);
+        match origin.fate {
+            Fate::Stays => after.push((path, new.file(path))),
+            Fate::Renamed => {
+                after.push((new_path, new.file(new_path)));
+                renamed.extend(renaming(path, new_path).renamed);
+            }
+            Fate::Deleted => {}
+        }
+    }
+    for (i, (destination, path)) in destinations.iter().zip(DESTINATIONS).enumerate() {
+        let mut new = Draft::default();
+        new.push(path, &destination.above);
+        if !destination.is_new {
+            before.push((path, new.file(path)));
+        }
+        for (number, function) in functions.iter().enumerate().filter(|(_, f)| f.to == i) {
+            if function.blank_above.1 {
+                new.source.push('\n');
+            }
+            new.push_function(path, number, &function.body, destination.shift);
+        }
+        for &(number, mutant, position) in &new.moving {
+            new_places.insert((path.to_string(), position), (number, mutant));
+        }
+        after.push((path, new.file(path)));
+    }
+
+    let (before, after) = (Move::files(&before), Move::files(&after));
+    let changes = Changes {
+        renamed,
+        ..changes_between(&before, &after)
+    };
+    let matches = matches_between(&before, &after, Some(&changes));
+
+    let of_functions: HashSet<_> = old_places.values().collect();
+    for (path, partners) in &matches {
+        for (position, partner) in partners.iter().enumerate() {
+            match new_places.get(&(path.clone(), position)) {
+                Some(mutant) => prop_assert_eq!(
+                    partner.as_ref(),
+                    Some(&old_places[mutant]),
+                    "function and mutant {:?} in {}",
+                    mutant,
+                    path
+                ),
+                None => prop_assert!(
+                    partner.as_ref().is_none_or(|p| !of_functions.contains(p)),
+                    "mutant {} of {} takes the history of {:?}",
+                    position,
+                    path,
+                    partner
+                ),
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1289,6 +1507,13 @@ proptest! {
     ) {
         let right = if into_a_new_file { "" } else { &right };
         check_moved((&above, &below), &block, right, shift * 2)?;
+    }
+
+    #[test]
+    fn mutants_of_several_moved_functions_keep_their_history(
+        (origins, destinations, functions) in moved_functions(),
+    ) {
+        check_moved_functions(&origins, &destinations, &functions)?;
     }
 
     #[test]

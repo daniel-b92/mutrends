@@ -238,13 +238,6 @@ impl History {
         })
     }
 
-    /// Whether the history has a file of the engine at `path` after the run `tip`, as
-    /// [`History::files_after`] does.
-    pub(crate) fn has_file(&self, tip: usize, engine: &str, path: &str) -> bool {
-        let files = self.states[&tip].get(engine);
-        files.is_some_and(|files| files.contains_key(path))
-    }
-
     fn take_state(&mut self, base: usize) -> Rc<State> {
         self.continued_by[base] -= 1;
         let state = if self.continued_by[base] == 0 {

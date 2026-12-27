@@ -101,10 +101,12 @@ don't count. It is also set for mutants without a test result: those that a run 
 clean commits on the main branch update the table too, but only for mutants that a full or
 incremental run already has.
 
-A mutant leaves the table when git shows that its file was deleted or renamed, or that one of its
-lines changed or new ones were added between them. It is still in the history. The new mutant of a
-changed line shows up in the table with the next full or incremental run. If git can't tell, for
-example in a shallow clone or for files in Git LFS, the mutant stays, and `rebuild` warns you.
+A mutant leaves the table when git shows that its file was deleted, or that one of its lines
+changed or new ones were added between them. It is still in the history. The new mutant of a changed
+line shows up in the table with the next full or incremental run. A mutant of a renamed file stays
+and is listed at the old path until a full or incremental run reports it at the new one. If git
+can't tell whether a line changed, for example in a shallow clone or for files in Git LFS, the
+mutant stays, and `rebuild` warns you.
 
 The history is made of the full and incremental runs on your main branch. If that isn't called
 `main`, name it: `mutrends rebuild --main-branch master`. All other runs, such as those of pull
@@ -135,11 +137,17 @@ Plain `git diff` uses another algorithm and can differ more often. In rare cases
 lines next to each other, the diff can take one line for another. A merge is compared with its first
 parent, so mutants that only came in through the other one can show up as new.
 
+A file that git takes for renamed between the two commits keeps the history of its unchanged lines.
+That is what `git diff -M` shows with git's default settings and without git attributes, whatever
+yours say.
+
 It loses its history and shows up as a new mutant when:
 
 - one of its lines changes, even if only the formatting or the indentation does,
 - its code moves to another place in the file, or into another file,
-- its file is renamed,
+- its file is renamed and changed so much that git no longer takes it for the same one,
+- its file is renamed and git can't tell, for example because the repository doesn't have one of
+  the two commits,
 - in rare cases, new code before it changes how its line is parsed, for example after a syntax error.
 
 mutrends doesn't guess whether a mutant on a changed line is still the same one: a lost history is
@@ -154,9 +162,9 @@ same lines.
 **Measured** on 14 consecutive commits of one TypeScript project, with about 23,000 mutants
 each and several large refactorings: in files that kept their path, 97–100% of the mutants
 kept their history from one commit to the next, and 92% from the first commit to the last.
-Most of the lost history was code that moved into new files. The test used a single project,
-so the numbers are a first estimate, not a promise. Following mutants across renamed files and
-moved code is planned.
+So did the 640 mutants of the files that one of the commits renamed. Most of the lost history was
+code that moved into new files. The test used a single project, so the numbers are a first
+estimate, not a promise. Following mutants into the files that their code moved to is planned.
 
 The docs of [`crates/ingest/src/matching.rs`](crates/ingest/src/matching.rs) and
 [`crates/ingest/src/fingerprint.rs`](crates/ingest/src/fingerprint.rs) list what is guaranteed,

@@ -28,7 +28,12 @@
 //!
 //! - how the commits of the pull request are connected ([`Topology`]),
 //! - what its runs report ([`Reports`]),
-//! - whether every line is `unique`, or many are `similar`.
+//! - whether every line is `unique`, or many are `similar`,
+//! - whether code also changes its file ([`FileChange`]): not at all, functions `moved` to the other
+//!   file, functions moved and `shifted` by an indentation, or files `renamed`.
+//!
+//! The cases with such a change have a repository, since only git can say that a file was renamed
+//! or which files changed. The others have none.
 //!
 //! # What a result can be
 //!
@@ -46,9 +51,11 @@
 //! - Rare bugs may not come up at all. So this doesn't replace a test of the example.
 //! - Some of the "wrong" results can't be avoided: nothing in the reports tells which of two lines
 //!   that read the same is the one that stayed. So there are none if every line is `unique`.
-//! - Even if every line is `unique`, some results of `Linear` are lost. There is no repository, so a
-//!   later push of a pull request is compared with the last run on `main`, also if that is newer than
-//!   what the pull request is based on.
+//! - Even if every line is `unique`, some results of `Linear` are lost. A later push of a pull
+//!   request is compared with the last run on `main`, also if that is newer than what the pull request
+//!   is based on.
+//! - Git decides which files are renamed. One that changed too much on the way is none, so its
+//!   mutants count as lost.
 //! - If a line changes back to what it was, it has its old mutant again. The matching only finds that
 //!   one if the whole file is the same again, so it can count as lost.
 //! - There are no reverts, merge commits on `main`, runs of several engines, reruns of a commit or
@@ -64,7 +71,8 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{env, fs, thread};
 
-use common::{File, History, Run, file, report, run};
+use common::{File, History, Run, file, git, report, run};
+use tempfile::TempDir;
 
 const PATHS: [&str; 2] = ["a/x.js", "b/x.js"];
 
@@ -73,7 +81,7 @@ const EXAMPLES: usize = 4;
 
 /// The first line of a saved file. Raise the number when the histories or what counts as lost or wrong
 /// change: results from before that can't be compared.
-const RULES: &str = "simulation rules 1";
+const RULES: &str = "simulation rules 2";
 
 const USAGE: &str = "usage: simulation save FILE [HISTORIES]
        simulation compare FILE
@@ -163,8 +171,12 @@ fn simulate(histories: u64) -> Outcomes {
     let work = || {
         let mut outcomes = Vec::new();
         while let Some(case) = cases.get(next.fetch_add(1, Ordering::Relaxed)) {
-            for seed in 1..=histories {
-                let results = simulated(*case, seed).judge();
+            let mut plans: Vec<Vec<Planned>> =
+                (1..=histories).map(|seed| planned(*case, seed)).collect();
+            // One repository for all histories of the case.
+            let repository = case.change.map(|_| Repository::new(&mut plans));
+            for (seed, plan) in (1..).zip(plans) {
+                let results = Simulated::new(plan).judge(repository.as_ref());
                 let outcome = results.iter().map(|result| result.outcome).collect();
                 outcomes.push(((case.to_string(), seed), outcome));
             }
@@ -276,21 +288,24 @@ fn show(case: &str, seed: &str) -> Result<(), String> {
     let found = Case::all().into_iter().find(|c| c.to_string() == case);
     let found = found.ok_or_else(|| format!("no such case: {case}"))?;
     let seed = seed.parse().map_err(|_| format!("not a seed: {seed}"))?;
-    let simulated = simulated(found, seed);
-    let results = simulated.judge();
+    let mut plans = [planned(found, seed)];
+    let repository = found.change.map(|_| Repository::new(&mut plans));
+    let [plan] = plans;
+    let simulated = Simulated::new(plan);
+    let results = simulated.judge(repository.as_ref());
     for (i, run) in simulated.runs.iter().enumerate() {
         println!("\n# {}", run.title);
-        for (path, source) in PATHS.iter().zip(&run.tree) {
+        for module in &run.tree {
             let results: HashMap<i64, &Judged> = results
                 .iter()
-                .filter(|r| r.run == i && r.path == *path)
+                .filter(|r| r.run == i && r.path == module.path)
                 .map(|r| (r.line, r))
                 .collect();
             if results.is_empty() {
                 continue;
             }
-            println!("{path}");
-            for (line, text) in (1..).zip(text_of(source).lines()) {
+            println!("{}", module.path);
+            for (line, text) in (1..).zip(text_of(&module.source).lines()) {
                 match results.get(&line) {
                     Some(r) => println!("{:>5} {}  {text}", r.number, r.outcome),
                     None => println!("{:>5}    {text}", ""),
@@ -325,30 +340,51 @@ enum Reports {
     SincePush,
 }
 
+/// How code changes its file.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum FileChange {
+    /// Functions move to the other file, as they are.
+    Moved,
+    /// Functions move to the other file, and get another indentation on the way.
+    Shifted,
+    /// Files are renamed.
+    Renamed,
+}
+
 #[derive(Clone, Copy)]
 struct Case {
     topology: Topology,
     reports: Reports,
     /// Many lines read the same.
     similar: bool,
+    change: Option<FileChange>,
 }
 
 impl Case {
     fn all() -> Vec<Self> {
+        let changes = [
+            None,
+            Some(FileChange::Moved),
+            Some(FileChange::Shifted),
+            Some(FileChange::Renamed),
+        ];
         let mut cases = Vec::new();
-        for topology in [Topology::Linear, Topology::MergeCommits, Topology::Rebase] {
-            for reports in [
-                Reports::Full,
-                Reports::Files,
-                Reports::SinceMain,
-                Reports::SincePush,
-            ] {
-                for similar in [false, true] {
-                    cases.push(Self {
-                        topology,
-                        reports,
-                        similar,
-                    });
+        for change in changes {
+            for topology in [Topology::Linear, Topology::MergeCommits, Topology::Rebase] {
+                for reports in [
+                    Reports::Full,
+                    Reports::Files,
+                    Reports::SinceMain,
+                    Reports::SincePush,
+                ] {
+                    for similar in [false, true] {
+                        cases.push(Self {
+                            topology,
+                            reports,
+                            similar,
+                            change,
+                        });
+                    }
                 }
             }
         }
@@ -359,7 +395,11 @@ impl Case {
 impl Display for Case {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         let lines = if self.similar { "similar" } else { "unique" };
-        write!(f, "{:?}-{:?}-{lines}", self.topology, self.reports)
+        write!(f, "{:?}-{:?}-{lines}", self.topology, self.reports)?;
+        match self.change {
+            Some(change) => write!(f, "-{}", format!("{change:?}").to_lowercase()),
+            None => Ok(()),
+        }
     }
 }
 
@@ -385,18 +425,30 @@ type LineMutant<'a> = (u32, &'a str);
 struct Function {
     id: u32,
     name: String,
+    /// The spaces before each of its lines.
+    indent: usize,
     lines: Vec<Line>,
 }
 
 type Source = Vec<Function>;
 
-/// The sources of [`PATHS`].
-type Tree = [Source; 2];
+/// A file, which a rename gives another path.
+#[derive(Clone, PartialEq)]
+struct Module {
+    path: String,
+    source: Source,
+}
+
+/// The files that start at [`PATHS`].
+type Tree = [Module; 2];
 
 fn text_of(source: &Source) -> String {
     let functions = source.iter().map(|function| {
         let lines: Vec<&str> = function.lines.iter().map(|l| l.text.as_str()).collect();
-        common::function(&function.name, &lines)
+        let text = common::function(&function.name, &lines);
+        let pad = " ".repeat(function.indent);
+        let indented = text.lines().map(|line| format!("{pad}{line}\n"));
+        indented.collect::<String>()
     });
     functions.collect()
 }
@@ -437,11 +489,35 @@ enum Edit {
     Change(u32, String),
     Rename(u32, String),
     AddFunction(Function),
+    /// A function, to the other file, after a function of that one or at the start, with this
+    /// indentation.
+    Move(u32, Option<u32>, usize),
+    /// To another path.
+    RenameFile(String),
 }
 
 impl Edit {
-    /// Does nothing if what it changes is gone.
-    fn apply(&self, source: &mut Source) {
+    /// Applies it to the file at position `file`. Does nothing if what it changes is gone.
+    fn apply(&self, tree: &mut Tree, file: usize) {
+        if let Self::RenameFile(path) = self {
+            tree[file].path.clone_from(path);
+            return;
+        }
+        if let Self::Move(id, after, indent) = self {
+            let from = &mut tree[file].source;
+            // A file keeps a function, which edits need.
+            if from.len() > 1
+                && let Some(position) = from.iter().position(|f| f.id == *id)
+            {
+                let mut function = from.remove(position);
+                function.indent = *indent;
+                let to = &mut tree[1 - file].source;
+                let after = after.and_then(|id| to.iter().position(|f| f.id == id));
+                to.insert(after.map_or(0, |position| position + 1), function);
+            }
+            return;
+        }
+        let source = &mut tree[file].source;
         match self {
             Self::Insert(function, after, line) => {
                 if let Some(function) = source.iter_mut().find(|f| f.id == *function) {
@@ -467,6 +543,7 @@ impl Edit {
                 }
             }
             Self::AddFunction(function) => source.push(function.clone()),
+            Self::Move(..) | Self::RenameFile(_) => unreachable!("handled above"),
         }
     }
 }
@@ -475,15 +552,17 @@ impl Edit {
 struct Random {
     state: u64,
     similar: bool,
+    change: Option<FileChange>,
     last_id: u32,
 }
 
 impl Random {
-    fn new(seed: u64, similar: bool) -> Self {
+    fn new(seed: u64, similar: bool, change: Option<FileChange>) -> Self {
         Self {
             // Never 0, which xorshift would stay at.
             state: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1,
             similar,
+            change,
             last_id: 0,
         }
     }
@@ -542,6 +621,7 @@ impl Random {
         Function {
             id,
             name: format!("f{id}"),
+            indent: 0,
             lines: (0..1 + self.below(3)).map(|_| self.line()).collect(),
         }
     }
@@ -549,7 +629,15 @@ impl Random {
     /// Applies a random edit to one of the files, and returns it with the position of the file.
     fn edit(&mut self, tree: &mut Tree) -> (usize, Edit) {
         let file = self.below(tree.len());
-        let function = self.pick(&tree[file]).clone();
+        // Without a change of files, nothing is drawn here, so that those histories stay the same.
+        if let Some(change) = self.change
+            && self.below(4) == 0
+            && let Some(edit) = self.file_change(change, tree, file)
+        {
+            edit.apply(tree, file);
+            return (file, edit);
+        }
+        let function = self.pick(&tree[file].source).clone();
         let line = match function.lines.as_slice() {
             [] => None,
             lines => Some(self.pick(lines)),
@@ -564,8 +652,117 @@ impl Random {
             (9, _) => Edit::Rename(function.id, format!("f{}", self.id())),
             _ => Edit::AddFunction(self.function()),
         };
-        edit.apply(&mut tree[file]);
+        edit.apply(tree, file);
         (file, edit)
+    }
+
+    /// `None` if the file has no function that can move.
+    fn file_change(&mut self, change: FileChange, tree: &Tree, file: usize) -> Option<Edit> {
+        if change == FileChange::Renamed {
+            let (directory, _) = tree[file].path.split_once('/').expect("a path with one");
+            return Some(Edit::RenameFile(format!("{directory}/x{}.js", self.id())));
+        }
+        if tree[file].source.len() < 2 {
+            return None;
+        }
+        let function = self.pick(&tree[file].source);
+        let (id, mut indent) = (function.id, function.indent);
+        if change == FileChange::Shifted {
+            indent = 2 - indent;
+        }
+        let after = (self.below(3) != 0).then(|| self.pick(&tree[1 - file].source).id);
+        Some(Edit::Move(id, after, indent))
+    }
+}
+
+/// A run as it is made up, before it is archived.
+struct Planned {
+    run: Run,
+    /// The name of its commit, for `show`.
+    title: String,
+    tree: Tree,
+    /// The files of its report, each with all mutants or those of some lines.
+    files: Vec<(usize, Option<HashSet<i64>>)>,
+}
+
+impl Planned {
+    fn new(run: Run, tree: &Tree, files: &[(usize, Option<HashSet<i64>>)]) -> Self {
+        let metadata = &run.metadata;
+        let title = format!(
+            "{} on {}, parents: {:?}, {:?}",
+            metadata.commit,
+            metadata.branch.as_deref().unwrap_or_default(),
+            metadata.parents,
+            metadata.mode
+        );
+        Self {
+            run,
+            title,
+            tree: tree.clone(),
+            files: files.to_vec(),
+        }
+    }
+}
+
+/// A repository with the commits of some histories.
+struct Repository {
+    dir: TempDir,
+}
+
+impl Repository {
+    /// Makes a commit for each run, and gives the runs the ids of those. A parent without a run,
+    /// as the head of a pull request of [`Topology::MergeCommits`] is one, gets no commit.
+    fn new(histories: &mut [Vec<Planned>]) -> Self {
+        let mut import = String::new();
+        // For each history, the mark of each commit by its name.
+        let mut marks: Vec<HashMap<String, usize>> = Vec::new();
+        let mut mark = 0;
+        for (history, runs) in histories.iter().enumerate() {
+            let mut names = HashMap::new();
+            for planned in runs {
+                let metadata = &planned.run.metadata;
+                mark += 1;
+                // Each history has a branch of its own, so that its first commit has no parent.
+                import += &format!(
+                    "commit refs/heads/h{history}\nmark :{mark}\n\
+                     committer Test <test@example.com> {mark} +0000\ndata 0\n\n"
+                );
+                let parents = metadata.parents.iter().filter_map(|name| names.get(name));
+                for (parent, command) in parents.zip(["from", "merge"]) {
+                    import += &format!("{command} :{parent}\n");
+                }
+                import += "deleteall\n";
+                for module in &planned.tree {
+                    let source = text_of(&module.source);
+                    let path = &module.path;
+                    import += &format!("M 100644 inline {path}\ndata {}\n{source}\n", source.len());
+                }
+                names.insert(metadata.commit.clone(), mark);
+            }
+            marks.push(names);
+        }
+        let dir = TempDir::new().unwrap();
+        git(dir.path(), &["init", "-q"], "");
+        let arguments = ["fast-import", "--quiet", "--export-marks=marks"];
+        git(dir.path(), &arguments, &import);
+
+        let exported = fs::read_to_string(dir.path().join("marks")).unwrap();
+        let ids: HashMap<usize, &str> = exported
+            .lines()
+            .map(|line| {
+                let (mark, id) = line[1..].split_once(' ').unwrap();
+                (mark.parse().unwrap(), id)
+            })
+            .collect();
+        for (runs, names) in histories.iter_mut().zip(marks) {
+            let id = |name: &String| names.get(name).map(|mark| ids[mark].to_string());
+            for planned in runs {
+                let metadata = &mut planned.run.metadata;
+                metadata.commit = id(&metadata.commit).expect("the commit of a run");
+                metadata.parents = metadata.parents.iter().filter_map(id).collect();
+            }
+        }
+        Self { dir }
     }
 }
 
@@ -592,16 +789,33 @@ struct Judged {
 }
 
 impl Simulated {
-    /// Adds a run of `tree` that reports these files, each with all mutants or those of some lines.
-    fn add(&mut self, run: Run, tree: &Tree, files: &[(usize, Option<HashSet<i64>>)]) {
+    /// Archives the runs.
+    fn new(plan: Vec<Planned>) -> Self {
+        let mut simulated = Self {
+            history: History::new(),
+            runs: Vec::new(),
+        };
+        for planned in plan {
+            simulated.add(planned);
+        }
+        simulated
+    }
+
+    fn add(&mut self, planned: Planned) {
+        let Planned {
+            run,
+            title,
+            tree,
+            files,
+        } = planned;
         let all: Vec<File> = files
             .iter()
-            .map(|(i, _)| file(PATHS[*i], &text_of(&tree[*i])))
+            .map(|(i, _)| file(&tree[*i].path, &text_of(&tree[*i].source)))
             .collect();
         let mut report = report(&all);
         let mut results = 0;
-        for (i, only) in files {
-            let mutants = report["files"][PATHS[*i]]["mutants"]
+        for (i, only) in &files {
+            let mutants = report["files"][&tree[*i].path]["mutants"]
                 .as_array_mut()
                 .unwrap();
             if let Some(only) = only {
@@ -612,32 +826,28 @@ impl Simulated {
             }
             results += mutants.len();
         }
-        let metadata = &run.metadata;
         self.runs.push(SimulatedRun {
-            on_main: metadata.branch.as_deref() == Some("main"),
-            title: format!(
-                "{} on {}, parents: {:?}, {:?}",
-                metadata.commit,
-                metadata.branch.as_deref().unwrap_or_default(),
-                metadata.parents,
-                metadata.mode
-            ),
-            tree: tree.clone(),
+            on_main: run.metadata.branch.as_deref() == Some("main"),
+            title,
+            tree,
             results,
         });
         self.history.add_report(run, report.to_string().as_bytes());
     }
 
     /// All results, in a fixed order.
-    fn judge(&self) -> Vec<Judged> {
-        let db = self.history.rebuild();
+    fn judge(&self, repository: Option<&Repository>) -> Vec<Judged> {
+        let db = match repository {
+            Some(repository) => self.history.rebuild_in(repository.dir.path()),
+            None => self.history.rebuild(),
+        };
         // The mutant that had each number first.
         let mut owners: HashMap<i64, LineMutant> = HashMap::new();
         // Those `main` had.
         let mut seen: HashSet<LineMutant> = HashSet::new();
         let mut judged = Vec::new();
         for (i, run) in self.runs.iter().enumerate() {
-            let truth = [mutants(&run.tree[0]), mutants(&run.tree[1])];
+            let truth = [0, 1].map(|i| mutants(&run.tree[i].source));
             let results = db.results(i);
             assert_eq!(results.len(), run.results, "every mutant is in the results");
             let numbers: HashSet<i64> = results.values().copied().collect();
@@ -645,7 +855,7 @@ impl Simulated {
 
             let mut new = Vec::new();
             for ((path, line), number) in results {
-                let file = PATHS.iter().position(|p| *p == path).unwrap();
+                let file = run.tree.iter().position(|m| m.path == path).unwrap();
                 let mutant = truth[file][&line].mutant();
                 let outcome = match owners.get(&number) {
                     Some(owner) if *owner == mutant => RIGHT,
@@ -673,17 +883,17 @@ impl Simulated {
     }
 }
 
-/// The history of a case with this seed.
-fn simulated(case: Case, seed: u64) -> Simulated {
-    let random = &mut Random::new(seed, case.similar);
+/// The runs of the history of a case with this seed.
+fn planned(case: Case, seed: u64) -> Vec<Planned> {
+    let random = &mut Random::new(seed, case.similar, case.change);
     let everything = [(0, None), (1, None)];
-    let mut simulated = Simulated {
-        history: History::new(),
-        runs: Vec::new(),
-    };
-    let mut main: Tree = [0, 1].map(|_| (0..2).map(|_| random.function()).collect());
+    let mut plan = Vec::new();
+    let mut main: Tree = [0, 1].map(|i| Module {
+        path: PATHS[i].to_string(),
+        source: (0..2).map(|_| random.function()).collect(),
+    });
     let mut tip = "m0".to_string();
-    simulated.add(run(&tip, ""), &main, &everything);
+    plan.push(Planned::new(run(&tip, ""), &main, &everything));
 
     for pull_request in 0..2 {
         let mut edits: Vec<(usize, Edit)> = Vec::new();
@@ -698,7 +908,7 @@ fn simulated(case: Case, seed: u64) -> Simulated {
             {
                 random.edit(&mut main);
                 let commit = format!("m{}", pull_request + 1);
-                simulated.add(run(&commit, &tip), &main, &everything);
+                plan.push(Planned::new(run(&commit, &tip), &main, &everything));
                 tip = commit;
                 if case.topology != Topology::Linear {
                     base = main.clone();
@@ -708,17 +918,17 @@ fn simulated(case: Case, seed: u64) -> Simulated {
 
             let mut tree = base.clone();
             for (file, edit) in &edits {
-                edit.apply(&mut tree[*file]);
+                edit.apply(&mut tree, *file);
             }
             for _ in 0..1 + random.below(2) {
                 edits.push(random.edit(&mut tree));
             }
 
             let since = |old: &Tree, i: usize| {
-                let lines = changed(&tree[i], &old[i]);
+                let lines = changed(&tree[i].source, &old[i].source);
                 (!lines.is_empty()).then_some((i, Some(lines)))
             };
-            let files: Vec<_> = (0..PATHS.len())
+            let files: Vec<_> = (0..tree.len())
                 .filter_map(|i| match case.reports {
                     Reports::Full => Some((i, None)),
                     Reports::Files => (tree[i] != previous[i]).then_some((i, None)),
@@ -737,7 +947,7 @@ fn simulated(case: Case, seed: u64) -> Simulated {
                 if matches!(case.reports, Reports::SinceMain | Reports::SincePush) {
                     pushed = pushed.diff();
                 }
-                simulated.add(pushed, &tree, &files);
+                plan.push(Planned::new(pushed, &tree, &files));
                 if case.topology != Topology::MergeCommits {
                     parent = commit;
                 }
@@ -746,11 +956,11 @@ fn simulated(case: Case, seed: u64) -> Simulated {
         }
 
         for (file, edit) in &edits {
-            edit.apply(&mut main[*file]);
+            edit.apply(&mut main, *file);
         }
         let commit = format!("squash{pull_request}");
-        simulated.add(run(&commit, &tip), &main, &everything);
+        plan.push(Planned::new(run(&commit, &tip), &main, &everything));
         tip = commit;
     }
-    simulated
+    plan
 }

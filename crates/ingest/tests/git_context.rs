@@ -4,7 +4,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use mutrends_ingest::git::{Changes, Commits, GitContext, GitError};
+use mutrends_ingest::git::{Changes, Commits, GitContext, GitError, Rename};
 use tempfile::TempDir;
 
 /// Runs `git` in `dir` with a fixed identity and no user or system config.
@@ -394,12 +394,155 @@ fn lists_the_changed_files_and_a_renamed_one_as_deleted_and_added() {
             added: files(&["lib/c.txt"]),
             deleted: files(&["src/b.txt"]),
             modified: files(&["a.txt"]),
+            renamed: vec![rename("src/b.txt", "lib/c.txt")],
         })
     );
     assert_eq!(
         commits.changes(&second, &second).unwrap(),
         Some(Changes::default())
     );
+}
+
+fn rename(from: &str, to: &str) -> Rename {
+    Rename {
+        from: from.to_string(),
+        to: to.to_string(),
+    }
+}
+
+/// Ten lines that start with `name`, so that two of them have nothing in common.
+fn lines(name: &str) -> String {
+    (0..10)
+        .map(|line| format!("{name} line number {line}\n"))
+        .collect()
+}
+
+#[test]
+fn finds_renamed_files_with_edits_whatever_the_config_says() {
+    let dir = repo();
+    for name in ["one", "two", "three"] {
+        fs::write(dir.path().join(name), lines(name)).unwrap();
+    }
+    let first = commit_all(dir.path());
+    // One line of ten changes, all of them change, and the file is only deleted.
+    fs::remove_file(dir.path().join("one")).unwrap();
+    let edited = lines("one").replace("number 3", "number three");
+    fs::write(dir.path().join("src/one"), edited).unwrap();
+    fs::remove_file(dir.path().join("two")).unwrap();
+    fs::write(dir.path().join("other"), lines("other")).unwrap();
+    fs::remove_file(dir.path().join("three")).unwrap();
+    let second = commit_all(dir.path());
+
+    for config in [["diff.renames", "false"], ["diff.renameLimit", "1"]] {
+        git(dir.path(), &["config", config[0], config[1]]);
+
+        let changes = commits(dir.path()).changes(&first, &second).unwrap();
+
+        let changes = changes.unwrap();
+        assert_eq!(changes.renamed, [rename("one", "src/one")], "{config:?}");
+        assert_eq!(changes.deleted, files(&["one", "three", "two"]));
+        assert_eq!(changes.added, files(&["other", "src/one"]));
+    }
+}
+
+#[test]
+fn git_attributes_do_not_change_what_is_renamed() {
+    // Eleven of twenty short lines stay. With CRLF, that is 55% of the bytes of a binary file, but
+    // only 44% for a text file, whose CRs don't count.
+    let content = |changed| -> String {
+        let letter = |line| if line < changed { 'z' } else { 'k' };
+        (0..20)
+            .map(|line| format!("{}{line:02};\r\n", letter(line)))
+            .collect()
+    };
+    let dir = repo();
+    fs::write(dir.path().join("one"), content(0)).unwrap();
+    let first = commit_all(dir.path());
+    fs::remove_file(dir.path().join("one")).unwrap();
+    fs::write(dir.path().join("moved"), content(9)).unwrap();
+    let second = commit_all(dir.path());
+
+    let renames = || {
+        let changes = commits(dir.path()).changes(&first, &second).unwrap();
+        changes.unwrap().renamed
+    };
+    let git_finds_it = || {
+        let arguments = ["diff", "-M50%", "--diff-filter=R", "--name-status"];
+        let renamed = git(dir.path(), &[&arguments[..], &[&first, &second]].concat());
+        !renamed.is_empty()
+    };
+    assert_eq!(renames(), []);
+
+    // Each of these makes the files binary.
+    let info = dir.path().join(".git/info/attributes");
+    fs::create_dir_all(info.parent().unwrap()).unwrap();
+    let users = dir.path().join(".git/users-attributes");
+    let users_path = users.to_str().unwrap();
+    let staged = dir.path().join(".gitattributes");
+    type SetUp<'a> = (&'a str, &'a dyn Fn(), &'a dyn Fn());
+    let cases: [SetUp; 4] = [
+        (
+            "info/attributes",
+            &|| fs::write(&info, "* -diff\n").unwrap(),
+            &|| fs::remove_file(&info).unwrap(),
+        ),
+        (
+            "the user's attributes",
+            &|| {
+                fs::write(&users, "* binary\n").unwrap();
+                git(dir.path(), &["config", "core.attributesFile", users_path]);
+            },
+            &|| {
+                git(dir.path(), &["config", "--unset", "core.attributesFile"]);
+            },
+        ),
+        (
+            "a diff driver",
+            &|| {
+                fs::write(&info, "* diff=blob\n").unwrap();
+                git(dir.path(), &["config", "diff.blob.binary", "true"]);
+            },
+            &|| fs::remove_file(&info).unwrap(),
+        ),
+        (
+            "a staged .gitattributes",
+            &|| {
+                fs::write(&staged, "* -diff\n").unwrap();
+                git(dir.path(), &["add", ".gitattributes"]);
+            },
+            &|| {},
+        ),
+    ];
+    for (name, set_up, tear_down) in cases {
+        set_up();
+        assert!(git_finds_it(), "{name} has no effect");
+        assert_eq!(renames(), [], "{name}");
+        tear_down();
+    }
+}
+
+#[test]
+fn a_partial_clone_without_the_contents_has_no_renames() {
+    let dir = repo();
+    fs::write(dir.path().join("one"), lines("one")).unwrap();
+    let first = commit_all(dir.path());
+    fs::remove_file(dir.path().join("one")).unwrap();
+    let edited = lines("one").replace("number 3", "number three");
+    fs::write(dir.path().join("moved"), edited).unwrap();
+    let second = commit_all(dir.path());
+    // As in a partial clone.
+    let blob = git(dir.path(), &["rev-parse", &format!("{first}:one")]);
+    let object = format!(".git/objects/{}/{}", &blob[..2], &blob[2..]);
+    fs::remove_file(dir.path().join(object)).unwrap();
+
+    let changes = commits(dir.path()).changes(&first, &second).unwrap();
+
+    let expected = Changes {
+        added: files(&["moved"]),
+        deleted: files(&["one"]),
+        ..Changes::default()
+    };
+    assert_eq!(changes, Some(expected));
 }
 
 #[test]

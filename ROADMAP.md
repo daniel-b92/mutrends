@@ -86,9 +86,11 @@ ID = hash of
 - mutation kind (mutator name + replacement)
 - original text of the node
 
-Plus a **fuzzy key** (all fields except the enclosing function name and the occurrence index), so
-that renaming a function doesn't break the history of every mutant inside it. From commit to commit,
-a mutant keeps its history if its lines didn't change and the key is the same.
+Plus a **fuzzy key** (all fields except the file path, the enclosing function name and the
+occurrence index, and without the indentation of the lines after the first), so that renaming a
+function or a file doesn't break the history of every mutant inside it. From commit to commit, a
+mutant keeps its history if its lines didn't change and the key is the same, at the same path or in a
+file that git takes for renamed.
 
 ### 2. Input format: mutation-testing-elements JSON
 The Stryker report schema. Supported natively by StrykerJS, Stryker.NET, Stryker4s,
@@ -207,7 +209,7 @@ archive nor SQLite.
       stored: changing it later changes the IDs.
   - Done in `crates/ingest/src/fingerprint.rs`: SHA-256 over length-prefixed fields, with a
     version in every hash (`VERSION`). `Fingerprint` has a strict `id` and a `fuzzy_key` (without
-    function or index). The grammars are pinned with `=`, because they decide the IDs. The call
+    path, function or index). The grammars are pinned with `=`, because they decide the IDs. The call
     naming is in `call_assigned_name` in `locate.rs`.
   - The module docs of `fingerprint.rs` list what is guaranteed, what is best effort and what
     is a known limitation. `crates/ingest/tests/fingerprint_properties.rs` checks the
@@ -221,7 +223,8 @@ archive nor SQLite.
     - Mutants without text are numbered among the report's mutants without text, so partial
       reports can change their IDs. In reports of the same source, they are matched by offset
       instead.
-    - Renaming a file loses its mutants' history (see the known limitation below).
+    - Renaming a file changes the IDs of its mutants. Their history follows git's renames (task
+      13).
 - [x] **5. ID stability test:** run StrykerJS at 10–20 consecutive commits of a real repo
       and measure how many mutants are matched across commits
       (line insertions, renames, moved functions) – *needs 4*
@@ -370,20 +373,18 @@ archive nor SQLite.
   - Where git can't tell (a shallow or partial clone, Git LFS), the mutants stay, and `rebuild`
     says for how many files and names the first.
   - On the 14 reports of task 5: 760 mutants leave the state, 120 of files deleted in #558 and 640
-    of the files that #564 renamed. It then has the 23,153 mutants of the last report. The other
+    of the files that #564 renamed (before task 13 followed renames). It then has the 23,153 mutants
+    of the last report. The other
     tables don't change, and a rebuild still takes about 3 s.
 
 **D: Follow mutants across files**
 - [ ] **13. Match across files:** pair the mutants left unmatched in files that were renamed,
       shrunk or deleted with those in files that are new or grew at the same commit –
       *needs 6, 9*
-  - `match_files` already gets all files of both commits and the changed files between them
-    (`Changes`, renames listed as deleted and added). `History` in `crates/store` still assumes
-    that a mutant stays at its path: also drop a moved mutant from the file at its old path, and
-    don't find it by its source while another path has it. Retiring (task 12) compares each file
-    at its path, so it has to follow the move too.
-  - Renamed files: use git rename detection. In task 5, #564 renamed 20 files: 640 mutants
-    only before, 782 only after.
+  - Renamed files are done: `match_files` follows the renames that git reports (`Changes::renamed`),
+    `History` in `crates/store` keeps a mutant at one path at a time, and retiring (task 12)
+    compares a renamed file with the one at its new path. In task 5, #564 renamed 20 files: all 640
+    mutants that were lost with them match now. Open: moved blocks.
   - Code moved into new files with other content, which git doesn't take for a rename: in
     task 5, up to about 60% of the lost mutants of #552 and #556 had the same mutant in a new
     file of the same commit (an upper bound), 9% of those of #558.
@@ -406,8 +407,8 @@ archive nor SQLite.
 
 Tasks 6 and 7 don't depend on group A and can be done in parallel.
 
-**Known limitation:** the file path is part of both the ID and the fuzzy key, so renaming a file
-or moving code into another file loses its mutants' history. Follow-up: task 13.
+**Known limitation:** code that moves into another file loses its mutants' history, unless the
+whole file is renamed. Follow-up: task 13.
 
 **Crates:** `serde`, `serde_json`, `tree-sitter`, `tree-sitter-javascript`,
 `tree-sitter-typescript`, `rusqlite`, `gix`, `clap`, `anyhow`/`thiserror`, `sha2` or `blake3`

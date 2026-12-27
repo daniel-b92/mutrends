@@ -1,0 +1,298 @@
+//! How a rebuild follows mutants to other files, with real repositories.
+
+mod common;
+
+use std::fs;
+
+use common::{Repo, at, file, function, git, rows, run, some};
+use tempfile::TempDir;
+
+const A: &str = "first.check(v > 0);";
+const B: &str = "second.check(v > 0);";
+const C: &str = "third.check(v > 0);";
+
+/// Two mutants, on lines 2 and 3.
+fn source() -> String {
+    function("f", &[A, B])
+}
+
+/// [`source`] with another first line.
+fn changed() -> String {
+    function("f", &[C, B])
+}
+
+/// A repository whose first commit has [`source`] in `a.js`, with a full run of it.
+fn one_file() -> (Repo, String) {
+    let repo = Repo::new();
+    let source = source();
+    let first = repo.commit(&[("a.js", Some(&source))]);
+    repo.history.add(run(&first, ""), &[file("a.js", &source)]);
+    (repo, first)
+}
+
+/// Commits `source` at `to` instead of the file at `from`.
+fn rename(repo: &Repo, from: &str, to: &str, source: &str) -> String {
+    repo.commit(&[(from, None), (to, Some(source))])
+}
+
+#[test]
+fn a_renamed_file_keeps_the_mutants_of_unchanged_lines() {
+    for source in [source(), changed()] {
+        let (repo, first) = one_file();
+        let second = rename(&repo, "a.js", "sub/b.js", &source);
+        repo.history
+            .add(run(&second, &first), &[file("sub/b.js", &source)]);
+
+        let db = repo.rebuild();
+
+        let before = db.mutants(0, "a.js", &self::source());
+        let after = db.mutants(1, "sub/b.js", &source);
+        assert_eq!(after[B], before[B]);
+        match after.get(A) {
+            Some(&mutant) => assert_eq!(mutant, before[A]),
+            None => assert!(db.is_new(1, after[C])),
+        }
+        assert_eq!(rows(&db), at("sub/b.js", &[2, 3]), "{source}");
+    }
+}
+
+#[test]
+fn a_reverted_rename_gives_the_mutants_back() {
+    for renamed in [source(), changed()] {
+        let (repo, first) = one_file();
+        let source = source();
+        let second = rename(&repo, "a.js", "b.js", &renamed);
+        repo.history
+            .add(run(&second, &first), &[file("b.js", &renamed)]);
+        let third = rename(&repo, "b.js", "a.js", &source);
+        repo.history
+            .add(run(&third, &second), &[file("a.js", &source)]);
+
+        let db = repo.rebuild();
+
+        assert_eq!(
+            db.mutants(2, "a.js", &source),
+            db.mutants(0, "a.js", &source),
+            "{renamed}"
+        );
+        assert_eq!(rows(&db), at("a.js", &[2, 3]));
+    }
+}
+
+#[test]
+#[ignore = "moved blocks are step 5 of task 13"]
+fn a_function_keeps_its_mutants_when_it_moves_to_another_file_and_back() {
+    let moving = function("moving", &[A, B]);
+    let staying = function("staying", &[C]);
+    let other = function("other", &["n();"]);
+    for existing in [false, true] {
+        let repo = Repo::new();
+        let both = format!("{staying}{moving}");
+        let old = existing.then_some(other.as_str());
+        let mut files = vec![("a.js", Some(both.as_str()))];
+        files.extend(old.map(|old| ("b.js", Some(old))));
+        let first = repo.commit(&files);
+        repo.history.add(run(&first, ""), &[file("a.js", &both)]);
+        let moved = format!("{}{moving}", old.unwrap_or_default());
+        let second = repo.commit(&[("a.js", Some(&staying)), ("b.js", Some(&moved))]);
+        let files = [file("a.js", &staying), file("b.js", &moved)];
+        repo.history.add(run(&second, &first), &files);
+        let third = repo.commit(&[("a.js", Some(&both)), ("b.js", old)]);
+        repo.history
+            .add(run(&third, &second), &[file("a.js", &both)]);
+
+        let db = repo.rebuild();
+
+        let before = db.mutants(0, "a.js", &both);
+        let after = db.mutants(1, "b.js", &moved);
+        assert_eq!((after[A], after[B]), (before[A], before[B]), "{existing}");
+        assert_eq!(db.mutants(2, "a.js", &both), before, "{existing}");
+    }
+}
+
+#[test]
+fn a_rename_that_only_a_diff_run_covers_keeps_the_state() {
+    let (repo, first) = one_file();
+    let changed = changed();
+    let second = rename(&repo, "a.js", "b.js", &changed);
+    let files = [some("b.js", &changed, &[C])];
+    repo.history.add(run(&second, &first).diff(), &files);
+
+    let db = repo.rebuild();
+
+    // The row has the path of the run that reported it. The new mutant comes with a full run.
+    assert_eq!(rows(&db), at("a.js", &[3]));
+    let old = db.mutants(0, "a.js", &source());
+    drop(db);
+
+    let third = repo.commit(&[("README.md", Some("read me\n"))]);
+    repo.history
+        .add(run(&third, &second), &[file("b.js", &changed)]);
+
+    let db = repo.rebuild();
+
+    assert_eq!(db.mutants(2, "b.js", &changed)[B], old[B]);
+    assert_eq!(rows(&db), at("b.js", &[2, 3]));
+}
+
+#[test]
+fn a_diff_run_updates_the_mutants_of_a_renamed_file() {
+    let (repo, first) = one_file();
+    let source = source();
+    let second = rename(&repo, "a.js", "b.js", &source);
+    let files = [file("b.js", &source).status(B, "Killed")];
+    repo.history.add(run(&second, &first).diff(), &files);
+
+    let db = repo.rebuild();
+
+    let status = &db.current()[&("a.js".to_string(), 3)];
+    assert_eq!(status, &("Killed".to_string(), Some(1)));
+}
+
+#[test]
+fn the_mutants_at_a_path_of_the_state_are_the_current_ones() {
+    let repo = Repo::new();
+    let source = source();
+    let first = repo.commit(&[("a.js", Some(&source))]);
+    repo.history.add(run(&first, ""), &[file("a.js", &source)]);
+    // Another engine has not reported `b.js`, so it says nothing about the mutants of this one.
+    let second = rename(&repo, "a.js", "b.js", &source);
+    let other = run(&second, &first).engine("other");
+    repo.history.add(other, &[file("b.js", &source)]);
+
+    assert_eq!(
+        rows(&repo.rebuild()),
+        [at("a.js", &[2, 3]), at("b.js", &[2, 3])].concat()
+    );
+}
+
+#[test]
+fn a_rename_that_the_matching_does_not_see_leaves_no_mutant_twice() {
+    let (repo, first) = one_file();
+    let source = source();
+    let second = rename(&repo, "a.js", "b.js", &source);
+    // Another package, whose run of the second commit comes first and has no mutants.
+    repo.history.add(run(&second, &first).dir("other"), &[]);
+    // Its base is that run, of the same commit, so no files changed since then.
+    repo.history
+        .add(run(&second, &first), &[file("b.js", &source)]);
+
+    let db = repo.rebuild();
+
+    // A known limitation: they count as new. The old ones are still retired.
+    let after = db.mutants(2, "b.js", &source);
+    assert!(db.is_new(2, after[A]) && db.is_new(2, after[B]));
+    assert_eq!(rows(&db), at("b.js", &[2, 3]));
+}
+
+#[test]
+fn a_copy_at_the_old_path_takes_no_mutant_from_the_new_one() {
+    for with_the_new_path in [false, true] {
+        let (repo, first) = one_file();
+        let source = source();
+        let second = rename(&repo, "a.js", "b.js", &source);
+        repo.history
+            .add(run(&second, &first), &[file("b.js", &source)]);
+        let third = repo.commit(&[("a.js", Some(&source))]);
+        let mut report = vec![file("a.js", &source)];
+        if with_the_new_path {
+            report.push(file("b.js", &source));
+        }
+        repo.history.add(run(&third, &second), &report);
+
+        let db = repo.rebuild();
+
+        let copy = db.mutants(2, "a.js", &source);
+        assert!(
+            db.is_new(2, copy[A]) && db.is_new(2, copy[B]),
+            "{with_the_new_path}"
+        );
+        if with_the_new_path {
+            let renamed = db.mutants(2, "b.js", &source);
+            assert_eq!(renamed, db.mutants(0, "a.js", &source));
+        }
+        assert_eq!(
+            rows(&db),
+            [at("a.js", &[2, 3]), at("b.js", &[2, 3])].concat(),
+            "{with_the_new_path}"
+        );
+    }
+}
+
+#[test]
+fn a_pull_request_that_renames_a_file_leaves_the_history_of_main() {
+    let (repo, first) = one_file();
+    let source = source();
+    git(repo.dir.path(), &["checkout", "-q", "-b", "side"], "");
+    let pushed = rename(&repo, "a.js", "b.js", &source);
+    let side = run(&pushed, &first).branch("side");
+    repo.history.add(side, &[file("b.js", &source)]);
+
+    let db = repo.rebuild();
+
+    assert_eq!(
+        db.mutants(1, "b.js", &source),
+        db.mutants(0, "a.js", &source)
+    );
+    assert_eq!(rows(&db), at("a.js", &[2, 3]));
+    drop(db);
+
+    git(repo.dir.path(), &["checkout", "-q", "main"], "");
+    let arguments = ["merge", "-q", "--no-ff", "-m", "merge", "side"];
+    git(repo.dir.path(), &arguments, "");
+    let merge = git(repo.dir.path(), &["rev-parse", "HEAD"], "");
+    let parents = format!("{first} {pushed}");
+    repo.history
+        .add(run(&merge, &parents), &[file("b.js", &source)]);
+
+    let db = repo.rebuild();
+
+    assert_eq!(
+        db.mutants(2, "b.js", &source),
+        db.mutants(0, "a.js", &source)
+    );
+    assert_eq!(rows(&db), at("b.js", &[2, 3]));
+}
+
+#[test]
+fn without_git_a_renamed_file_has_new_mutants() {
+    let (repo, first) = one_file();
+    let source = source();
+    let second = rename(&repo, "a.js", "b.js", &source);
+    repo.history
+        .add(run(&second, &first), &[file("b.js", &source)]);
+    let new_and_old = |db: common::Db| {
+        let after = db.mutants(1, "b.js", &source);
+        assert!(db.is_new(1, after[A]) && db.is_new(1, after[B]));
+        assert_eq!(
+            rows(&db),
+            [at("a.js", &[2, 3]), at("b.js", &[2, 3])].concat()
+        );
+    };
+
+    new_and_old(repo.history.rebuild());
+
+    let clone = TempDir::new().unwrap();
+    let url = format!("file://{}", repo.dir.path().display());
+    git(
+        clone.path(),
+        &["clone", "-q", "--depth", "1", &url, "."],
+        "",
+    );
+    new_and_old(repo.history.rebuild_in(clone.path()));
+}
+
+#[test]
+fn a_file_that_is_renamed_and_edited_too_much_has_new_mutants() {
+    let (repo, first) = one_file();
+    let other = function("g", &["x();", "y();", A, "z();", "w();", "u();", "t();"]);
+    fs::remove_file(repo.dir.path().join("a.js")).unwrap();
+    let second = repo.commit(&[("b.js", Some(&other))]);
+    repo.history
+        .add(run(&second, &first), &[file("b.js", &other)]);
+
+    let db = repo.rebuild();
+
+    assert!(db.is_new(1, db.mutants(1, "b.js", &other)[A]));
+    assert_eq!(rows(&db), at("b.js", &[4]));
+}

@@ -39,12 +39,13 @@ The report still has each file's source and each mutant's location, mutator and 
 | `results/reports/<nn>-<sha>.meta.json` | Versions, run time, number of files and mutants, statuses |
 | `results/measure/<a>..<b>.txt` | Output of `match_reports`: the counts, the skipped files, then every unmatched mutant outside the diff hunks |
 | `results/measure/<a>..<b>.diff` | `git diff --histogram -U1` of the mutate scope, which `match_reports` reads (all options are in `measure.sh`) |
-| `results/measure/<a>..<b>.renames` | The renames that `git diff -M` detects, for the split by path |
+| `results/measure/<a>..<b>.renames` | The renames that `git diff -M` detects, which `match_reports` reads |
 
-`measure.sh` prints one line per pair. The **same-path** rate decides the checkpoint: the path is
-part of every fingerprint, so mutants in a renamed or moved file can't match (known limitation).
-They are counted in `only-old` and `only-new`, and the `.renames` file says how many of them
-belong to a rename. A file of an unsupported type, such as `App.vue`, is skipped: its mutants are
+`measure.sh` prints one line per pair. The **same-path** rate decides the checkpoint. Outside their
+own path, mutants only match in a file that git takes for renamed (`renamed`) or, once task 13 of
+the roadmap has that, in lines that moved to another file (`moved`, 0 until then). The mutants of
+files that only one report has are counted in `only-old` and `only-new`, also those that match
+through a rename. A file of an unsupported type, such as `App.vue`, is skipped: its mutants are
 counted apart, and `skipped` is the number of such files.
 
 ## Setup
@@ -65,31 +66,33 @@ counted apart, and `skipped` is the number of such files.
 Run on 2026-12-22: StrykerJS 10.2.0, TypeScript 6.0.3, concurrency 10, about 2.5 minutes per
 commit (4.5 for the first one). Every report is complete: 22,831 to 23,153 mutants in 604 to
 638 files, all `Survived`. The matches were measured again on the same reports on 2026-12-24,
-after `match_files` was reduced to a line diff: a mutant on a changed line is a new one.
+after `match_files` was reduced to a line diff (a mutant on a changed line is a new one), and on
+2026-12-27, after it started to follow renames.
 
 **The checkpoint is met.** The Dependabot commits (#560–#562) don't touch the source, so
 anything below 100% there would be a bug in mutrends: they match 100%. No miss is outside the diff
 hunks.
 
-| Pair    | PR    | Before | After  | Matched | Same path | Only old | Only new | Skipped | Outside |
-|---------|-------|-------:|-------:|--------:|----------:|---------:|---------:|--------:|--------:|
-| 00..01  | #552  | 22,831 | 22,833 | 22,141  | 96.98%    | 0        | 665      | 0       | 0       |
-| 01..02  | #555  | 22,833 | 22,843 | 22,830  | 99.99%    | 0        | 10       | 0       | 0       |
-| 02..03  | #556  | 22,843 | 22,850 | 22,504  | 98.52%    | 0        | 297      | 0       | 0       |
-| 03..04  | #542  | 22,850 | 22,828 | 22,752  | 99.57%    | 0        | 0        | 0       | 0       |
-| 04..05  | #557  | 22,828 | 22,853 | 22,598  | 98.99%    | 0        | 39       | 0       | 0       |
-| 05..06  | #558  | 22,853 | 23,108 | 22,591  | 99.38%    | 120      | 357      | 0       | 0       |
-| 06..07  | #560  | 23,108 | 23,108 | 23,108  | 100.00%   | 0        | 0        | 0       | 0       |
-| 07..08  | #561  | 23,108 | 23,108 | 23,108  | 100.00%   | 0        | 0        | 0       | 0       |
-| 08..09  | #562  | 23,108 | 23,108 | 23,108  | 100.00%   | 0        | 0        | 0       | 0       |
-| 09..10  | #563  | 23,108 | 23,105 | 23,071  | 99.84%    | 0        | 0        | 0       | 0       |
-| 10..11  | #564  | 23,105 | 23,073 | 22,216  | 98.89%    | 640      | 782      | 0       | 0       |
-| 11..12  | #565  | 23,073 | 23,080 | 22,898  | 99.24%    | 0        | 181      | 0       | 0       |
-| 12..13  | #567  | 23,080 | 23,153 | 23,021  | 99.74%    | 0        | 54       | 0       | 0       |
-| 00..13  | all   | 22,831 | 23,153 | 20,259  | 91.79%    | 760      | 2,396    | 0       | 0       |
+| Pair    | PR    | Before | After  | Matched | Renamed | Same path | Only old | Only new | Skipped | Outside |
+|---------|-------|-------:|-------:|--------:|--------:|----------:|---------:|---------:|--------:|--------:|
+| 00..01  | #552  | 22,831 | 22,833 | 22,141  | 0       | 96.98%    | 0        | 665      | 0       | 0       |
+| 01..02  | #555  | 22,833 | 22,843 | 22,830  | 0       | 99.99%    | 0        | 10       | 0       | 0       |
+| 02..03  | #556  | 22,843 | 22,850 | 22,504  | 0       | 98.52%    | 0        | 297      | 0       | 0       |
+| 03..04  | #542  | 22,850 | 22,828 | 22,752  | 0       | 99.57%    | 0        | 0        | 0       | 0       |
+| 04..05  | #557  | 22,828 | 22,853 | 22,598  | 0       | 98.99%    | 0        | 39       | 0       | 0       |
+| 05..06  | #558  | 22,853 | 23,108 | 22,591  | 0       | 99.38%    | 120      | 357      | 0       | 0       |
+| 06..07  | #560  | 23,108 | 23,108 | 23,108  | 0       | 100.00%   | 0        | 0        | 0       | 0       |
+| 07..08  | #561  | 23,108 | 23,108 | 23,108  | 0       | 100.00%   | 0        | 0        | 0       | 0       |
+| 08..09  | #562  | 23,108 | 23,108 | 23,108  | 0       | 100.00%   | 0        | 0        | 0       | 0       |
+| 09..10  | #563  | 23,108 | 23,105 | 23,071  | 0       | 99.84%    | 0        | 0        | 0       | 0       |
+| 10..11  | #564  | 23,105 | 23,073 | 22,856  | 640     | 98.89%    | 640      | 782      | 0       | 0       |
+| 11..12  | #565  | 23,073 | 23,080 | 22,898  | 0       | 99.24%    | 0        | 181      | 0       | 0       |
+| 12..13  | #567  | 23,080 | 23,153 | 23,021  | 0       | 99.74%    | 0        | 54       | 0       | 0       |
+| 00..13  | all   | 22,831 | 23,153 | 20,899  | 640     | 91.79%    | 760      | 2,396    | 0       | 0       |
 
+- *Renamed*: matches in a file that git takes for renamed.
 - *Same path*: the share of the old report's mutants, in files that the new report still has and
-  that aren't skipped, that matched.
+  that aren't skipped, that matched at their path.
 - *Only old* / *only new*: mutants in files that only the old or only the new report has, without
   skipped files.
 - *Skipped*: files of an unsupported type.
@@ -127,8 +130,9 @@ Before `match_files` compared the lines, there were 8 others, which match now:
 
 ### Moved functions and renames
 
-Moved functions go unmatched, nearly always because they moved to another file: the path is part of
-every fingerprint (known limitation). Moving within a file loses the history too, but is rare here.
+Moved functions go unmatched, nearly always because they moved to another file: apart from renames,
+a mutant is only looked for at its own path. Moving within a file loses the history too, but is rare
+here.
 A renamed function only affects the mutants on the line with its name.
 
 - **#552**: 690 mutants removed inside hunks, all of them in
@@ -140,8 +144,8 @@ A renamed function only affects the mutants on the line with its name.
   `waitForFilesFromFolderToBeInSync.ts`), 357 in 5 new ones (`collectionModelMirror.ts`,
   `collectionModelPublisher.ts`, `baseCollectionModel.ts` and others).
 - **#564**: 20 renames (11 source files, 9 tests), 640 mutants only before and 782 only after.
-  Git rename detection would recover these, but not the functions of #552, #556 and #558: they
-  moved into new files with other content, which git does not take for renames.
+  All 640 match through git's rename detection. That doesn't help the functions of #552, #556 and
+  #558: they moved into new files with other content, which git does not take for renames.
 
 How much of that code moved and how much was rewritten: of the mutants lost from the shrunk
 and deleted files, this many have a mutant with the same mutator, replacement and original text
@@ -153,8 +157,8 @@ in the new files of the same commit (a multiset comparison, so an upper bound fo
 | #556 | 331  | 197 (60%)                 |
 | #558 | 120  | 11 (9%)                   |
 
-Over the whole range, 91.79% of the mutants at the same path keep their history, and 88.73% of
-all mutants. Most of the losses come from code that moved into new files, not from renames. To
-keep that history, matching has to follow mutants across files, not only through git's renames
-(task 13 of the roadmap). In #552 and #556 that could be worth up to about 60% of the lost
-mutants, in #558 little: the server's collection model is new code, not moved code.
+Over the whole range, 91.79% of the mutants at the same path keep their history, and 91.54% of
+all mutants (88.73% without renames). Most of the remaining losses come from code that moved into
+new files. To keep that history, matching has to follow moved lines across files (task 13 of the
+roadmap). In #552 and #556 that could be worth up to about 60% of the lost mutants, in #558
+little: the server's collection model is new code, not moved code.

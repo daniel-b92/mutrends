@@ -2,19 +2,21 @@
 //! history.
 //!
 //! [`match_files`] gets all files of both sides at once, and a [`Partner`] names the path it was
-//! found at. So following mutants across files (task 13 of the roadmap) only changes this module.
-//! It is not part of the fingerprints: changing it needs a rebuild of the database, but no new
-//! [`fingerprint::VERSION`](crate::fingerprint::VERSION).
+//! found at, which can be another one. It is not part of the fingerprints: changing it needs a
+//! rebuild of the database, but no new [`fingerprint::VERSION`](crate::fingerprint::VERSION).
 //!
 //! # How mutants pair
 //!
-//! **Same line, same history. Changed line, new mutant.** Only mutants of the same path with the
-//! same [`fuzzy_key`](Fingerprint::fuzzy_key) pair:
+//! **Same line, same history. Changed line, new mutant.** Only mutants with the same
+//! [`fuzzy_key`](Fingerprint::fuzzy_key) pair. First, those of the same path:
 //!
 //! 1. If the file's source is the same on both sides, each mutant pairs with the one at the same
 //!    place ([`match_same_source`]).
 //! 2. Else the sources are compared line by line, as `git diff --histogram` does. A mutant whose
 //!    lines are all unchanged pairs with the one at the same place in them.
+//!
+//! Then, for each file that git takes for renamed ([`Changes::renamed`]), the mutants that are
+//! left pair by the same line diff, between the file at its old path and the one at its new path.
 //!
 //! All others stay without a partner. Nothing in the reports says whether a mutant on a changed line
 //! is the old one or another one like it, so this doesn't guess.
@@ -31,6 +33,8 @@
 //!   - If another new line is a copy of one that the file had before, none of the new or replaced
 //!     lines reads the same as the line right above or right below the changed block.
 //!   - The mutants keep their node type (new code can change how the lines after it are parsed).
+//! - **A renamed file keeps its mutants:** what holds above also holds between the file at its old
+//!   path and at its new one, if git takes it for renamed.
 //! - **A mutant on a changed line has no partner.** The lines of two partners read the same, and
 //!   both mutants are at the same place in them.
 //! - LF and CRLF are the same, if the file has no syntax errors. Else they can change node types,
@@ -59,14 +63,23 @@
 //!   the copy takes over the history, and the old one counts as new.
 //! - A line that a deleted function and a new one next to it have in common counts as unchanged,
 //!   so the new function's mutant takes over the history, as in `git blame`.
-//! - A renamed file or code moved to another file loses its history (task 13 of the roadmap).
+//! - Code that moves to another file loses its history, unless the whole file is renamed (moved
+//!   blocks are still open in task 13 of the roadmap).
+//! - A renamed file is only followed if git takes it for renamed. Without a repository, or without
+//!   the two commits and their contents, it isn't, and neither is a file that changed too much, or
+//!   one that is renamed in uncommitted changes.
+//! - `changes` are those between the two commits. A rename that happened before that, after the
+//!   report that the files `before` are from, isn't seen. That can be so if the last run before this
+//!   one is of another engine or run directory, such as another package.
+//! - If `before` still has a file at the new path of a renamed one, from before it was deleted,
+//!   its mutants on unchanged lines come first.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use sha2::{Digest, Sha256};
 
 use crate::fingerprint::Fingerprint;
-use crate::git::Changes;
+use crate::git::{Changes, Rename};
 use crate::lines::Unchanged;
 
 /// A file's source, as far as matching is concerned: CRLF and LF are the same.
@@ -128,13 +141,13 @@ pub type Matches<'a> = BTreeMap<&'a str, Vec<Option<Partner<'a>>>>;
 /// Mutants without a partner are new, as far as `before` knows.
 ///
 /// `changes` are the files that differ between the commits of the two sides, if both are known.
-/// They are not used yet: every mutant is only looked for at its own path.
+/// Without them, every mutant is only looked for at its own path.
 pub fn match_files<'a>(
     before: &Files<'a>,
     after: &Files<'a>,
-    _changes: Option<&Changes>,
+    changes: Option<&Changes>,
 ) -> Matches<'a> {
-    after
+    let mut matches: Matches = after
         .iter()
         .map(|(&path, mutants)| {
             let partners = match before.get(path) {
@@ -147,7 +160,49 @@ pub fn match_files<'a>(
                 .collect();
             (path, partners)
         })
-        .collect()
+        .collect();
+    for rename in changes.iter().flat_map(|changes| &changes.renamed) {
+        match_renamed(before, after, rename, &mut matches);
+    }
+    matches
+}
+
+/// Gives the mutants of a renamed file that have no partner yet those of its old path, if the two
+/// sides have the file.
+fn match_renamed<'a>(
+    before: &Files<'a>,
+    after: &Files<'a>,
+    rename: &Rename,
+    matches: &mut Matches<'a>,
+) {
+    let (Some((&from, old)), Some((&to, new))) = (
+        before.get_key_value(rename.from.as_str()),
+        after.get_key_value(rename.to.as_str()),
+    ) else {
+        return;
+    };
+    // Those that are still at the old path, if the report has that too.
+    let taken: HashSet<usize> = matches
+        .get(from)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|partner| partner.path == from)
+        .map(|partner| partner.position)
+        .collect();
+    // Also if the sources are the same: `same_source_key` has the path in it.
+    let found = match_unchanged_lines(old, new);
+    let partners = matches.get_mut(to).expect("each file after has partners");
+    for (partner, position) in partners.iter_mut().zip(found) {
+        if partner.is_none()
+            && let Some(position) = position.filter(|position| !taken.contains(position))
+        {
+            *partner = Some(Partner {
+                path: from,
+                position,
+            });
+        }
+    }
 }
 
 /// For each mutant of `after`, the position of its partner in `before`, if both are mutants of the
@@ -400,7 +455,48 @@ mod tests {
     }
 
     #[test]
-    fn mutants_only_pair_at_their_own_path() {
+    fn a_renamed_file_gets_what_is_not_at_its_old_path_anymore() {
+        let mutants = mutants(TWO, &[0, 1]);
+        let renamed = Changes {
+            renamed: vec![Rename {
+                from: "a.js".to_string(),
+                to: "b.js".to_string(),
+            }],
+            ..Changes::default()
+        };
+        let matches = |after: &Files<'static>, before: &Files<'static>| {
+            let matches = match_files(before, after, Some(&renamed));
+            matches.into_values().collect::<Vec<_>>()
+        };
+        let mutants: &'static _ = Box::leak(Box::new(mutants));
+        let old = |position| {
+            Some(Partner {
+                path: "a.js",
+                position,
+            })
+        };
+        let new = files("b.js", mutants);
+
+        assert_eq!(matches(&new, &files("a.js", mutants)), [[old(0), old(1)]]);
+        // A report that has both paths.
+        let mut both = files("a.js", mutants);
+        both.extend(files("b.js", mutants));
+        assert_eq!(
+            matches(&both, &files("a.js", mutants)),
+            [[old(0), old(1)], [None, None]]
+        );
+        // A history that has both paths: what is at the new one comes first.
+        let same = |position| {
+            Some(Partner {
+                path: "b.js",
+                position,
+            })
+        };
+        assert_eq!(matches(&new, &both), [[same(0), same(1)]]);
+    }
+
+    #[test]
+    fn without_a_rename_mutants_only_pair_at_their_own_path() {
         let mutants = mutants(TWO, &[0, 1]);
 
         let matches = match_files(&files("a.js", &mutants), &files("b.js", &mutants), None);

@@ -4,8 +4,7 @@ mod common;
 
 use std::fs;
 
-use common::{Db, History, file, function, git, run, some};
-use tempfile::TempDir;
+use common::{Repo, at, file, function, git, rows, run, some, unchecked};
 
 const A: &str = "a(v > 0);";
 const B: &str = "b(v > 0);";
@@ -19,64 +18,6 @@ fn source() -> String {
 /// [`source`] with another first line.
 fn changed() -> String {
     function("f", &[C, B])
-}
-
-/// A repository, and the runs of its commits.
-struct Repo {
-    dir: TempDir,
-    history: History,
-}
-
-impl Repo {
-    fn new() -> Self {
-        let dir = TempDir::new().unwrap();
-        git(dir.path(), &["init", "-q"], "");
-        Self {
-            dir,
-            history: History::new(),
-        }
-    }
-
-    /// Commits these changes: a file without content is deleted. Returns the commit.
-    fn commit(&self, files: &[(&str, Option<&str>)]) -> String {
-        for &(path, content) in files {
-            let path = self.dir.path().join(path);
-            match content {
-                Some(content) => {
-                    fs::create_dir_all(path.parent().unwrap()).unwrap();
-                    fs::write(path, content).unwrap();
-                }
-                None => fs::remove_file(path).unwrap(),
-            }
-        }
-        self.commit_all()
-    }
-
-    fn commit_all(&self) -> String {
-        git(self.dir.path(), &["add", "-A"], "");
-        let arguments = ["commit", "-q", "--allow-empty", "-m", "change"];
-        git(self.dir.path(), &arguments, "");
-        git(self.dir.path(), &["rev-parse", "HEAD"], "")
-    }
-
-    fn rebuild(&self) -> Db {
-        self.history.rebuild_in(self.dir.path())
-    }
-}
-
-/// The file and line of each mutant of the current state.
-fn rows(db: &Db) -> Vec<(String, i64)> {
-    db.current().into_keys().collect()
-}
-
-fn at(path: &str, lines: &[i64]) -> Vec<(String, i64)> {
-    lines.iter().map(|&line| (path.to_string(), line)).collect()
-}
-
-/// The paths that could not be checked.
-fn unchecked(db: &Db) -> Vec<&str> {
-    let unchecked = db.summary.unchecked.iter();
-    unchecked.map(|file| file.path.as_str()).collect()
 }
 
 /// A repository whose first commit has [`source`] in `a.js` and `b.js`, with a full run of it.
@@ -107,7 +48,7 @@ fn the_mutants_of_a_deleted_file_are_retired() {
 }
 
 #[test]
-fn a_renamed_file_loses_its_old_mutants() {
+fn a_renamed_file_keeps_its_mutants_at_the_new_path() {
     let repo = Repo::new();
     let source = source();
     let first = repo.commit(&[("a.js", Some(&source))]);
@@ -116,7 +57,13 @@ fn a_renamed_file_loses_its_old_mutants() {
     repo.history
         .add(run(&second, &first), &[file("b.js", &source)]);
 
-    assert_eq!(rows(&repo.rebuild()), at("b.js", &[2, 3]));
+    let db = repo.rebuild();
+
+    assert_eq!(
+        db.mutants(1, "b.js", &source),
+        db.mutants(0, "a.js", &source)
+    );
+    assert_eq!(rows(&db), at("b.js", &[2, 3]));
 }
 
 #[test]

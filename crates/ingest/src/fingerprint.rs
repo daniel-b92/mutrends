@@ -4,8 +4,10 @@
 //!
 //! - [`Fingerprint::id`] hashes the file path, the enclosing function, the node type, the
 //!   mutation kind (mutator name and replacement), the original text and an occurrence index.
-//! - [`Fingerprint::fuzzy_key`] hashes the same, except the enclosing function and the index. It
-//!   stays the same if the function is renamed, but identical mutants share it.
+//! - [`Fingerprint::fuzzy_key`] hashes the same, except the path, the enclosing function and the
+//!   index, and without the indentation of the lines after the first in the text, the replacement
+//!   and the description. It stays the same if the function is renamed or the code moves to another
+//!   file, also with another indentation, but identical mutants share it.
 //!
 //! [`Fingerprint::same_source_key`] is only for two reports of the same source, see
 //! [`match_same_source`](crate::matching::match_same_source).
@@ -70,7 +72,10 @@
 //!   gives neither a `replacement` nor a `description`, are told apart by their order in the
 //!   report. A partial report that leaves out one of them can give its IDs to another.
 //! - The path is part of the IDs, so it must be relative to the repository root (see
-//!   [`fingerprint_file`]), and renaming a file loses its mutants' history.
+//!   [`fingerprint_file`]), and renaming a file changes them. So history has to follow
+//!   [`match_files`](crate::matching::match_files) there, too.
+//! - The `fuzzy_key` takes mutants for the same whose code only differs in the indentation of the
+//!   lines after the first, such as in a template literal, where that changes the value.
 //! - Tree-sitter can recover from a syntax error in another way if the line endings differ. Then
 //!   mutants after the error can get another node type or function, and with it other IDs. Engines
 //!   rarely have mutants in such a file, since they parse it too.
@@ -97,8 +102,9 @@ pub struct Fingerprint {
     /// Unique within the file. It identifies the mutant within its function, but code inserted
     /// above the mutant can shift it: see the module docs.
     pub id: MutantId,
-    /// Identifies the mutant independently of the name of its function. Not unique: identical
-    /// mutants share it, in the same function or in different ones.
+    /// Identifies the mutant independently of the path, the name of its function and the
+    /// indentation. Not unique: identical mutants share it, in the same function or in different
+    /// ones, also of other files.
     pub fuzzy_key: MutantId,
     /// Identifies the mutant among those of the same source, whichever of them a report has.
     /// Unique within the file. It is the `id`, except for a mutant without text, whose `id`
@@ -162,8 +168,8 @@ pub fn fingerprint_file(path: &str, file: &FileResult) -> Result<Vec<Fingerprint
         .iter()
         .zip(&located)
         .map(|(mutant, node)| {
-            let fuzzy_key = fuzzy_key(path, mutant, node);
-            let strict_key = strict_key(node, &fuzzy_key);
+            let fuzzy_key = fuzzy_key(mutant, node);
+            let strict_key = strict_key(path, mutant, node);
             (fuzzy_key, strict_key)
         })
         .collect();
@@ -286,35 +292,66 @@ fn placement(node: &MutatedNode) -> u32 {
     u32::from(node.node_range != node.range) | (u32::from(node.splits_token) << 1)
 }
 
-/// Everything that identifies a mutant but its function.
-fn fuzzy_key(path: &str, mutant: &Mutant, node: &MutatedNode) -> Vec<u8> {
+/// Everything that identifies a mutant wherever it is: not its path or function, and not the
+/// indentation of the lines after the first one.
+fn fuzzy_key(mutant: &Mutant, node: &MutatedNode) -> Vec<u8> {
     let mut key = Vec::new();
-    push_text(&mut key, Some(path));
     push_text(&mut key, Some(&node.node_type));
-    push_text(&mut key, Some(&mutant.mutator_name));
-    push_text(
-        &mut key,
-        mutant.replacement.as_deref().map(unix_newlines).as_deref(),
-    );
-    if mutant.replacement.is_none() {
-        // The description is the next best thing to tell mutants at the same place apart.
-        push_text(
-            &mut key,
-            mutant.description.as_deref().map(unix_newlines).as_deref(),
-        );
-    }
-    push_text(&mut key, Some(&unix_newlines(node.text)));
+    push_mutation(&mut key, mutant, node.text, without_indentation);
     key
 }
 
-fn strict_key(node: &MutatedNode, fuzzy_key: &[u8]) -> Vec<u8> {
+/// Everything that identifies a mutant among those of its file and of other files.
+fn strict_key(path: &str, mutant: &Mutant, node: &MutatedNode) -> Vec<u8> {
     let mut key = Vec::new();
     push_text(
         &mut key,
         node.function.as_deref().map(unix_newlines).as_deref(),
     );
-    key.extend_from_slice(fuzzy_key);
+    push_text(&mut key, Some(path));
+    push_text(&mut key, Some(&node.node_type));
+    push_mutation(&mut key, mutant, node.text, unix_newlines);
     key
+}
+
+/// Appends what the mutant does to `text`, each text as `normalized` turns it.
+fn push_mutation(
+    key: &mut Vec<u8>,
+    mutant: &Mutant,
+    text: &str,
+    normalized: fn(&str) -> Cow<'_, str>,
+) {
+    push_text(key, Some(&mutant.mutator_name));
+    push_text(
+        key,
+        mutant.replacement.as_deref().map(normalized).as_deref(),
+    );
+    if mutant.replacement.is_none() {
+        // The description is the next best thing to tell mutants at the same place apart.
+        push_text(
+            key,
+            mutant.description.as_deref().map(normalized).as_deref(),
+        );
+    }
+    push_text(key, Some(&normalized(text)));
+}
+
+/// `text` with `\n` as its line endings, and without the spaces and tabs at the start of the lines
+/// after the first one.
+fn without_indentation(text: &str) -> Cow<'_, str> {
+    let text = unix_newlines(text);
+    if !text.contains('\n') {
+        return text;
+    }
+    let lines: Vec<&str> = text
+        .split('\n')
+        .enumerate()
+        .map(|(i, line)| match i {
+            0 => line,
+            _ => line.trim_start_matches([' ', '\t']),
+        })
+        .collect();
+    Cow::Owned(lines.join("\n"))
 }
 
 /// `text` with `\r\n` turned into `\n`, as Git does when it checks out with other line endings.
@@ -903,7 +940,7 @@ mod tests {
             (
                 "path",
                 fingerprints("b.js", source, &[("v > 0", "true")]),
-                true,
+                false,
             ),
             (
                 "replacement",
@@ -953,6 +990,30 @@ mod tests {
         let ids: HashSet<_> = all.iter().map(|f| f.id).collect();
         let fuzzy_keys: HashSet<_> = all.iter().map(|f| f.fuzzy_key).collect();
         assert_eq!((ids.len(), fuzzy_keys.len()), (4, 4));
+    }
+
+    #[test]
+    fn only_the_fuzzy_key_ignores_indentation() {
+        // A block, and a replacement and a description that span lines.
+        let block = |indentation: &str| {
+            let source = format!("function f(v) {{\n{indentation}a();\n{indentation}}}\n");
+            let text = format!("{{\n{indentation}a();\n{indentation}}}");
+            let replaced = format!("{{\n{indentation}}}");
+            let replacing = fingerprints("a.js", &source, &[(&text, &replaced)])[0];
+            let mut described = file(&source, &[(&text, "")]);
+            described.mutants[0].replacement = None;
+            described.mutants[0].description = Some(replaced.clone());
+            [replacing, fingerprint_file("a.js", &described).unwrap()[0]]
+        };
+
+        for (two, four) in block("  ").into_iter().zip(block("    ")) {
+            assert_eq!(two.fuzzy_key, four.fuzzy_key);
+            assert_ne!(two.id, four.id);
+        }
+        // The first line has no indentation of its own, so spaces there are code.
+        let spaced = fingerprints("a.js", "f( 1);", &[(" 1", "x")])[0];
+        let unspaced = fingerprints("a.js", "f( 1);", &[("1", "x")])[0];
+        assert_ne!(spaced.fuzzy_key, unspaced.fuzzy_key);
     }
 
     #[test]

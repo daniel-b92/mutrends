@@ -22,12 +22,14 @@
 //! processed after their base, and otherwise in the order they were recorded.
 //!
 //! **Against the base**, mutants are paired file by file: a mutant on an unchanged line keeps its
-//! history, and one on a changed line is another mutant (see [`mutrends_ingest::matching`]). A run
-//! keeps the files of its base that its report doesn't have.
+//! history, and one on a changed line is another mutant (see [`mutrends_ingest::matching`]). So it
+//! is for a file that git takes for renamed between the two commits. A run keeps the files of its
+//! base that its report doesn't have, without the mutants that it has at another path: a mutant is
+//! at one path at a time.
 //!
 //! **Mutants the base doesn't know** are looked up in the last run in the history that had the file
-//! with the same source. That finds them again after a revert, also those on changed lines. The rest
-//! are new.
+//! with the same source, apart from those that the base has at another path. That finds them again
+//! after a revert, also those on changed lines. The rest are new.
 //!
 //! # Current state
 //!
@@ -55,7 +57,9 @@
 //! | Git shows | Mutants of the file |
 //! |---|---|
 //! | the same commit, or that the file didn't change | stay |
-//! | that the file is deleted or renamed, or a submodule replaced it | are all retired |
+//! | that the file is deleted, or a submodule replaced it | are all retired |
+//! | that the file is renamed, and the history has a file of the engine at the new path | are all retired |
+//! | that it is renamed otherwise | as for one that changed, compared with the file at the new path |
 //! | that it changed, and at the reporting commit it has the report's source | those on lines that changed or are no longer together are retired |
 //! | that it changed, but it had other content than the report's source, as with Git LFS | stay, unchecked |
 //! | no answer: the repository doesn't have or can't read a commit or the file, or it is a symlink there | stay, unchecked |
@@ -65,6 +69,10 @@
 //! are compared, so a line that changed and changed back is unchanged. Retiring only changes
 //! `current_state`, not the history, so a revert brings a retired mutant back. Without a
 //! repository, none is retired.
+//!
+//! The row of a mutant points to the result of the run that reported it last
+//! (`reported_run_id`). So it has the path and location of then, also if the file was renamed
+//! since.
 //!
 //! **Which runs count:** those of the chain, and the `diff` runs of clean commits on the main branch
 //! whose base is in the chain. A `diff` run doesn't count if its base is only the last run recorded
@@ -99,11 +107,12 @@
 //! - A result that the engine took over from an earlier run is marked as `reused`, as far as
 //!   [`mutrends_ingest::scope`] can tell.
 //! - Every mutant of every report is in `results`, or counted in `skipped_files`.
-//! - No run has a mutant twice.
+//! - No run has a mutant twice, and after no run does the history have one at two paths.
 //! - Every mutant that the history has after the tip is in `current_state` once, unless it is
 //!   retired, and no other.
-//! - A mutant is only retired if git shows that its file is deleted or renamed, or that its lines
-//!   changed or are no longer together, between the commit that reported it last and the head.
+//! - A mutant is only retired if git shows that its file is deleted, or renamed to a path that the
+//!   history has a file at, or that its lines changed or are no longer together, between the commit
+//!   that reported it last and the head.
 //! - `tested_run_id` never names a run that reused the result.
 //! - The tip is never of a commit that is an ancestor of that of another run in the history that
 //!   nothing continues in that sense, as far as the parents are known.
@@ -169,7 +178,8 @@
 //!   from the retired ones, until such a run has the file again and it isn't skipped.
 //! - Between a `diff` run that changes lines and the next full or incremental run, the old mutants
 //!   are retired and the new ones are not there yet.
-//! - A renamed file loses its mutants (task 13 of the roadmap).
+//! - If git can't compare the contents, as in a partial clone, it can't say that a file is renamed.
+//!   The mutants of the old path are then retired.
 //! - The line diff can take one of two identical lines for the other, as in the matching, so the
 //!   mutant of the deleted one can stay, and that of the other one be retired.
 //! - A mutant whose line stays but whose node type changes, because of new code before it, stays
@@ -231,7 +241,15 @@
 //!
 //! - The limitations of [`mutrends_ingest::matching`] apply. Any change to a line loses the history
 //!   of its mutants, also reformatting it. A line that a deleted function and a new one have in common
-//!   passes its history on, and a renamed file or code that moves to another file loses it.
+//!   passes its history on, and code that moves to another file loses it, unless the whole file is
+//!   renamed.
+//! - A rename counts if git sees it between the commits of a run and its base. So the mutants of a
+//!   file count as new if it was renamed before the base's commit, after its last report: the base
+//!   can be a run of another engine or run directory, such as another package of the same commit.
+//! - A rename between commits that the repository doesn't have isn't seen. The mutants of the new
+//!   path are then new, and those of the old one can stay beside them, unchecked.
+//! - If a file is renamed, then deleted, and later restored at its first path, its mutants count as
+//!   new: the history still has them at the other path.
 //! - In a `diff` run, a mutant that isn't on an unchanged line is never taken for one that the base
 //!   has. If a revert moves a line back to where it was, its mutant can count as new there, although
 //!   a full run would find it by the source. The current state then misses its result: the mutant
@@ -269,7 +287,7 @@ use crate::retire::Retirement;
 /// that readers can ask for a rebuild: if the schema, the matching, the fingerprints, the choice of
 /// the bases, the rules of the current state or those for reused results
 /// ([`mutrends_ingest::scope`]) change.
-pub const DB_VERSION: u32 = 5;
+pub const DB_VERSION: u32 = 6;
 
 // New fingerprints give other mutants: raise `DB_VERSION` along with them.
 const _: () = assert!(mutrends_ingest::fingerprint::VERSION == 1);
@@ -642,7 +660,7 @@ fn fill(
     if let (Some(tip), Some(head)) = (lineage.tip, lineage.head) {
         let mut retirement = Retirement::new(commits, &runs[head].commit);
         let mut unchecked = BTreeMap::new();
-        for (path, file) in history.files_after(tip) {
+        for (engine, path, file) in history.files_after(tip) {
             // Nothing of it is in the state, so it must not count as unchecked.
             if file.mutants.is_empty() {
                 continue;
@@ -652,8 +670,9 @@ fn fill(
                 fingerprints: &file.fingerprints,
             };
             let reported = &runs[file.run].commit;
+            let has = |path: &str| history.has_file(tip, engine, path);
             let stays = retirement
-                .stays(path, reported, &mutants)
+                .stays(path, reported, &mutants, has)
                 .unwrap_or_else(|reason| {
                     unchecked.entry(path.to_string()).or_insert(reason);
                     vec![true; file.mutants.len()]

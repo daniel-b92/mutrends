@@ -8,6 +8,7 @@
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -384,4 +385,62 @@ impl Db {
             })
             .collect()
     }
+}
+
+/// A repository, and the runs of its commits.
+pub struct Repo {
+    pub dir: TempDir,
+    pub history: History,
+}
+
+impl Repo {
+    pub fn new() -> Self {
+        let dir = TempDir::new().unwrap();
+        git(dir.path(), &["init", "-q"], "");
+        Self {
+            dir,
+            history: History::new(),
+        }
+    }
+
+    /// Commits these changes: a file without content is deleted. Returns the commit.
+    pub fn commit(&self, files: &[(&str, Option<&str>)]) -> String {
+        for &(path, content) in files {
+            let path = self.dir.path().join(path);
+            match content {
+                Some(content) => {
+                    fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    fs::write(path, content).unwrap();
+                }
+                None => fs::remove_file(path).unwrap(),
+            }
+        }
+        self.commit_all()
+    }
+
+    pub fn commit_all(&self) -> String {
+        git(self.dir.path(), &["add", "-A"], "");
+        let arguments = ["commit", "-q", "--allow-empty", "-m", "change"];
+        git(self.dir.path(), &arguments, "");
+        git(self.dir.path(), &["rev-parse", "HEAD"], "")
+    }
+
+    pub fn rebuild(&self) -> Db {
+        self.history.rebuild_in(self.dir.path())
+    }
+}
+
+/// The file and line of each mutant of the current state.
+pub fn rows(db: &Db) -> Vec<(String, i64)> {
+    db.current().into_keys().collect()
+}
+
+pub fn at(path: &str, lines: &[i64]) -> Vec<(String, i64)> {
+    lines.iter().map(|&line| (path.to_string(), line)).collect()
+}
+
+/// The paths that could not be checked.
+pub fn unchecked(db: &Db) -> Vec<&str> {
+    let unchecked = db.summary.unchecked.iter();
+    unchecked.map(|file| file.path.as_str()).collect()
 }

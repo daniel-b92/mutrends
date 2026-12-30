@@ -1,7 +1,7 @@
 # Mutation History in Rust – Roadmap
 
 A tool-agnostic **history and analytics layer for mutation testing**, built as a Rust learning project.
-Existing engines (StrykerJS, irradiate, …) generate and run the mutants. This project ingests their
+Existing engines (StrykerJS, Stryker.NET, …) generate and run the mutants. This project ingests their
 reports, gives every mutant a stable identity across runs, stores the history in SQLite, and turns it
 into insights that no existing tool provides: test regressions, flaky mutants, survivor age,
 kill matrices and risk hotspots.
@@ -29,7 +29,7 @@ come as soon as others want to try the tool.
 
 ```
 Mutation engines (existing tools)
-  StrykerJS (JS/TS) · irradiate (Python) · Stryker.NET · PIT · …
+  StrykerJS (JS/TS) · Stryker.NET (C#) · Stryker4s · PIT · …
         │  write mutation-testing-elements JSON
         ▼
 Ingest (Rust)  ◄── via `mutrends run -- <engine cmd>` or `mutrends ingest <report>`
@@ -421,23 +421,43 @@ stability test reports a match rate you trust.
 
 ---
 
-## Phase 2 – Second source: Python (irradiate)
+## Phase 2 – Second source: C# (Stryker.NET)
+
+The second source was meant to be Python with irradiate, which didn't pass its check. The phase only has
+to prove that another language and engine fit, so it doesn't depend on Python.
 
 **Tasks**
-- [ ] Validate irradiate on a real Python project first (maturity, report completeness,
+- [x] Validate irradiate on a real Python project first (maturity, report completeness,
       `--diff main` behavior)
-- [ ] Add `tree-sitter-python`, define a small per-language trait
+  - Checked version 0.4.3 on itsdangerous and humanize. **It doesn't work out:** with a `src/`
+    directory, its reports have wrong paths and no sources, 10–37% of its survivors are really killed,
+    and about 1–2% of the mutants time out at random. It had no commit since April 2026. See
+    `tools/python-engine-check/README.md`.
+- [x] Validate Stryker.NET on a real C# project
+  - Checked version 5.2.0 on GuardClauses. **It works:** two runs gave the same results, and all 281
+    results that could be checked without it were right. See `tools/dotnet-engine-check/README.md`.
+- [ ] Add `tree-sitter-c-sharp`, define a small per-language trait
       (how to find the enclosing function, how to map a location to a node)
-- [ ] Ingest irradiate reports without changing the ingest core
+- [ ] Ingest Stryker.NET reports, with a small mapping per engine next to the ingest core
+  - Its paths of mutated files are absolute: make them relative to the repo root, as for test files.
+  - With `--since`, mutants it didn't test are `Ignored`, with the `statusReason` "Removed by since
+    filter". They are "not tested this run" (key decision 3), not a new status.
+  - The scope can't tell which results are fresh: it tests all mutants of a changed file, and those whose
+    tests changed. Its `statusReason` can.
 - [ ] Wrapper mode `mutrends run -- <engine cmd>` with engine presets
-      (StrykerJS, irradiate: report path, scope from arguments)
+      (StrykerJS, Stryker.NET: report path, scope from arguments)
   - Close a gap of explicit ingest (task 8): it reads the git state after the engine ran, so a
     change to a file the report has no source for (a helper, a configuration) that is made or
     undone in between goes unnoticed, and the dirty flag or even the commit can be wrong. The
     wrapper has to capture the state before the run and hand it to `ingest`, which captures it
     itself today. Decide what to do if the state has changed by the end of the run (e.g. mark the
     run ephemeral).
-- [ ] Fallback if irradiate doesn't work out: cosmic-ray via its Stryker-report adapter
+  - Never ingest a report from before the run: an engine may write none if there is nothing to mutate,
+    as irradiate does.
+  - Stryker.NET writes each report to a new directory, `StrykerOutput/<date-time>/reports/`, unless
+    `--output` is given.
+  - `--since:main` of Stryker.NET compares with the tip of `main`, but `--base` with the merge base.
+    Pass the merge base's commit ID, or warn.
 - [ ] Review the abstraction and refactor where needed
 
 **Done when:** a new engine/language only needs a new tree-sitter grammar and, at most,
@@ -544,7 +564,11 @@ Rust toolchain.
 ---
 
 ## Later / optional
-- More sources: Stryker.NET, PIT, cargo-mutants (own `outcomes.json` format → adapter)
+- More sources:
+  - Python with pytest-gremlins: it writes the format itself, and its report can be archived unchanged.
+    It has no `replacement`, which the fingerprints need (see `tools/python-engine-check/README.md`).
+  - cargo-mutants (own `outcomes.json` format → adapter), which could run on mutrends itself
+  - Stryker4s, PIT (the format needs a third-party plugin)
 - History backfill: run an engine on past commits to seed the history
 - Survivor-first ordering: feed history back to engines (via line ranges / filters)
   to run likely survivors first
@@ -561,7 +585,7 @@ Rust toolchain.
     to keep the binary executable. If another CLI is installed too, use the newer one, or they keep
     replacing each other's `history.db`.
   - Open VSX, for the editors based on VS Code that can't use the Marketplace
-  - PyPI wheel (for users of irradiate), Homebrew, Scoop, winget
+  - PyPI wheel (once there is a Python source), Homebrew, Scoop, winget
   - `cargo binstall mutrends`: also needs the crates on crates.io, and for that, their dependencies
     on each other need a version, not only a `path`.
 
@@ -572,14 +596,18 @@ Rust toolchain.
 | Language | Engine | Why | Notes |
 |----------|--------|-----|-------|
 | JS/TS | StrykerJS | Most mature, writes the schema natively, per-test coverage | `--incremental`, `--mutate file:5-7` for diff-style runs |
-| Python | irradiate | Rust-based, `--diff main`, Stryker schema v2 JSON | Validate maturity first |
-| Python (fallback) | cosmic-ray | Established | Via a third-party adapter to the Stryker format |
+| C# | Stryker.NET | Mature, writes the schema natively, `coveredBy` and `killedBy` | `--since:<commit>` for diff runs. Checked (phase 2) |
+| Python (not used) | irradiate | Rust-based, `--diff main`, Stryker schema v2 JSON | Checked, not usable (phase 2) |
+| Python (later) | pytest-gremlins | Writes the schema itself, `killedBy` | No `replacement`, few mutators |
+| Python (not used) | cosmic-ray | Established | Slow, and its third-party adapter widens the locations to whole lines |
 | Python (not used) | mutmut | Most established | No JSON export found (HTML only) |
 
 ## References
 - mutation-testing-elements / report schema: https://github.com/stryker-mutator/mutation-testing-elements
 - StrykerJS incremental mode: https://stryker-mutator.io/docs/stryker-js/incremental/
 - Stryker VS Code plugin & MSP: https://stryker-mutator.io/blog/vscode-plugin/
+- Stryker.NET: https://github.com/stryker-mutator/stryker-net
+- pytest-gremlins: https://github.com/mikelane/pytest-gremlins
 - irradiate: https://github.com/nwyin/irradiate
 - cosmic-ray adapter: https://pypi.org/project/cosmic-ray-to-mutation-elements-adapter/
 - bough (comparison, tree-sitter based): https://github.com/CodeEnPlace/bough

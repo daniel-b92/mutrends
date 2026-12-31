@@ -191,7 +191,7 @@ JSON format, which several engines can write.
 | Language | Engine | Status |
 |---|---|---|
 | JavaScript / TypeScript | [StrykerJS](https://stryker-mutator.io/) | Reports can be ingested (phase 1) |
-| Python | [irradiate](https://github.com/nwyin/irradiate) | Planned (phase 2) |
+| C# | [Stryker.NET](https://github.com/stryker-mutator/stryker-net) | Planned (phase 2) |
 
 ## Development
 

@@ -61,7 +61,7 @@ use std::collections::BTreeMap;
 use gix::diff::blob::{Algorithm, Diff, InternedInput};
 use mutrends_archive::{LineRange, Mode, ScopedFile};
 
-use crate::locate::{is_line_terminator, line_starts};
+use crate::locate::{line_starts, trim_line_end};
 use crate::report::{Location, Mutant, MutantStatus, Report};
 
 /// The scope of a run. `files` are those of its report: the path of each relative to the top of
@@ -75,7 +75,11 @@ pub(crate) fn scope<'a>(
         .filter_map(|(path, before, after)| {
             let lines = match before {
                 None => None,
-                Some(before) => Some(changed_lines(&String::from_utf8_lossy(&before), after)?),
+                Some(before) => Some(changed_lines(
+                    &path,
+                    &String::from_utf8_lossy(&before),
+                    after,
+                )?),
             };
             Some((path, lines))
         })
@@ -91,8 +95,8 @@ pub(crate) fn scope<'a>(
 ///
 /// They are nearly always those that `git diff --histogram` shows. If many lines repeat, the two can
 /// pick different ones.
-fn changed_lines(before: &str, after: &str) -> Option<Vec<LineRange>> {
-    let (before, after) = (lines(before), lines(after));
+fn changed_lines(path: &str, before: &str, after: &str) -> Option<Vec<LineRange>> {
+    let (before, after) = (lines(path, before), lines(path, after));
     if before == after {
         return None;
     }
@@ -117,14 +121,14 @@ fn changed_lines(before: &str, after: &str) -> Option<Vec<LineRange>> {
 }
 
 /// The lines of a source without their ends, as report locations count them.
-fn lines(source: &str) -> Vec<&str> {
+fn lines<'a>(path: &str, source: &'a str) -> Vec<&'a str> {
     let source = source.strip_prefix('\u{feff}').unwrap_or(source);
-    let starts = line_starts(source);
+    let starts = line_starts(path, source);
     let ends = starts.iter().skip(1).copied().chain([source.len()]);
     let mut lines: Vec<&str> = starts
         .iter()
         .zip(ends)
-        .map(|(&start, end)| source[start..end].trim_end_matches(is_line_terminator))
+        .map(|(&start, end)| trim_line_end(path, &source[start..end]))
         .collect();
     // Nothing follows the end of the last line.
     if starts.last() == Some(&source.len()) {
@@ -249,11 +253,26 @@ mod tests {
         ] {
             let expected = expected.map(|expected| ranges(&expected));
             assert_eq!(
-                changed_lines(before, after),
+                changed_lines("a.js", before, after),
                 expected,
                 "{before:?} {after:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_line_ends_where_the_language_of_the_file_ends_it() {
+        // U+0085 is a line terminator of C#, but not of JavaScript.
+        let (before, after) = ("a\u{85}b\u{85}c", "a\u{85}B\u{85}c");
+
+        assert_eq!(
+            changed_lines("A.cs", before, after),
+            Some(ranges(&[(2, 2)]))
+        );
+        assert_eq!(
+            changed_lines("a.js", before, after),
+            Some(ranges(&[(1, 1)]))
+        );
     }
 
     #[test]

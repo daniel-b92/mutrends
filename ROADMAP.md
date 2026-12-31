@@ -436,8 +436,23 @@ to prove that another language and engine fit, so it doesn't depend on Python.
 - [x] Validate Stryker.NET on a real C# project
   - Checked version 5.2.0 on GuardClauses. **It works:** two runs gave the same results, and all 281
     results that could be checked without it were right. See `tools/dotnet-engine-check/README.md`.
-- [ ] Add `tree-sitter-c-sharp`, define a small per-language trait
+- [x] Add `tree-sitter-c-sharp`, define a small per-language trait
       (how to find the enclosing function, how to map a location to a node)
+  - The trait is `Language` in `crates/ingest/src/language.rs`, with one implementation for
+    JavaScript and TypeScript and one for C#. A language is a grammar, its line terminators, its
+    function names and its extensions. `locate.rs` does the rest for all of them.
+  - The IDs of JavaScript and TypeScript didn't change. The C# rules decide stored IDs too: its
+    names are listed in the docs of `language/csharp.rs`, and the grammar test has C# cases.
+  - Checked with a real report of Stryker.NET 5.2.0 on a small sample: all 75 mutants of a file with
+    non-ASCII code, a byte order mark and CRLF are at a node with exactly their code. Stryker.NET
+    reads the source without the byte order mark.
+  - **A `#line` directive renumbers the lines in Stryker.NET's reports** (it uses
+    `GetMappedLineSpan`). The report doesn't say which lines of the source they are, so such a
+    file has no fingerprints, and `rebuild` skips it and names it.
+  - The property tests run on generated C# too. They showed that the guarantee for several
+    functions that move together doesn't cover braces on their own lines, which C# usually has:
+    functions with the same body can lose the history of mutants. It is a known limitation in
+    `matching.rs`. How much that costs on real code needs measuring on real reports.
 - [ ] Ingest Stryker.NET reports, with a small mapping per engine next to the ingest core
   - Its paths of mutated files are absolute: make them relative to the repo root, as for test files.
   - With `--since`, mutants it didn't test are `Ignored`, with the `statusReason` "Removed by since

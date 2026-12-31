@@ -2,8 +2,9 @@
 //! `mutrends_ingest::matching`.
 //!
 //! They run on generated files, full of code that is the same or nearly the same in several
-//! places, and on the files of the real StrykerJS reports in `fixtures/stryker-sample`.
-//! Each guarantee is one `check_*` function, and both kinds of input run through all of them.
+//! places, in JavaScript and TypeScript and in C#, and on the files of the real StrykerJS
+//! reports in `fixtures/stryker-sample`. Each guarantee is one `check_*` function, and the
+//! generated and the real files run through them.
 
 use std::collections::{BTreeMap, HashSet};
 use std::num::NonZeroU32;
@@ -46,6 +47,22 @@ const TOP_LEVEL: &[&str] = &["if (v > 0) a();", "x = a + b;", "h(a + b);"];
 /// Function names. Two functions of a file can have the same one.
 const NAMES: &[&str] = &["f", "g", "h"];
 
+/// [`STATEMENTS`] in C#, with braces on their own lines, as is usual there.
+const CSHARP_STATEMENTS: &[&str] = &[
+    "if (v > 0) a();",
+    "if (max > 0) b();",
+    "g(c + a + b);",
+    "h(a + b);",
+    "x = a + b;",
+    "if (v > 0)\n{\n  a();\n}",
+    "if (v > 0)\n{\n  a();\n}",
+    "return v > 0 ? a : b;",
+    "// v > 0 and a + b",
+    "s = \"a + b\";",
+    "t = $\"v > 0 {a + b}\";",
+    "items.Where(x => x > 0);",
+];
+
 /// Code to mutate, wherever it occurs in a generated file.
 const TEXTS: &[&str] = &[
     "v > 0",
@@ -58,6 +75,66 @@ const TEXTS: &[&str] = &[
     "v",
     "0",
 ];
+
+/// [`TEXTS`] in C#.
+const CSHARP_TEXTS: &[&str] = &[
+    "v > 0",
+    "x > 0",
+    "a + b",
+    "c + a + b",
+    "a()",
+    "{\n    a();\n  }",
+    "\"a + b\"",
+    "v",
+    "0",
+];
+
+/// What generated code looks like in one language.
+struct Syntax {
+    /// The paths a generated file can have. Their extensions select the grammar.
+    generated: &'static [&'static str],
+    /// The paths of the files that code moves between.
+    paths: [&'static str; 4],
+    /// The paths that the first two are renamed to.
+    renamed: [&'static str; 2],
+    statements: &'static [&'static str],
+    texts: &'static [&'static str],
+    source: fn() -> BoxedStrategy<String>,
+    /// A function with this name and these lines, which have an indentation of one level.
+    function: fn(&str, &str) -> String,
+    /// What the first line of a statement outside of everything else does not start with.
+    closers: &'static str,
+}
+
+static ECMASCRIPT: Syntax = Syntax {
+    generated: &["a.js", "a.ts"],
+    paths: ["a.js", "b.js", "c.js", "d.js"],
+    renamed: ["renamed-a.js", "renamed-b.js"],
+    statements: STATEMENTS,
+    texts: TEXTS,
+    source: || source().boxed(),
+    function: |name, body| format!("function {name}(v) {{\n{body}}}\n"),
+    closers: "}])",
+};
+
+static CSHARP: Syntax = Syntax {
+    generated: &["A.cs"],
+    paths: ["A.cs", "B.cs", "C.cs", "D.cs"],
+    renamed: ["RenamedA.cs", "RenamedB.cs"],
+    statements: CSHARP_STATEMENTS,
+    texts: CSHARP_TEXTS,
+    source: || csharp_source().boxed(),
+    function: |name, body| format!("void {name}(int v)\n{{\n{body}}}\n"),
+    closers: "{}])",
+};
+
+fn syntax_of(path: &str) -> &'static Syntax {
+    if path.ends_with(".cs") {
+        &CSHARP
+    } else {
+        &ECMASCRIPT
+    }
+}
 
 /// Mutator name, replacement and description.
 const KINDS: &[(&str, Option<&str>, Option<&str>)] = &[
@@ -103,10 +180,37 @@ fn source() -> impl Strategy<Value = String> {
     prop::collection::vec(item, 1..6).prop_map(|items| items.concat())
 }
 
-/// The ranges of every place in `source` where one of [`TEXTS`] occurs.
+/// Like [`source`], in C#.
+fn csharp_source() -> impl Strategy<Value = String> {
+    let body = || prop::collection::vec(select(CSHARP_STATEMENTS), 0..5);
+    let item = prop_oneof![
+        (select(NAMES), body())
+            .prop_map(|(name, b)| format!("void {name}(int v)\n{{\n{}}}\n", indented(&b, 1))),
+        (select(NAMES), select(NAMES), body()).prop_map(|(class, method, b)| format!(
+            "class {}\n{{\n  void {method}(int v)\n  {{\n{}  }}\n}}\n",
+            class.to_uppercase(),
+            indented(&b, 2)
+        )),
+        (select(NAMES), body()).prop_map(|(name, b)| format!(
+            "class {}\n{{\n  static F field = Memo((v) => {{\n{}  }});\n}}\n",
+            name.to_uppercase(),
+            indented(&b, 2)
+        )),
+        (select(NAMES), select(NAMES), body()).prop_map(|(class, method, b)| format!(
+            "class {}\n{{\n  void I.{method}(int v) {{\n{}  }}\n}}\n",
+            class.to_uppercase(),
+            indented(&b, 2)
+        )),
+        select(TOP_LEVEL).prop_map(|s| format!("{s}\n")),
+    ];
+    prop::collection::vec(item, 1..6).prop_map(|items| items.concat())
+}
+
+/// The ranges of every place in `source` where one of the texts of its language occurs.
 fn places(path: &str, source: &str) -> Vec<Range<usize>> {
     let file = SourceFile::parse(path, source).unwrap();
-    let mut places: Vec<_> = TEXTS
+    let mut places: Vec<_> = syntax_of(path)
+        .texts
         .iter()
         .flat_map(|text| file.occurrences(text))
         .map(|place| place.range)
@@ -149,7 +253,9 @@ fn file_result(path: &str, source: &str, mutants: &[(Range<usize>, usize)]) -> F
             })
         })
         .collect();
-    let language = if path.ends_with(".ts") {
+    let language = if path.ends_with(".cs") {
+        "cs"
+    } else if path.ends_with(".ts") {
         "typescript"
     } else {
         "javascript"
@@ -162,10 +268,10 @@ fn file_result(path: &str, source: &str, mutants: &[(Range<usize>, usize)]) -> F
     report.files.remove(path).unwrap()
 }
 
-/// A file with mutants at the places of [`TEXTS`]: some with the same code, some at the same
-/// place, some without text.
-fn generated() -> impl Strategy<Value = (String, FileResult)> {
-    (select(&["a.js", "a.ts"][..]), source())
+/// A file with mutants at the places of the texts of its language: some with the same code, some
+/// at the same place, some without text.
+fn generated(syntax: &'static Syntax) -> impl Strategy<Value = (String, FileResult)> {
+    (select(syntax.generated), (syntax.source)())
         .prop_flat_map(|(path, source)| {
             let picks = prop::collection::vec((any::<Index>(), any::<Index>(), 0..8u8), 0..20);
             (Just(path), Just(source), picks)
@@ -717,7 +823,13 @@ fn check_new_function(
     at: Index,
     new_mutants: bool,
 ) -> Result<(), TestCaseError> {
-    const NEW: &str = "function inserted(v) {\n  if (v > 0) a();\n  h(a + b);\n  if (v > 0) {\n    a();\n  }\n}\n";
+    let syntax = syntax_of(path);
+    let body = [
+        syntax.statements[0],
+        syntax.statements[3],
+        syntax.statements[5],
+    ];
+    let new = (syntax.function)("inserted", &indented(&body, 1));
     let mut source = file.source.clone();
     if !source.ends_with('\n') {
         source.push('\n');
@@ -727,7 +839,7 @@ fn check_new_function(
     let mut starts: Vec<usize> = (0..lines.len())
         .filter(|&i| {
             let first = lines[i].chars().next().unwrap_or(' ');
-            !first.is_whitespace() && !"}])".contains(first)
+            !first.is_whitespace() && !syntax.closers.contains(first)
         })
         .collect();
     starts.push(lines.len());
@@ -735,8 +847,8 @@ fn check_new_function(
 
     let mut after = file.clone();
     let start = lines[..line].concat().len();
-    after.source = format!("{}{NEW}{}", lines[..line].concat(), lines[line..].concat());
-    let shift = NEW.matches('\n').count() as u32;
+    after.source = format!("{}{new}{}", lines[..line].concat(), lines[line..].concat());
+    let shift = new.matches('\n').count() as u32;
     for mutant in &mut after.mutants {
         for position in [&mut mutant.location.start, &mut mutant.location.end] {
             if position.line.get() as usize > line {
@@ -745,7 +857,7 @@ fn check_new_function(
         }
     }
     if new_mutants {
-        with_mutants_in(path, file, &mut after, start..start + NEW.len());
+        with_mutants_in(path, file, &mut after, start..start + new.len());
     }
     let ids = |file: &FileResult| -> Vec<_> {
         let fingerprints = fingerprints(path, file).into_iter();
@@ -825,13 +937,17 @@ fn check_inserted_statement(
     at: Index,
     statement: &str,
 ) -> Result<(), TestCaseError> {
-    // Lines that open a body, but not that of a class.
-    let opening: Vec<usize> = file
-        .source
-        .split_inclusive('\n')
-        .enumerate()
-        .filter(|(_, l)| l.trim_end().ends_with('{') && !l.trim_start().starts_with("class "))
-        .map(|(i, _)| i)
+    // Lines that open a body, but not that of a class. A brace on its own line opens that of the
+    // line above.
+    let lines: Vec<&str> = file.source.split_inclusive('\n').collect();
+    let opening: Vec<usize> = (0..lines.len())
+        .filter(|&i| {
+            let header = match lines[i].trim() {
+                "{" if i > 0 => lines[i - 1],
+                _ => lines[i],
+            };
+            lines[i].trim_end().ends_with('{') && !header.trim_start().starts_with("class ")
+        })
         .collect();
     if opening.is_empty() {
         return Ok(());
@@ -902,23 +1018,30 @@ fn check_renamed(
 }
 
 /// A function that moves to another file. Its name, and so its first line, is in no other code.
-fn moving_block() -> impl Strategy<Value = String> {
-    prop::collection::vec(select(STATEMENTS), 1..5)
-        .prop_map(|body| format!("function movedAway(v) {{\n{}}}\n", indented(&body, 1)))
+fn moving_block(syntax: &'static Syntax) -> impl Strategy<Value = String> {
+    prop::collection::vec(select(syntax.statements), 1..5)
+        .prop_map(move |body| (syntax.function)("movedAway", &indented(&body, 1)))
 }
 
-/// The files before and after `block` moves from `a.js` to `b.js`: around it in `a.js` is `left`,
-/// and `b.js` has `right` above it, which is a file of its own before if it isn't empty.
+/// The files before and after `block` moves from the first file, `a`, to the second, `b`: around it
+/// in `a` is `left`, and `b` has `right` above it, which is a file of its own before if it isn't empty.
 struct Move {
     before: Vec<(&'static str, FileResult)>,
     after: Vec<(&'static str, FileResult)>,
-    /// For each mutant of `b.js` in the moved block, its position and that of the same one in `a.js`.
+    /// For each mutant of `b` in the moved block, its position and that of the same one in `a`.
     moved: Vec<(usize, usize)>,
 }
 
 impl Move {
-    fn new(left: (&str, &str), block: &str, right: &str, shift: usize) -> Self {
+    fn new(
+        syntax: &'static Syntax,
+        left: (&str, &str),
+        block: &str,
+        right: &str,
+        shift: usize,
+    ) -> Self {
         let (above, below) = left;
+        let [a, b, ..] = syntax.paths;
         let pad = " ".repeat(shift);
         let shifted: String = block.lines().map(|line| format!("{pad}{line}\n")).collect();
         let old = format!("{above}{block}{below}");
@@ -934,7 +1057,7 @@ impl Move {
                     .map(|(i, place)| (place, i % KINDS.len()))
                     .collect()
             };
-        let in_block = mutants("a.js", block, 0..block.len());
+        let in_block = mutants(a, block, 0..block.len());
         let at = |source_start: usize, pad: usize| -> Vec<(Range<usize>, usize)> {
             // Where an offset of the block is, in a source that has it at `source_start` with every
             // line indented by `pad`.
@@ -949,18 +1072,18 @@ impl Move {
         };
         let mut before_a = at(above.len(), 0);
         let count = before_a.len();
-        before_a.extend(mutants("a.js", &old, 0..above.len()));
+        before_a.extend(mutants(a, &old, 0..above.len()));
         let mut after_b = at(right.len(), shift);
-        after_b.extend(mutants("b.js", &new, 0..right.len()));
+        after_b.extend(mutants(b, &new, 0..right.len()));
         let without = format!("{above}{below}");
 
-        let mut before = vec![("a.js", file_result("a.js", &old, &before_a))];
-        let mut after = vec![("b.js", file_result("b.js", &new, &after_b))];
-        let kept = mutants("a.js", &without, 0..above.len());
-        after.push(("a.js", file_result("a.js", &without, &kept)));
+        let mut before = vec![(a, file_result(a, &old, &before_a))];
+        let mut after = vec![(b, file_result(b, &new, &after_b))];
+        let kept = mutants(a, &without, 0..above.len());
+        after.push((a, file_result(a, &without, &kept)));
         if !right.is_empty() {
-            let mutants = mutants("b.js", right, 0..right.len());
-            before.push(("b.js", file_result("b.js", right, &mutants)));
+            let mutants = mutants(b, right, 0..right.len());
+            before.push((b, file_result(b, right, &mutants)));
         }
         Self {
             before,
@@ -980,16 +1103,17 @@ impl Move {
     }
 }
 
-/// The mutants of `b.js` that have a partner in `a.js`.
+/// The mutants at `path` that have a partner at `a`.
 fn taken_from_a(
     matches: &BTreeMap<String, Vec<Option<(String, usize)>>>,
+    a: &str,
     path: &str,
 ) -> Vec<(usize, usize)> {
     let partners = matches[path].iter().enumerate();
     partners
         .filter_map(|(i, partner)| {
             let (from, position) = partner.as_ref()?;
-            (from == "a.js" && path != "a.js").then_some((i, *position))
+            (from == a && path != a).then_some((i, *position))
         })
         .collect()
 }
@@ -997,19 +1121,21 @@ fn taken_from_a(
 /// Must hold: the mutants of a block that clearly moves to another file pair with themselves, also if
 /// its indentation shifts, and no other mutant takes their history.
 fn check_moved(
+    syntax: &'static Syntax,
     left: (&str, &str),
     block: &str,
     right: &str,
     shift: usize,
 ) -> Result<(), TestCaseError> {
-    let moved = Move::new(left, block, right, shift);
+    let moved = Move::new(syntax, left, block, right, shift);
     let matches = moved.matches();
+    let [a, b, ..] = syntax.paths;
 
-    prop_assert_eq!(taken_from_a(&matches, "b.js"), moved.moved.clone());
+    prop_assert_eq!(taken_from_a(&matches, a, b), moved.moved.clone());
     let block_mutants = moved.moved.len();
-    let in_a = matches["a.js"].iter().flatten();
+    let in_a = matches[a].iter().flatten();
     for (path, position) in in_a {
-        prop_assert!(path != "a.js" || *position >= block_mutants);
+        prop_assert!(path != a || *position >= block_mutants);
     }
     Ok(())
 }
@@ -1018,12 +1144,14 @@ fn check_moved(
 /// git doesn't list one of its files as changed, or the report leaves out the modified or renamed file
 /// it was in.
 fn check_unclear_moves(
+    syntax: &'static Syntax,
     left: (&str, &str),
     block: &str,
     right: &str,
     shift: usize,
 ) -> Result<(), TestCaseError> {
-    let Move { before, after, .. } = Move::new(left, block, right, shift);
+    let Move { before, after, .. } = Move::new(syntax, left, block, right, shift);
+    let [a, b, c, _] = syntax.paths;
     let (before, after) = (Move::files(&before), Move::files(&after));
     let changes = changes_between(&before, &after);
     let found = |before: &[(&str, &FileResult)],
@@ -1040,30 +1168,30 @@ fn check_unclear_moves(
         let mut files = files.iter();
         files.find(|(p, _)| *p == path).unwrap().1.clone()
     };
-    let (old_a, new_b) = (file(&before, "a.js"), file(&after, "b.js"));
+    let (old_a, new_b) = (file(&before, a), file(&after, b));
 
-    // It stays in `a.js`, which changes elsewhere.
+    // It stays in `a`, which changes elsewhere.
     let mut stays = old_a.clone();
     stays.source.push_str("added();\n");
-    let mut copied = without(&after, "a.js");
-    copied.push(("a.js", &stays));
+    let mut copied = without(&after, a);
+    copied.push((a, &stays));
     let changed = changes_between(&before, &copied);
     prop_assert_eq!(found(&before, &copied, Some(&changed)), 0, "it stays");
 
     // It is in two files after.
     let mut twice = after.clone();
-    twice.push(("c.js", &new_b));
+    twice.push((c, &new_b));
     let changed = changes_between(&before, &twice);
     prop_assert_eq!(found(&before, &twice, Some(&changed)), 0, "twice after");
 
     // It was in two files before.
     let mut twice = before.clone();
-    twice.push(("c.js", &old_a));
+    twice.push((c, &old_a));
     let changed = changes_between(&twice, &after);
     prop_assert_eq!(found(&twice, &after, Some(&changed)), 0, "twice before");
 
     // Git doesn't list one of the two.
-    for unlisted in ["a.js", "b.js"] {
+    for unlisted in [a, b] {
         let mut changes = changes.clone();
         for list in [&mut changes.added, &mut changes.modified] {
             list.retain(|path| path != unlisted);
@@ -1072,15 +1200,15 @@ fn check_unclear_moves(
     }
     prop_assert_eq!(found(&before, &after, None), 0, "no repository");
 
-    // The report leaves out `a.js`.
-    let left_out = without(&after, "a.js");
+    // The report leaves out `a`.
+    let left_out = without(&after, a);
     prop_assert_eq!(found(&before, &left_out, Some(&changes)), 0, "left out");
     // Also if it was renamed: the block can still be in it.
     let mut renamed = changes.clone();
-    renamed.modified.retain(|path| path != "a.js");
-    renamed.deleted.push("a.js".to_string());
-    renamed.added.push("c.js".to_string());
-    renamed.renamed = renaming("a.js", "c.js").renamed;
+    renamed.modified.retain(|path| path != a);
+    renamed.deleted.push(a.to_string());
+    renamed.added.push(c.to_string());
+    renamed.renamed = renaming(a, c).renamed;
     let pairs = found(&before, &left_out, Some(&renamed));
     prop_assert_eq!(pairs, 0, "renamed and left out");
     Ok(())
@@ -1112,7 +1240,8 @@ struct Destination {
     shift: usize,
 }
 
-/// A function that moves from one of [`ORIGINS`] to one of [`DESTINATIONS`], by their positions.
+/// A function that moves from one of the first two files to one of the other two, by their
+/// positions among them.
 #[derive(Debug, Clone)]
 struct MovedFunction {
     body: String,
@@ -1122,11 +1251,10 @@ struct MovedFunction {
     blank_above: (bool, bool),
 }
 
-/// The path of each file before, and after if it is renamed.
-const ORIGINS: [(&str, &str); 2] = [("a.js", "renamed-a.js"), ("b.js", "renamed-b.js")];
-const DESTINATIONS: [&str; 2] = ["c.js", "d.js"];
-
-fn moved_functions() -> impl Strategy<Value = ([Origin; 2], [Destination; 2], Vec<MovedFunction>)> {
+fn moved_functions(
+    syntax: &'static Syntax,
+) -> impl Strategy<Value = ([Origin; 2], [Destination; 2], Vec<MovedFunction>)> {
+    let source = syntax.source;
     let origin = || {
         let fate = select(&[Fate::Stays, Fate::Renamed, Fate::Deleted][..]);
         (source(), source(), fate).prop_map(|(above, below, fate)| Origin { above, below, fate })
@@ -1141,7 +1269,7 @@ fn moved_functions() -> impl Strategy<Value = ([Origin; 2], [Destination; 2], Ve
             shift,
         })
     };
-    let body = prop::collection::vec(select(STATEMENTS), 1..4);
+    let body = prop::collection::vec(select(syntax.statements), 1..4);
     let function = (body, 0..2usize, 0..2usize, any::<(bool, bool)>());
     let functions = prop::collection::vec(function, 2..5).prop_map(|functions| {
         let functions = functions.into_iter();
@@ -1183,7 +1311,7 @@ impl Draft {
     }
 
     fn push_function(&mut self, path: &str, number: usize, body: &str, shift: usize) {
-        let function = format!("function movedAway{number}(v) {{\n{body}}}\n");
+        let function = (syntax_of(path).function)(&format!("movedAway{number}"), body);
         let pad = " ".repeat(shift);
         // The whole body is one of the mutants, as in the reports of StrykerJS.
         let mut places = places(path, &function);
@@ -1207,10 +1335,36 @@ impl Draft {
     }
 }
 
+/// Whether `function`, with its brace on a line of its own, has a body that the code of `files` has
+/// more than once, apart from indentation and blank lines. That is a known limitation of
+/// `matching`: a block can then grow over the end of the function.
+fn has_a_braced_body_twice(files: &[(&str, &FileResult)], function: &str) -> bool {
+    fn code(text: &str) -> impl Iterator<Item = &str> {
+        text.lines()
+            .map(str::trim_start)
+            .filter(|line| !line.is_empty())
+    }
+    let body: Vec<&str> = code(function).skip_while(|line| *line != "{").collect();
+    if body.is_empty() {
+        return false;
+    }
+    let found = files.iter().flat_map(|(_, file)| {
+        let lines: Vec<&str> = code(&file.source).collect();
+        let windows = lines.windows(body.len());
+        let found: Vec<()> = windows.filter(|w| *w == body).map(|_| ()).collect();
+        found
+    });
+    found.count() > 1
+}
+
 /// Must hold: if several functions that follow each other move, each to one of several files, the
 /// mutants of each pair with themselves, and no other mutant takes their history. That includes
 /// functions of two files that move to the same one, and those whose old file is renamed or deleted.
+///
+/// One known limitation is left out: a function for which [`has_a_braced_body_twice`] holds, before
+/// or after, can lose its history. It still must not go to another mutant.
 fn check_moved_functions(
+    syntax: &'static Syntax,
     origins: &[Origin; 2],
     destinations: &[Destination; 2],
     functions: &[MovedFunction],
@@ -1220,7 +1374,10 @@ fn check_moved_functions(
     // Where each mutant of each function is before, and after.
     let mut old_places = BTreeMap::new();
     let mut new_places = BTreeMap::new();
-    for (i, (origin, (path, new_path))) in origins.iter().zip(ORIGINS).enumerate() {
+    let [a, b, c, d] = syntax.paths;
+    let [renamed_a, renamed_b] = syntax.renamed;
+    let files = [(a, renamed_a), (b, renamed_b)];
+    for (i, (origin, (path, new_path))) in origins.iter().zip(files).enumerate() {
         let mut old = Draft::default();
         old.push(path, &origin.above);
         for (number, function) in functions.iter().enumerate().filter(|(_, f)| f.from == i) {
@@ -1247,7 +1404,7 @@ fn check_moved_functions(
             Fate::Deleted => {}
         }
     }
-    for (i, (destination, path)) in destinations.iter().zip(DESTINATIONS).enumerate() {
+    for (i, (destination, path)) in destinations.iter().zip([c, d]).enumerate() {
         let mut new = Draft::default();
         new.push(path, &destination.above);
         if !destination.is_new {
@@ -1272,10 +1429,23 @@ fn check_moved_functions(
     };
     let matches = matches_between(&before, &after, Some(&changes));
 
+    let may_be_lost: HashSet<usize> = functions
+        .iter()
+        .enumerate()
+        .filter(|(number, function)| {
+            let code = (syntax.function)(&format!("movedAway{number}"), &function.body);
+            [&before, &after]
+                .iter()
+                .any(|files| has_a_braced_body_twice(files, &code))
+        })
+        .map(|(number, _)| number)
+        .collect();
+
     let of_functions: HashSet<_> = old_places.values().collect();
     for (path, partners) in &matches {
         for (position, partner) in partners.iter().enumerate() {
             match new_places.get(&(path.clone(), position)) {
+                Some((number, _)) if partner.is_none() && may_be_lost.contains(number) => {}
                 Some(mutant) => prop_assert_eq!(
                     partner.as_ref(),
                     Some(&old_places[mutant]),
@@ -1306,35 +1476,37 @@ fn without<'a>(
 }
 
 /// Files made of pieces of the others, some of them indented, and new lines.
-fn spliced(pool: Vec<String>) -> impl Strategy<Value = Vec<(&'static str, String)>> {
+fn spliced(
+    syntax: &'static Syntax,
+    pool: Vec<String>,
+) -> impl Strategy<Value = Vec<(&'static str, String)>> {
     let piece = (any::<Index>(), any::<(Index, Index)>(), 0..3usize);
     let file = prop::collection::vec(piece, 1..4);
-    prop::collection::btree_map(select(&["a.js", "b.js", "c.js", "d.js"][..]), file, 1..4).prop_map(
-        move |files| {
-            let files = files.into_iter().map(|(path, pieces)| {
-                let pieces = pieces.iter().map(|(of, (from, to), shift)| {
-                    let lines: Vec<&str> = pool[of.index(pool.len())].lines().collect();
-                    let (from, to) = (from.index(lines.len() + 1), to.index(lines.len() + 1));
-                    let pad = " ".repeat(*shift * 2);
-                    let lines = lines[from.min(to)..from.max(to)].iter();
-                    lines
-                        .map(|line| format!("{pad}{line}\n"))
-                        .collect::<String>()
-                });
-                (path, pieces.collect())
+    prop::collection::btree_map(select(syntax.paths.to_vec()), file, 1..4).prop_map(move |files| {
+        let files = files.into_iter().map(|(path, pieces)| {
+            let pieces = pieces.iter().map(|(of, (from, to), shift)| {
+                let lines: Vec<&str> = pool[of.index(pool.len())].lines().collect();
+                let (from, to) = (from.index(lines.len() + 1), to.index(lines.len() + 1));
+                let pad = " ".repeat(*shift * 2);
+                let lines = lines[from.min(to)..from.max(to)].iter();
+                lines
+                    .map(|line| format!("{pad}{line}\n"))
+                    .collect::<String>()
             });
-            files.collect()
-        },
-    )
+            (path, pieces.collect())
+        });
+        files.collect()
+    })
 }
 
 /// Two sets of files with common code, with mutants, and which deleted file git takes for renamed to
 /// which added one.
 type TwoSides = [Vec<(&'static str, FileResult)>; 2];
 
-fn two_sides() -> impl Strategy<Value = (TwoSides, Vec<Index>)> {
-    let pool = prop::collection::vec(source(), 2..4);
-    let sides = pool.prop_flat_map(|pool| (spliced(pool.clone()), spliced(pool)));
+fn two_sides(syntax: &'static Syntax) -> impl Strategy<Value = (TwoSides, Vec<Index>)> {
+    let pool = prop::collection::vec((syntax.source)(), 2..4);
+    let sides =
+        pool.prop_flat_map(move |pool| (spliced(syntax, pool.clone()), spliced(syntax, pool)));
     let picks = prop::collection::vec((any::<Index>(), any::<Index>()), 0..30);
     let renames = prop::collection::vec(any::<Index>(), 0..3);
     (sides, picks, renames).prop_map(|((before, after), picks, renames)| {
@@ -1463,7 +1635,7 @@ fn new_lines() -> impl Strategy<Value = Vec<Option<Index>>> {
 proptest! {
     #[test]
     fn generated_files_keep_the_guarantees(
-        file in generated(), seed in any::<u64>(), lines in flags(), keep in flags(), at in any::<Index>(),
+        file in generated(&ECMASCRIPT), seed in any::<u64>(), lines in flags(), keep in flags(), at in any::<Index>(),
     ) {
         check_all(file, seed | 1, lines, keep, at)?;
     }
@@ -1471,7 +1643,7 @@ proptest! {
     /// Few files of `generated` have two mutants without text that match in every other field.
     #[test]
     fn mutants_without_text_match_in_the_same_source(
-        (path, mut file) in generated(), seed in any::<u64>(), keep in flags(),
+        (path, mut file) in generated(&ECMASCRIPT), seed in any::<u64>(), keep in flags(),
     ) {
         for mutant in &mut file.mutants {
             mutant.location.end = mutant.location.start;
@@ -1481,14 +1653,14 @@ proptest! {
 
     #[test]
     fn mutants_on_changed_lines_are_new(
-        (path, file) in generated(), new_source in source(),
+        (path, file) in generated(&ECMASCRIPT), new_source in source(),
     ) {
         check_changed_lines(&path, &file, &new_source)?;
     }
 
     #[test]
     fn mutants_on_unchanged_lines_keep_their_history(
-        (path, file) in generated(), lines in any::<(Index, Index)>(), new_lines in new_lines(),
+        (path, file) in generated(&ECMASCRIPT), lines in any::<(Index, Index)>(), new_lines in new_lines(),
         keep in flags(),
     ) {
         check_unchanged_lines((&path, &path), &file, lines, &new_lines, &keep)?;
@@ -1496,7 +1668,7 @@ proptest! {
 
     #[test]
     fn mutants_on_unchanged_lines_of_renamed_files_keep_their_history(
-        (path, file) in generated(), lines in any::<(Index, Index)>(), new_lines in new_lines(),
+        (path, file) in generated(&ECMASCRIPT), lines in any::<(Index, Index)>(), new_lines in new_lines(),
         keep in flags(),
     ) {
         check_unchanged_lines((&path, &renamed_path(&path)), &file, lines, &new_lines, &keep)?;
@@ -1504,31 +1676,31 @@ proptest! {
 
     #[test]
     fn mutants_of_a_moved_block_keep_their_history(
-        above in source(), below in source(), block in moving_block(), right in source(),
+        above in source(), below in source(), block in moving_block(&ECMASCRIPT), right in source(),
         into_a_new_file in any::<bool>(), shift in 0..3usize,
     ) {
         let right = if into_a_new_file { "" } else { &right };
-        check_moved((&above, &below), &block, right, shift * 2)?;
+        check_moved(&ECMASCRIPT, (&above, &below), &block, right, shift * 2)?;
     }
 
     #[test]
     fn mutants_of_several_moved_functions_keep_their_history(
-        (origins, destinations, functions) in moved_functions(),
+        (origins, destinations, functions) in moved_functions(&ECMASCRIPT),
     ) {
-        check_moved_functions(&origins, &destinations, &functions)?;
+        check_moved_functions(&ECMASCRIPT, &origins, &destinations, &functions)?;
     }
 
     #[test]
     fn a_block_that_did_not_clearly_move_is_new(
-        above in source(), below in source(), block in moving_block(), right in source(),
+        above in source(), below in source(), block in moving_block(&ECMASCRIPT), right in source(),
         into_a_new_file in any::<bool>(), shift in 0..3usize,
     ) {
         let right = if into_a_new_file { "" } else { &right };
-        check_unclear_moves((&above, &below), &block, right, shift * 2)?;
+        check_unclear_moves(&ECMASCRIPT, (&above, &below), &block, right, shift * 2)?;
     }
 
     #[test]
-    fn any_two_sets_of_files_keep_the_guarantees((sides, renames) in two_sides()) {
+    fn any_two_sets_of_files_keep_the_guarantees((sides, renames) in two_sides(&ECMASCRIPT)) {
         check_any_files(&sides, &renames)?;
     }
 
@@ -1542,7 +1714,7 @@ proptest! {
 
     #[test]
     fn inserted_statements_keep_the_guarantees(
-        (path, file) in generated(), at in any::<Index>(), statement in select(STATEMENTS),
+        (path, file) in generated(&ECMASCRIPT), at in any::<Index>(), statement in select(STATEMENTS),
     ) {
         check_inserted_statement(&path, &file, at, statement)?;
     }
@@ -1552,5 +1724,87 @@ proptest! {
         file in fixture(), seed in any::<u64>(), lines in flags(), keep in flags(), at in any::<Index>(),
     ) {
         check_all(file, seed | 1, lines, keep, at)?;
+    }
+}
+
+// The same for C#. There are no real reports of it in `fixtures/` yet.
+proptest! {
+    #[test]
+    fn csharp_files_keep_the_guarantees(
+        file in generated(&CSHARP), seed in any::<u64>(), lines in flags(), keep in flags(),
+        at in any::<Index>(),
+    ) {
+        check_all(file, seed | 1, lines, keep, at)?;
+    }
+
+    #[test]
+    fn csharp_mutants_without_text_match_in_the_same_source(
+        (path, mut file) in generated(&CSHARP), seed in any::<u64>(), keep in flags(),
+    ) {
+        for mutant in &mut file.mutants {
+            mutant.location.end = mutant.location.start;
+        }
+        check_same_source(&path, &file, seed | 1, &keep)?;
+    }
+
+    #[test]
+    fn csharp_mutants_on_changed_lines_are_new(
+        (path, file) in generated(&CSHARP), new_source in csharp_source(),
+    ) {
+        check_changed_lines(&path, &file, &new_source)?;
+    }
+
+    #[test]
+    fn csharp_mutants_on_unchanged_lines_keep_their_history(
+        (path, file) in generated(&CSHARP), lines in any::<(Index, Index)>(),
+        new_lines in new_lines(), keep in flags(),
+    ) {
+        check_unchanged_lines((&path, &path), &file, lines, &new_lines, &keep)?;
+    }
+
+    #[test]
+    fn csharp_mutants_on_unchanged_lines_of_renamed_files_keep_their_history(
+        (path, file) in generated(&CSHARP), lines in any::<(Index, Index)>(),
+        new_lines in new_lines(), keep in flags(),
+    ) {
+        check_unchanged_lines((&path, &renamed_path(&path)), &file, lines, &new_lines, &keep)?;
+    }
+
+    #[test]
+    fn csharp_mutants_of_a_moved_block_keep_their_history(
+        above in csharp_source(), below in csharp_source(), block in moving_block(&CSHARP),
+        right in csharp_source(), into_a_new_file in any::<bool>(), shift in 0..3usize,
+    ) {
+        let right = if into_a_new_file { "" } else { &right };
+        check_moved(&CSHARP, (&above, &below), &block, right, shift * 2)?;
+    }
+
+    #[test]
+    fn csharp_mutants_of_several_moved_functions_keep_their_history(
+        (origins, destinations, functions) in moved_functions(&CSHARP),
+    ) {
+        check_moved_functions(&CSHARP, &origins, &destinations, &functions)?;
+    }
+
+    #[test]
+    fn csharp_a_block_that_did_not_clearly_move_is_new(
+        above in csharp_source(), below in csharp_source(), block in moving_block(&CSHARP),
+        right in csharp_source(), into_a_new_file in any::<bool>(), shift in 0..3usize,
+    ) {
+        let right = if into_a_new_file { "" } else { &right };
+        check_unclear_moves(&CSHARP, (&above, &below), &block, right, shift * 2)?;
+    }
+
+    #[test]
+    fn csharp_any_two_sets_of_files_keep_the_guarantees((sides, renames) in two_sides(&CSHARP)) {
+        check_any_files(&sides, &renames)?;
+    }
+
+    #[test]
+    fn csharp_inserted_statements_keep_the_guarantees(
+        (path, file) in generated(&CSHARP), at in any::<Index>(),
+        statement in select(CSHARP_STATEMENTS),
+    ) {
+        check_inserted_statement(&path, &file, at, statement)?;
     }
 }

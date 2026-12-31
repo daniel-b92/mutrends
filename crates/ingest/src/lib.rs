@@ -8,6 +8,7 @@
 pub mod fingerprint;
 pub mod git;
 pub mod ingest;
+mod language;
 mod lines;
 pub mod locate;
 pub mod matching;

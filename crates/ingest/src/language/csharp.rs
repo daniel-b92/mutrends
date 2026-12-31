@@ -1,0 +1,393 @@
+//! C#.
+//!
+//! Locations are counted the way Roslyn, Stryker.NET's parser, counts them: a line also ends at
+//! `U+0085`, and a byte order mark takes up no column, since Stryker.NET reads the source without
+//! it.
+//!
+//! # Names
+//!
+//! The qualified name of code has the types and functions around it, such as `Cart.Add`:
+//!
+//! - Namespaces are left out. The path tells files apart, and so converting a namespace to the
+//!   file-scoped form changes no name.
+//! - Overloads share their name, as parameters and type parameters are not part of it.
+//! - A constructor is `Cart.Cart`, a destructor `Cart.~Cart`, an operator `Cart.operator +` or
+//!   `Cart.operator int`, and an indexer `Cart.this[]`.
+//! - A member that implements an interface explicitly has its name in front, as in
+//!   `Cart.IList.Add`.
+//! - Accessors add no part: the property or event is enough.
+//! - A lambda or anonymous method is named after the variable, field or member it is assigned to.
+//!   Outside named functions, one that is an argument of a call or constructor takes the name of
+//!   what that is assigned to, such as `_cart` in `static Lazy<Cart> _cart = new(() => …);`.
+//!
+//! # Known limitations
+//!
+//! - A `#line` directive that renumbers lines makes the whole file fail: Stryker.NET reports the
+//!   renumbered lines, and the report doesn't say which lines of the source they are.
+
+use tree_sitter::{Node, Tree};
+
+use super::{Language, tokens};
+use crate::locate::LocateError;
+
+#[derive(Debug)]
+pub(crate) struct CSharp;
+
+impl Language for CSharp {
+    fn grammar(&self) -> tree_sitter::Language {
+        tree_sitter_c_sharp::LANGUAGE.into()
+    }
+
+    fn is_line_terminator(&self, c: char) -> bool {
+        matches!(c, '\n' | '\r' | '\u{85}' | '\u{2028}' | '\u{2029}')
+    }
+
+    fn check_locations(&self, source: &str, tree: &Tree) -> Result<(), LocateError> {
+        // Spares the walk for nearly all files.
+        if source.contains('#') && renumbers_lines(tree.root_node()) {
+            return Err(LocateError::RenumberedLines);
+        }
+        Ok(())
+    }
+
+    fn is_function(&self, node: Node) -> bool {
+        matches!(
+            node.kind(),
+            "method_declaration"
+                | "constructor_declaration"
+                | "destructor_declaration"
+                | "operator_declaration"
+                | "conversion_operator_declaration"
+                | "property_declaration"
+                | "indexer_declaration"
+                | "event_declaration"
+                | "local_function_statement"
+                | "lambda_expression"
+                | "anonymous_method_expression"
+        )
+    }
+
+    fn name(&self, source: &str, node: Node) -> Option<String> {
+        let field = |field: &str| Some(tokens(source, node.child_by_field_name(field)?));
+        let name = match node.kind() {
+            "class_declaration"
+            | "struct_declaration"
+            | "record_declaration"
+            | "interface_declaration"
+            | "enum_declaration"
+            | "constructor_declaration"
+            | "local_function_statement" => field("name"),
+            "method_declaration" | "property_declaration" | "event_declaration" => {
+                field("name").map(|name| explicit_interface(source, node) + &name)
+            }
+            "destructor_declaration" => field("name").map(|name| format!("~{name}")),
+            "operator_declaration" => field("operator")
+                .map(|operator| explicit_interface(source, node) + &format!("operator {operator}")),
+            "conversion_operator_declaration" => {
+                field("type").map(|to| explicit_interface(source, node) + &format!("operator {to}"))
+            }
+            "indexer_declaration" => Some(explicit_interface(source, node) + "this[]"),
+            "lambda_expression" | "anonymous_method_expression" => {
+                assigned_name(node).map(|name| tokens(source, name))
+            }
+            _ => None,
+        };
+        // Error recovery can leave a name empty.
+        name.filter(|name| !name.is_empty())
+    }
+
+    fn call_assigned_name(&self, source: &str, function: Node) -> Option<String> {
+        let mut value = function;
+        loop {
+            let Some(call) = call_of(with_wrappers(value)) else {
+                // `value` is no argument. That is the end, unless it is a call itself.
+                return (value != function)
+                    .then(|| assigned_name(value))
+                    .flatten()
+                    .map(|name| tokens(source, name));
+            };
+            value = call;
+        }
+    }
+}
+
+/// Whether a `#line` directive in or below `node` gives lines other numbers. `#line hidden` and
+/// `#line default` don't.
+fn renumbers_lines(node: Node) -> bool {
+    let mut cursor = node.walk();
+    let children: Vec<Node> = node.children(&mut cursor).collect();
+    if node.kind() == "preproc_line" {
+        return children.iter().any(|c| c.kind() == "integer_literal");
+    }
+    children.into_iter().any(renumbers_lines)
+}
+
+/// The interface that `member` implements explicitly, with its dot, such as `IList.`. Empty for
+/// other members.
+fn explicit_interface(source: &str, member: Node) -> String {
+    let mut cursor = member.walk();
+    member
+        .children(&mut cursor)
+        .find(|child| child.kind() == "explicit_interface_specifier")
+        .map(|interface| tokens(source, interface))
+        .unwrap_or_default()
+}
+
+/// The name of the variable, field or member that `value` is assigned to.
+fn assigned_name(value: Node) -> Option<Node> {
+    let value = with_wrappers(value);
+    let parent = value.parent()?;
+    match parent.kind() {
+        // The value has no field of its own, but it can't be taken for the name.
+        "variable_declarator" => parent.child_by_field_name("name"),
+        // Deconstruction takes the value apart, so what is on the left does not name it.
+        "assignment_expression" if parent.child_by_field_name("right") == Some(value) => parent
+            .child_by_field_name("left")
+            .filter(|left| !matches!(left.kind(), "tuple_expression" | "declaration_expression")),
+        _ => None,
+    }
+}
+
+/// The call or constructor that `value` is an argument of.
+fn call_of(value: Node) -> Option<Node> {
+    let argument = value.parent().filter(|p| p.kind() == "argument")?;
+    let list = argument.parent().filter(|p| p.kind() == "argument_list")?;
+    list.parent().filter(|call| {
+        matches!(
+            call.kind(),
+            "invocation_expression"
+                | "object_creation_expression"
+                | "implicit_object_creation_expression"
+        )
+    })
+}
+
+/// The outermost node around `value` that still evaluates to it, such as `(Func<int>)(value)`.
+fn with_wrappers(mut value: Node) -> Node {
+    while let Some(parent) = value.parent()
+        && match parent.kind() {
+            "parenthesized_expression" | "as_expression" => true,
+            // The type is a child too, but never what is asked about.
+            "cast_expression" => parent.child_by_field_name("value") == Some(value),
+            // Only `value!`, not `value++`.
+            "postfix_unary_expression" => parent
+                .child(parent.child_count().saturating_sub(1))
+                .is_some_and(|operator| operator.kind() == "!"),
+            _ => false,
+        }
+    {
+        value = parent;
+    }
+    value
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU32;
+
+    use crate::locate::{LocateError, MutatedNode, SourceFile};
+    use crate::report::{Location, Position};
+
+    fn location(start: (u32, u32), end: (u32, u32)) -> Location {
+        let position = |(line, column)| Position {
+            line: NonZeroU32::new(line).unwrap(),
+            column: NonZeroU32::new(column).unwrap(),
+        };
+        Location {
+            start: position(start),
+            end: position(end),
+        }
+    }
+
+    fn parse(source: &str) -> SourceFile<'_> {
+        SourceFile::parse("A.cs", source).unwrap()
+    }
+
+    /// The first place of `x > 0`.
+    fn find(source: &str) -> MutatedNode<'_> {
+        parse(source).occurrences("x > 0").swap_remove(0)
+    }
+
+    /// The code and names, checked for syntax errors so that a case is not about recovery.
+    fn assert_names(cases: &[(&str, Option<&str>)]) {
+        for &(source, expected) in cases {
+            assert!(!parse(source).has_errors(), "{source}");
+            assert_eq!(find(source).function.as_deref(), expected, "{source}");
+        }
+    }
+
+    #[test]
+    fn counts_lines_and_columns_like_stryker_net() {
+        for (source, start, end) in [
+            // UTF-16: `é` is one code unit and two bytes, `👕` two code units and four bytes.
+            ("var é = \"👕\" + (x > 0);", (1, 17), (1, 22)),
+            ("a();\r\nb();\r\nvar t = x > 0;", (3, 9), (3, 14)),
+            ("a();\rb();\nvar t = x > 0;", (3, 9), (3, 14)),
+            // These end a line even inside a string or a comment.
+            ("var s = \"\"; // c\u{85}var t = x > 0;", (2, 9), (2, 14)),
+            ("// c\u{2028}var t = x > 0;", (2, 9), (2, 14)),
+            ("// c\u{2029}var t = x > 0;", (2, 9), (2, 14)),
+        ] {
+            let node = parse(source).locate(location(start, end)).unwrap();
+
+            assert_eq!(node.text, "x > 0", "{source:?}");
+            assert_eq!(node.node_type, "binary_expression", "{source:?}");
+            assert_eq!(node.node_range, node.range, "{source:?}");
+        }
+    }
+
+    #[test]
+    fn locates_the_nodes_stryker_net_mutates() {
+        let source = "class C { void M() { if (!ok) { Run(a, \"\"); } i++; } }";
+        for (text, node_type) in [
+            // An argument spans the same bytes as its value.
+            ("\"\"", "string_literal"),
+            ("!ok", "prefix_unary_expression"),
+            ("i++", "postfix_unary_expression"),
+            ("Run(a, \"\");", "expression_statement"),
+            ("{ Run(a, \"\"); }", "block"),
+            ("if (!ok) { Run(a, \"\"); }", "if_statement"),
+        ] {
+            let node = parse(source).occurrences(text).swap_remove(0);
+
+            assert_eq!(node.node_type, node_type, "{text}");
+            assert_eq!(node.node_range, node.range, "{text}");
+        }
+    }
+
+    #[test]
+    fn names_the_enclosing_member() {
+        assert_names(&[
+            ("var y = x > 0;", None),
+            ("class C { void M() { var y = x > 0; } }", Some("C.M")),
+            ("class C { bool M() => x > 0; }", Some("C.M")),
+            ("class C { bool M<T>(T t) => x > 0; }", Some("C.M")),
+            ("class C<T> { bool y = x > 0; }", Some("C")),
+            ("struct S { bool M() => x > 0; }", Some("S.M")),
+            ("record R(int A) { bool M() => x > 0; }", Some("R.M")),
+            ("record struct R { bool M() => x > 0; }", Some("R.M")),
+            ("interface I { bool M() => x > 0; }", Some("I.M")),
+            ("enum E { A = x > 0 ? 1 : 0 }", Some("E")),
+            ("class O { class C { bool M() => x > 0; } }", Some("O.C.M")),
+            (
+                "namespace N { class C { bool M() => x > 0; } }",
+                Some("C.M"),
+            ),
+            ("namespace N; class C { bool M() => x > 0; }", Some("C.M")),
+            ("class C { C() { var y = x > 0; } }", Some("C.C")),
+            ("class C { C() : base(x > 0) { } }", Some("C.C")),
+            ("class C { ~C() { var y = x > 0; } }", Some("C.~C")),
+            (
+                "class C { public static C operator +(C a, C b) => F(x > 0); }",
+                Some("C.operator +"),
+            ),
+            (
+                "class C { public static implicit operator int(C c) => x > 0 ? 1 : 0; }",
+                Some("C.operator int"),
+            ),
+            ("class C { bool P => x > 0; }", Some("C.P")),
+            ("class C { bool P { get { return x > 0; } } }", Some("C.P")),
+            ("class C { bool P { set => y = x > 0; } }", Some("C.P")),
+            ("class C { bool P { get; } = x > 0; }", Some("C.P")),
+            ("class C { bool this[int x] => x > 0; }", Some("C.this[]")),
+            (
+                "class C { event H E { add { var y = x > 0; } remove { } } }",
+                Some("C.E"),
+            ),
+            ("class C { void M() { bool L() => x > 0; } }", Some("C.M.L")),
+            ("bool L() => x > 0;", Some("L")),
+            ("class C { void I.M() { var y = x > 0; } }", Some("C.I.M")),
+            ("class C { bool I<T>.P => x > 0; }", Some("C.I<T>.P")),
+            (
+                "class C { bool I.this[int x] => x > 0; }",
+                Some("C.I.this[]"),
+            ),
+        ]);
+    }
+
+    #[test]
+    fn names_a_lambda_after_what_it_is_assigned_to() {
+        assert_names(&[
+            ("Func<int, bool> f = x => x > 0;", Some("f")),
+            ("class C { Func<int, bool> f = x => x > 0; }", Some("C.f")),
+            (
+                "class C { F f = delegate (int x) { return x > 0; }; }",
+                Some("C.f"),
+            ),
+            ("class C { void M() { f = x => x > 0; } }", Some("C.M.f")),
+            (
+                "class C { void M() { e.Changed += x => x > 0; } }",
+                Some("C.M.e.Changed"),
+            ),
+            (
+                "class C { object o = new Foo { H = x => x > 0 }; }",
+                Some("C.H"),
+            ),
+            ("var f = (Func<int, bool>)((x) => x > 0);", Some("f")),
+            ("Func<int, bool> f = (x => x > 0)!;", Some("f")),
+            // Calling the lambda does not name it, and neither does another one around it.
+            ("var y = ((Func<bool>)(() => x > 0))();", None),
+            (
+                "class C { void M() { list.Any(x => x > 0); } }",
+                Some("C.M"),
+            ),
+        ]);
+    }
+
+    #[test]
+    fn names_a_lambda_after_the_call_it_is_passed_to() {
+        assert_names(&[
+            (
+                "class C { static Lazy<bool> a = new Lazy<bool>(() => x > 0); }",
+                Some("C.a"),
+            ),
+            (
+                "class C { static Lazy<bool> a = new(() => x > 0); }",
+                Some("C.a"),
+            ),
+            (
+                "class C { static F a = Memo(Wrap(x => x > 0)); }",
+                Some("C.a"),
+            ),
+            (
+                "class C { static F a = (F)Memo(1, x => x > 0)!; }",
+                Some("C.a"),
+            ),
+            ("var a = items.Where(x => x > 0);", Some("a")),
+            // A property names what is in it already.
+            ("class C { F P { get; } = Memo(x => x > 0); }", Some("C.P")),
+            // Local variables are not names: the method around them is enough.
+            (
+                "class C { void M() { var a = items.Where(x => x > 0); } }",
+                Some("C.M"),
+            ),
+            // Only a direct argument of the assigned call is named after it.
+            ("var a = items.Where(x => x > 0).ToList();", None),
+            ("var a = Memo(new[] { (F)(x => x > 0) });", None),
+            ("app.MapGet(\"/\", x => x > 0);", None),
+            // Deconstruction takes the value apart, so what is on the left does not name it.
+            ("var (a, b) = Memo(x => x > 0);", None),
+            ("(a, b) = Memo(x => x > 0);", None),
+        ]);
+    }
+
+    #[test]
+    fn a_line_directive_that_renumbers_fails_the_file() {
+        for source in [
+            "#line 200\nvar y = x > 0;",
+            "class C\n{\n    # line 200 \"a.cs\"\n    bool y = x > 0;\n}",
+            "#line (1, 1) - (2, 3) \"a.razor\"\nvar y = x > 0;",
+        ] {
+            let error = SourceFile::parse("A.cs", source).unwrap_err();
+
+            assert!(matches!(error, LocateError::RenumberedLines), "{source}");
+        }
+        for source in [
+            "#line hidden\nvar y = x > 0;\n#line default",
+            "// #line 200\nvar s = \"#line 200\";",
+            "var s = @\"\n#line 200\n\";",
+        ] {
+            assert!(SourceFile::parse("A.cs", source).is_ok(), "{source}");
+        }
+    }
+}

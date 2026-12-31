@@ -19,8 +19,8 @@
 //! # Guarantees
 //!
 //! These hold for every file. `tests/fingerprint_properties.rs` checks each of them on
-//! generated files and on the real reports in `fixtures/`, and a change that breaks one is a
-//! bug:
+//! generated files, in JavaScript, TypeScript and C#, and on the real StrykerJS reports in
+//! `fixtures/`, and a change that breaks one is a bug:
 //!
 //! - No two mutants of a file share an `id`.
 //! - The order of the report changes no `id`. Only mutants at the same place that match in
@@ -83,6 +83,8 @@
 //! - Tree-sitter can recover from a syntax error in another way if the line endings differ. Then
 //!   mutants after the error can get another node type or function, and with it other IDs. Engines
 //!   rarely have mutants in such a file, since they parse it too.
+//! - A C# file with a `#line` directive that renumbers lines has no fingerprints: the report's
+//!   locations can't be found in it.
 //! - The grammars decide the node types and function names, so they are pinned in
 //!   `Cargo.toml`.
 //!
@@ -550,6 +552,41 @@ mod tests {
             "string",
             Some("C"),
         ),
+        (
+            "A.cs",
+            "namespace N;\npublic class Cart { public int Add(int i) => i > 0 ? i : 0; }",
+            "i > 0",
+            "binary_expression",
+            Some("Cart.Add"),
+        ),
+        (
+            "A.cs",
+            "class C { void I.M() { if (!ok) { Run(\"a\"); } } }",
+            "{ Run(\"a\"); }",
+            "block",
+            Some("C.I.M"),
+        ),
+        (
+            "A.cs",
+            "class C { static Lazy<bool> a = new(() => x > 0); }",
+            "x > 0",
+            "binary_expression",
+            Some("C.a"),
+        ),
+        (
+            "A.cs",
+            "record R { bool this[int i] { get { return i == 0; } } }",
+            "i == 0",
+            "binary_expression",
+            Some("R.this[]"),
+        ),
+        (
+            "A.cs",
+            "var s = $\"a{b}\";",
+            "$\"a{b}\"",
+            "interpolated_string_expression",
+            None,
+        ),
     ];
 
     #[test]
@@ -587,6 +624,11 @@ mod tests {
                 "bf220cbdb627b692",
                 "77a3bea03ad0590a",
                 "e04d52e251edc728",
+                "05a7ec5560896322",
+                "21040b2d9f5abc7c",
+                "0f3ea6e26a74ba5d",
+                "2fcc4d4ae9b18165",
+                "4304ad6c3cba0d7f",
             ]
         );
     }

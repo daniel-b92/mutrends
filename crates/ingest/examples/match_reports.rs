@@ -247,7 +247,7 @@ fn compare(before: &Report, after: &Report, diff: Option<&Diff>) -> Comparison {
         totals.removed += unmatched_old.clone().count();
         let Some(diff) = diff else { continue };
         let file_hunks = diff.files.get(path);
-        let lines = [old_file, new_file].map(|file| Lines::new(&file.file.source));
+        let lines = [old_file, new_file].map(|file| Lines::new(path, &file.file.source));
         let mut check = |side: Side, file: &FileResult, index: usize| {
             let mutant = &file.mutants[index];
             let ranges = file_hunks.map(|h| match side {
@@ -302,7 +302,8 @@ fn describe_moved(before: (&str, &FileResult, usize), after: (&str, &FileResult,
     let (old_path, old_file, i) = before;
     let (new_path, new_file, j) = after;
     let (old, new) = (&old_file.mutants[i], &new_file.mutants[j]);
-    let lines = [old_file, new_file].map(|file| Lines::new(&file.source));
+    let lines = [(old_path, old_file), (new_path, new_file)]
+        .map(|(path, file)| Lines::new(path, &file.source));
     let block = block_size(
         (&old_file.source, lines[0].git_line(old.location.start.line)),
         (&new_file.source, lines[1].git_line(new.location.start.line)),
@@ -456,7 +457,7 @@ fn describe(side: Side, path: &str, lines: &Lines, mutant: &Mutant) -> String {
 }
 
 /// The lines of a source, as the report counts them and as git does. A report also ends a line at
-/// a carriage return without `\n` and at U+2028 and U+2029, also inside a string.
+/// a carriage return without `\n` and at U+2028 and U+2029, also inside a string, and in C# at U+0085.
 struct Lines<'a> {
     source: &'a str,
     /// Where each line of the report starts.
@@ -466,11 +467,11 @@ struct Lines<'a> {
 }
 
 impl<'a> Lines<'a> {
-    fn new(source: &'a str) -> Self {
+    fn new(path: &str, source: &'a str) -> Self {
         let after_line_feeds = source.match_indices('\n').map(|(at, _)| at + 1);
         Self {
             source,
-            report: line_starts(source),
+            report: line_starts(path, source),
             git: std::iter::once(0).chain(after_line_feeds).collect(),
         }
     }
@@ -844,7 +845,7 @@ index 3333333..0000000
         let files: serde_json::Map<_, _> = files
             .iter()
             .map(|&(path, source, line)| {
-                let text = line_starts(source)[line as usize - 1];
+                let text = line_starts(path, source)[line as usize - 1];
                 let column = source[text..].find("1 > 0").unwrap() + 1;
                 let file = json!({
                     "language": "javascript",

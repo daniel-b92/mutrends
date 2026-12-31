@@ -13,6 +13,7 @@
 //! - Overloads share their name, as parameters and type parameters are not part of it.
 //! - A constructor is `Cart.Cart`, a destructor `Cart.~Cart`, an operator `Cart.operator +` or
 //!   `Cart.operator int`, and an indexer `Cart.this[]`.
+//! - The `checked` form of an operator has that in its name, as in `Cart.operator checked +`.
 //! - A member that implements an interface explicitly has its name in front, as in
 //!   `Cart.IList.Add`.
 //! - Accessors add no part: the property or event is enough.
@@ -23,7 +24,22 @@
 //! # Known limitations
 //!
 //! - A `#line` directive that renumbers lines makes the whole file fail: Stryker.NET reports the
-//!   renumbered lines, and the report doesn't say which lines of the source they are.
+//!   renumbered lines, and the report doesn't say which lines of the source they are. That goes
+//!   for every branch of an `#if`, also one that isn't compiled.
+//! - Overloads share their name, so a new one above another can take over the `id` of its
+//!   mutant, see `crate::fingerprint`.
+//! - The grammar doesn't parse the code from an `#else` or `#elif` to the `#endif`. There:
+//!   - A line that looks like such a directive counts as one, even inside a comment or string of
+//!     several lines.
+//!   - A mutant has the node type `preproc_else`.
+//!   - Its function is the one around the whole `#if`, or the class. A function declared in that
+//!     code adds no name: in `class C`, a mutant of an `N` declared after the `#else` is in `C`,
+//!     not in `C.N`.
+//!   - Every place with its text in such code of the same function or class counts for its
+//!     occurrence index, also one in a comment or string. So a new function there can change its
+//!     `id`.
+//!   - Code that a commit moves into such a branch, or out of one, loses its history, also on
+//!     unchanged lines, since its node type changes.
 
 use tree_sitter::{Node, Tree};
 
@@ -44,7 +60,7 @@ impl Language for CSharp {
 
     fn check_locations(&self, source: &str, tree: &Tree) -> Result<(), LocateError> {
         // Spares the walk for nearly all files.
-        if source.contains('#') && renumbers_lines(tree.root_node()) {
+        if source.contains('#') && renumbers_lines(source, tree) {
             return Err(LocateError::RenumberedLines);
         }
         Ok(())
@@ -73,6 +89,7 @@ impl Language for CSharp {
             "class_declaration"
             | "struct_declaration"
             | "record_declaration"
+            | "union_declaration"
             | "interface_declaration"
             | "enum_declaration"
             | "constructor_declaration"
@@ -81,10 +98,11 @@ impl Language for CSharp {
                 field("name").map(|name| explicit_interface(source, node) + &name)
             }
             "destructor_declaration" => field("name").map(|name| format!("~{name}")),
-            "operator_declaration" => field("operator")
-                .map(|operator| explicit_interface(source, node) + &format!("operator {operator}")),
+            "operator_declaration" => {
+                field("operator").map(|symbol| operator(source, node, &symbol))
+            }
             "conversion_operator_declaration" => {
-                field("type").map(|to| explicit_interface(source, node) + &format!("operator {to}"))
+                field("type").map(|to| operator(source, node, &to))
             }
             "indexer_declaration" => Some(explicit_interface(source, node) + "this[]"),
             "lambda_expression" | "anonymous_method_expression" => {
@@ -111,15 +129,49 @@ impl Language for CSharp {
     }
 }
 
-/// Whether a `#line` directive in or below `node` gives lines other numbers. `#line hidden` and
-/// `#line default` don't.
-fn renumbers_lines(node: Node) -> bool {
-    let mut cursor = node.walk();
-    let children: Vec<Node> = node.children(&mut cursor).collect();
-    if node.kind() == "preproc_line" {
-        return children.iter().any(|c| c.kind() == "integer_literal");
+/// Whether a `#line` directive gives lines other numbers. `#line hidden` and `#line default`
+/// don't.
+fn renumbers_lines(source: &str, tree: &Tree) -> bool {
+    // Not recursive, since a long chain of operators is nested deep enough to overflow the stack.
+    let mut cursor = tree.walk();
+    loop {
+        let node = cursor.node();
+        let renumbers = match node.kind() {
+            "preproc_line" => node
+                .children(&mut node.walk())
+                .any(|child| child.kind() == "integer_literal"),
+            // One token for everything from an `#else` or `#elif` to the `#endif`.
+            "preproc_else" => source[node.byte_range()]
+                .split(|c| CSharp.is_line_terminator(c))
+                .any(is_renumbering_directive),
+            _ => false,
+        };
+        if renumbers {
+            return true;
+        }
+        if cursor.goto_first_child() {
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return false;
+            }
+        }
     }
-    children.into_iter().any(renumbers_lines)
+}
+
+/// Whether `line` is a directive such as `#line 200` or `#line (1, 1) - (2, 3) "a.razor"`.
+fn is_renumbering_directive(line: &str) -> bool {
+    let Some(argument) = line
+        .trim_start()
+        .strip_prefix('#')
+        .and_then(|directive| directive.trim_start().strip_prefix("line"))
+    else {
+        return false;
+    };
+    let number = argument.trim_start();
+    number.starts_with('(')
+        || (number.len() < argument.len() && number.starts_with(|c: char| c.is_ascii_digit()))
 }
 
 /// The interface that `member` implements explicitly, with its dot, such as `IList.`. Empty for
@@ -131,6 +183,16 @@ fn explicit_interface(source: &str, member: Node) -> String {
         .find(|child| child.kind() == "explicit_interface_specifier")
         .map(|interface| tokens(source, interface))
         .unwrap_or_default()
+}
+
+/// The name of the operator that `declaration` declares, for its symbol or the type it converts
+/// to. The `checked` form is another operator than the one without.
+fn operator(source: &str, declaration: Node, symbol: &str) -> String {
+    let checked = declaration
+        .children(&mut declaration.walk())
+        .any(|child| child.kind() == "checked");
+    let checked = if checked { "checked " } else { "" };
+    explicit_interface(source, declaration) + &format!("operator {checked}{symbol}")
 }
 
 /// The name of the variable, field or member that `value` is assigned to.
@@ -166,7 +228,11 @@ fn call_of(value: Node) -> Option<Node> {
 fn with_wrappers(mut value: Node) -> Node {
     while let Some(parent) = value.parent()
         && match parent.kind() {
-            "parenthesized_expression" | "as_expression" => true,
+            "parenthesized_expression" | "as_expression" | "checked_expression" => true,
+            // Not the condition: `value?.Count` evaluates to `Count`.
+            "conditional_access_expression" => {
+                parent.child_by_field_name("condition") != Some(value)
+            }
             // The type is a child too, but never what is asked about.
             "cast_expression" => parent.child_by_field_name("value") == Some(value),
             // Only `value!`, not `value++`.
@@ -266,6 +332,7 @@ mod tests {
             ("struct S { bool M() => x > 0; }", Some("S.M")),
             ("record R(int A) { bool M() => x > 0; }", Some("R.M")),
             ("record struct R { bool M() => x > 0; }", Some("R.M")),
+            ("union U(A, B) { bool M() => x > 0; }", Some("U.M")),
             ("interface I { bool M() => x > 0; }", Some("I.M")),
             ("enum E { A = x > 0 ? 1 : 0 }", Some("E")),
             ("class O { class C { bool M() => x > 0; } }", Some("O.C.M")),
@@ -284,6 +351,18 @@ mod tests {
             (
                 "class C { public static implicit operator int(C c) => x > 0 ? 1 : 0; }",
                 Some("C.operator int"),
+            ),
+            (
+                "class C { public static C operator checked -(C a) => F(x > 0); }",
+                Some("C.operator checked -"),
+            ),
+            (
+                "class C { public static explicit operator checked int(C c) => x > 0 ? 1 : 0; }",
+                Some("C.operator checked int"),
+            ),
+            (
+                "class C { static C I.operator checked +(C a, C b) => F(x > 0); }",
+                Some("C.I.operator checked +"),
             ),
             ("class C { bool P => x > 0; }", Some("C.P")),
             ("class C { bool P { get { return x > 0; } } }", Some("C.P")),
@@ -354,6 +433,13 @@ mod tests {
                 Some("C.a"),
             ),
             ("var a = items.Where(x => x > 0);", Some("a")),
+            // `?.` and `checked` around the call are part of the assigned value.
+            ("var a = items?.Where(x => x > 0);", Some("a")),
+            ("var a = o?.items?.Where(x => x > 0);", Some("a")),
+            ("var a = o?.items.Where(x => x > 0)!;", Some("a")),
+            ("var a = o?[0]?.Where(x => x > 0);", Some("a")),
+            ("var a = checked(Sum(x => x > 0));", Some("a")),
+            ("var a = unchecked((int)items?.Sum(x => x > 0));", Some("a")),
             // A property names what is in it already.
             ("class C { F P { get; } = Memo(x => x > 0); }", Some("C.P")),
             // Local variables are not names: the method around them is enough.
@@ -363,6 +449,10 @@ mod tests {
             ),
             // Only a direct argument of the assigned call is named after it.
             ("var a = items.Where(x => x > 0).ToList();", None),
+            ("var a = items?.Where(x => x > 0).ToList();", None),
+            ("var a = items?.Where(x => x > 0)?.Count;", None),
+            ("var a = Get(x => x > 0)?.Count;", None),
+            ("var a = Get(x => x > 0)?.Run();", None),
             ("var a = Memo(new[] { (F)(x => x > 0) });", None),
             ("app.MapGet(\"/\", x => x > 0);", None),
             // Deconstruction takes the value apart, so what is on the left does not name it.
@@ -377,6 +467,13 @@ mod tests {
             "#line 200\nvar y = x > 0;",
             "class C\n{\n    # line 200 \"a.cs\"\n    bool y = x > 0;\n}",
             "#line (1, 1) - (2, 3) \"a.razor\"\nvar y = x > 0;",
+            "#if A\n#line 200\n#endif\nvar y = x > 0;",
+            "#if A\n#else\n#line 200\nvar y = x > 0;\n#endif",
+            "#if A\r\n#elif B\r\n  # line 200 \"a.cs\"\r\nvar y = x > 0;\r\n#endif",
+            "#if A\n#else\n#line(1, 1) - (2, 3) \"a.razor\"\nvar y = x > 0;\n#endif",
+            "#if A\n#else\n#if B\n#else\n#line 200\n#endif\n#endif\nvar y = x > 0;",
+            // A known limitation: this is only a string.
+            "#if A\n#else\nvar s = @\"\n#line 200\n\";\n#endif",
         ] {
             let error = SourceFile::parse("A.cs", source).unwrap_err();
 
@@ -386,8 +483,22 @@ mod tests {
             "#line hidden\nvar y = x > 0;\n#line default",
             "// #line 200\nvar s = \"#line 200\";",
             "var s = @\"\n#line 200\n\";",
+            "#if A\n#else\n#line hidden\nvar y = x > 0;\n#line default\n#endif",
+            "#if A\n#else\n// #line 200\nvar s = \"#line 200\";\n#endif",
         ] {
             assert!(SourceFile::parse("A.cs", source).is_ok(), "{source}");
         }
+    }
+
+    #[test]
+    fn deeply_nested_code_does_not_overflow_the_stack() {
+        let sum = format!("var y = 1{};\n", " + 1".repeat(100_000));
+
+        let hidden = format!("#line hidden\n{sum}");
+        assert!(SourceFile::parse("A.cs", &hidden).is_ok());
+
+        let renumbered = format!("{sum}#line 200\n");
+        let error = SourceFile::parse("A.cs", &renumbered).unwrap_err();
+        assert!(matches!(error, LocateError::RenumberedLines));
     }
 }

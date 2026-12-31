@@ -18,7 +18,7 @@ use serde_json::json;
 
 use mutrends_ingest::fingerprint::{Fingerprint, MutantId, fingerprint_file};
 use mutrends_ingest::git::{Changes, Rename};
-use mutrends_ingest::locate::{MutatedNode, SourceFile};
+use mutrends_ingest::locate::{LocateError, MutatedNode, SourceFile};
 use mutrends_ingest::matching::{Mutants, Source, match_files, match_same_source};
 use mutrends_ingest::report::{FileResult, Location, Mutant, Position, Report};
 
@@ -192,8 +192,10 @@ fn csharp_source() -> impl Strategy<Value = String> {
             indented(&b, 2)
         )),
         (select(NAMES), body()).prop_map(|(name, b)| format!(
-            "class {}\n{{\n  static F field = Memo((v) => {{\n{}  }});\n}}\n",
+            "class {}\n{{\n  static F field = {}((v) => {{\n{}  }});\n}}\n",
             name.to_uppercase(),
+            // Not a choice of its own, which would change what the stored regressions generate.
+            if name == "f" { "o?.Memo" } else { "Memo" },
             indented(&b, 2)
         )),
         (select(NAMES), select(NAMES), body()).prop_map(|(class, method, b)| format!(
@@ -205,6 +207,25 @@ fn csharp_source() -> impl Strategy<Value = String> {
     ];
     prop::collection::vec(item, 1..6).prop_map(|items| items.concat())
 }
+
+/// Lines about `#line`, and whether they give the lines after them other numbers.
+const LINE_DIRECTIVES: &[(&str, bool)] = &[
+    ("#line 200", true),
+    ("  # line 200 \"b.cs\"", true),
+    ("#line (1, 1) - (2, 3) \"b.razor\"", true),
+    ("#line hidden", false),
+    ("#line default", false),
+    ("// #line 200", false),
+];
+
+/// What is before and after the code in each kind of branch, or without one.
+const BRANCHES: &[(&str, &str)] = &[
+    ("", ""),
+    ("#if A\n", "#endif\n"),
+    ("#if A\n", "#else\nb();\n#endif\n"),
+    ("#if A\nb();\n#else\n", "#endif\n"),
+    ("#if A\nb();\n#elif B\n", "#else\nb();\n#endif\n"),
+];
 
 /// The ranges of every place in `source` where one of the texts of its language occurs.
 fn places(path: &str, source: &str) -> Vec<Range<usize>> {
@@ -408,6 +429,133 @@ fn reordered(file: &FileResult, order: &[usize]) -> FileResult {
     let mut file = file.clone();
     file.mutants = order.iter().map(|&i| file.mutants[i].clone()).collect();
     file
+}
+
+/// Must hold: a C# file fails if a `#line` directive renumbers its lines, whichever branches of
+/// `#if`s it is in, and only then.
+fn check_line_directive(
+    source: &str,
+    at: Index,
+    (directive, renumbers): (&str, bool),
+    branches: &[(&str, &str)],
+) -> Result<(), TestCaseError> {
+    let mut lines: Vec<&str> = source.lines().collect();
+    lines.insert(at.index(lines.len() + 1), directive);
+    let code = branches
+        .iter()
+        .fold(lines.join("\n") + "\n", |code, (before, after)| {
+            format!("{before}{code}{after}")
+        });
+
+    match SourceFile::parse("A.cs", &code) {
+        Ok(_) => prop_assert!(!renumbers, "not noticed:\n{code}"),
+        Err(LocateError::RenumberedLines) => prop_assert!(renumbers, "wrongly failed:\n{code}"),
+        Err(error) => prop_assert!(false, "{error}:\n{code}"),
+    }
+    Ok(())
+}
+
+/// The IDs of a mutant at each of the `places` in a C# file, in source order.
+fn csharp_ids(source: &str) -> Vec<MutantId> {
+    let mutants: Vec<_> = places("A.cs", source).into_iter().map(|p| (p, 0)).collect();
+    let file = file_result("A.cs", source, &mutants);
+    fingerprints("A.cs", &file).iter().map(|f| f.id).collect()
+}
+
+/// C# types that can have methods, split where their name goes.
+const CSHARP_TYPES: &[(&str, &str)] = &[
+    ("class ", ""),
+    ("struct ", ""),
+    ("record ", "(int A)"),
+    ("record struct ", ""),
+    ("interface ", ""),
+    ("union ", "(A, B)"),
+];
+
+/// Must hold: the name of a C# type is part of its methods' names, so adding a type with another
+/// name and the same methods above it changes none of their IDs.
+fn check_inserted_type(
+    statements: &[&str],
+    old_type: (&str, &str),
+    new_type: (&str, &str),
+) -> Result<(), TestCaseError> {
+    let declare = |(head, tail): (&str, &str), name| {
+        let body = indented(statements, 2);
+        format!("{head}{name}{tail}\n{{\n    void M()\n    {{\n{body}    }}\n}}\n")
+    };
+    let old_source = declare(old_type, "Old");
+    let old = csharp_ids(&old_source);
+    let new = csharp_ids(&(declare(new_type, "New") + &old_source));
+
+    // The mutants are in source order, so those of the old type come last.
+    prop_assert_eq!(&old[..], &new[new.len() - old.len()..]);
+    Ok(())
+}
+
+/// C# operators that have a `checked` form, split where `checked` goes.
+const CHECKED_OPERATORS: &[(&str, &str)] = &[
+    ("public static C operator ", "-(C a)"),
+    ("public static C operator ", "++(C a)"),
+    ("public static C operator ", "+(C a, C b)"),
+    ("public static C operator ", "/(C a, C b)"),
+    ("public static explicit operator ", "int(C a)"),
+    ("static C I.operator ", "*(C a, C b)"),
+];
+
+/// Must hold: the `checked` form of a C# operator has a name of its own, so adding it above the
+/// unchecked one with the same code changes none of that one's IDs.
+fn check_checked_operator(
+    statements: &[&str],
+    (head, tail): (&str, &str),
+) -> Result<(), TestCaseError> {
+    let operator = |checked| format!("{head}{checked}{tail}\n{{\n{}}}\n", indented(statements, 1));
+    let old = csharp_ids(&format!("class C\n{{\n{}}}\n", operator("")));
+    let new = csharp_ids(&format!(
+        "class C\n{{\n{}{}}}\n",
+        operator("checked "),
+        operator("")
+    ));
+
+    // The mutants are in source order, so those of the unchecked operator come last.
+    prop_assert_eq!(&old[..], &new[new.len() - old.len()..]);
+    Ok(())
+}
+
+/// C# code around a value that keeps the name of the field it is assigned to. It has none of the
+/// `CSHARP_TEXTS`, since a mutant outside of the lambda belongs to the class.
+const FIELD_VALUES: &[(&str, &str)] = &[
+    ("Memo(", ")"),
+    ("new F(o, ", ")"),
+    ("o?.Memo(", ")"),
+    ("o?.p?[i]?.q.Memo(", ")"),
+    ("checked(", ")"),
+    ("unchecked(", ")"),
+    ("(F)(", ")"),
+    ("(", ")!"),
+];
+
+/// Must hold: a lambda in the value of a C# field is named after the field, so adding a field with
+/// another name and the same lambda above it changes none of its IDs.
+fn check_inserted_field(
+    statements: &[&str],
+    old_value: &[(&str, &str)],
+    new_value: &[(&str, &str)],
+) -> Result<(), TestCaseError> {
+    let declare = |name, around: &[(&str, &str)]| {
+        let lambda = format!("(v) => {{\n{}  }}", indented(statements, 2));
+        let value = around
+            .iter()
+            .fold(lambda, |value, (head, tail)| format!("{head}{value}{tail}"));
+        format!("  static F {name} = {value};\n")
+    };
+    let old_field = declare("old", old_value);
+    let old = csharp_ids(&format!("class C\n{{\n{old_field}}}\n"));
+    let new_field = declare("inserted", new_value);
+    let new = csharp_ids(&format!("class C\n{{\n{new_field}{old_field}}}\n"));
+
+    // The mutants are in source order, so those of the old field come last.
+    prop_assert_eq!(&old[..], &new[new.len() - old.len()..]);
+    Ok(())
 }
 
 /// Must hold: no two mutants of a file share an `id`.
@@ -812,6 +960,9 @@ fn check_unchanged_lines(
 
 /// Must hold: a new function between two others, or at the start or the end of the file, changes no
 /// other mutant's `id`. This also holds if the new function has mutants like theirs.
+///
+/// Leaves out two known limitations of `fingerprint`: the new function's name is not one the file
+/// has already, and it is in no C# branch after an `#else` or `#elif`.
 ///
 /// Best effort: each of the other mutants pairs with itself, and those of the new function are new.
 /// The docs of `matching` don't guarantee that, since the new function often ends with a copy of the
@@ -1806,5 +1957,38 @@ proptest! {
         statement in select(CSHARP_STATEMENTS),
     ) {
         check_inserted_statement(&path, &file, at, statement)?;
+    }
+
+    #[test]
+    fn csharp_files_with_renumbered_lines_fail(
+        source in csharp_source(), at in any::<Index>(), directive in select(LINE_DIRECTIVES),
+        branches in prop::collection::vec(select(BRANCHES), 0..3),
+    ) {
+        check_line_directive(&source, at, directive, &branches)?;
+    }
+
+    #[test]
+    fn csharp_checked_operators_change_no_id(
+        statements in prop::collection::vec(select(CSHARP_STATEMENTS), 1..4),
+        operator in select(CHECKED_OPERATORS),
+    ) {
+        check_checked_operator(&statements, operator)?;
+    }
+
+    #[test]
+    fn csharp_types_with_the_same_methods_change_no_id(
+        statements in prop::collection::vec(select(CSHARP_STATEMENTS), 1..4),
+        old_type in select(CSHARP_TYPES), new_type in select(CSHARP_TYPES),
+    ) {
+        check_inserted_type(&statements, old_type, new_type)?;
+    }
+
+    #[test]
+    fn csharp_fields_with_the_same_lambda_change_no_id(
+        statements in prop::collection::vec(select(CSHARP_STATEMENTS), 1..4),
+        old_value in prop::collection::vec(select(FIELD_VALUES), 0..4),
+        new_value in prop::collection::vec(select(FIELD_VALUES), 0..4),
+    ) {
+        check_inserted_field(&statements, &old_value, &new_value)?;
     }
 }

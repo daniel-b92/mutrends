@@ -29,7 +29,8 @@
 //!   the file without syntax errors.
 //! - The same file gives the same IDs.
 //! - A new function between two others, or at the start or the end of the file, changes no
-//!   other mutant's `id`.
+//!   other mutant's `id`, if no other code in the file has its qualified name. Not in C# code
+//!   after an `#else` or `#elif`. See the known limitations for both.
 //!
 //! # Best effort
 //!
@@ -65,6 +66,10 @@
 //! - Inserting a place that counts for a mutant above it shifts its index, and the inserted
 //!   one gets the old one's `id`. So history has to follow
 //!   [`match_files`](crate::matching::match_files), not the `id`.
+//! - Functions with the same qualified name count for each other's occurrence index, such as C#
+//!   overloads, a JavaScript getter and its setter, or classes of the same name in two C#
+//!   namespaces of a file. So a new one above another can take over its `id`. The same goes for
+//!   a new function without a name, which has that of the code around it.
 //! - Mutants without text have no places to count. They are numbered by their offset among the
 //!   report's mutants without text that match them in every other field, so a partial report
 //!   can change their IDs. Their `same_source_key` has the offset instead.
@@ -85,6 +90,10 @@
 //!   rarely have mutants in such a file, since they parse it too.
 //! - A C# file with a `#line` directive that renumbers lines has no fingerprints: the report's
 //!   locations can't be found in it.
+//! - The C# grammar doesn't parse the code after an `#else` or `#elif`. A mutant there has the
+//!   node type `preproc_else` and no name from a function declared in that code, and all places
+//!   with its text in such code of the same function or class count for its occurrence index. So
+//!   a new function there can change its `id`. See the docs of `language::csharp`.
 //! - The grammars decide the node types and function names, so they are pinned in
 //!   `Cargo.toml`.
 //!

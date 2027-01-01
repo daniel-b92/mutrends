@@ -1,8 +1,8 @@
 //! C#.
 //!
 //! Locations are counted the way Roslyn, Stryker.NET's parser, counts them: a line also ends at
-//! `U+0085`, and a byte order mark takes up no column, since Stryker.NET reads the source without
-//! it.
+//! `U+0085`. The source must come without a byte order mark, as in Stryker.NET's reports, whose
+//! columns don't count it: one in the source would count as a column here.
 //!
 //! # Names
 //!

@@ -98,6 +98,10 @@
 //!   node type `preproc_else` and no name from a function declared in that code, and all places
 //!   with its text in such code of the same function or class count for its occurrence index. So
 //!   a new function there can change its `id`. See the docs of `language::csharp`.
+//! - Very deeply nested functions or objects take long. Naming each of them searches for its parents
+//!   from the root of the file again, so the time grows with the cube of the depth: in JavaScript,
+//!   about 3 seconds for the same text in 200 nested callbacks, and about 26 seconds in 400. Only
+//!   generated code should be nested that deeply. Long chains of operators are not affected.
 //! - The grammars decide the node types and function names, so they are pinned in
 //!   `Cargo.toml`.
 //!

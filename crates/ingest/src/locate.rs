@@ -202,15 +202,14 @@ impl<'a> SourceFile<'a> {
 
     /// The names of `node` and its ancestors, outermost first, joined with dots.
     fn qualified_name(&self, node: Node) -> Option<String> {
-        let ancestors: Vec<Node> = std::iter::successors(Some(node), Node::parent).collect();
+        let path = self.path_to(node);
 
         // Outermost first, because a function named after a call only counts outside of
         // named functions. Inside one, the function around it already tells mutants apart,
         // and the name would depend on the name of a local variable.
         let mut in_named_function = false;
-        let mut names: Vec<Option<String>> = ancestors
+        let names: Vec<Option<String>> = path
             .iter()
-            .rev()
             .map(|&node| {
                 let is_function = self.language.is_function(node);
                 let name = self.language.name(self.source, node).or_else(|| {
@@ -222,10 +221,9 @@ impl<'a> SourceFile<'a> {
                 name
             })
             .collect();
-        names.reverse();
 
         let mut parts: Vec<String> = Vec::new();
-        for (node, name) in ancestors.into_iter().zip(names) {
+        for (node, name) in path.into_iter().zip(names).rev() {
             if parts.is_empty() && self.language.names_only_its_content(node) {
                 continue;
             }
@@ -233,6 +231,21 @@ impl<'a> SourceFile<'a> {
         }
         parts.reverse();
         (!parts.is_empty()).then(|| parts.join("."))
+    }
+
+    /// The nodes from the root down to `node`, both included.
+    ///
+    /// These are the nodes that repeated calls of [`Node::parent`] give. But each of those calls
+    /// walks down from the root again, which takes very long in deeply nested code, such as a
+    /// long chain of operators.
+    fn path_to<'t>(&'t self, node: Node<'t>) -> Vec<Node<'t>> {
+        let root = self.tree.root_node();
+        let mut path: Vec<Node> =
+            std::iter::successors(Some(root), |ancestor| ancestor.child_with_descendant(node))
+                .take_while(|&ancestor| ancestor != node)
+                .collect();
+        path.push(node);
+        path
     }
 }
 
@@ -585,6 +598,71 @@ mod tests {
             let node = find(&file, "x > 0");
 
             assert_eq!(node.function.as_deref(), Some(expected), "{source}");
+        }
+    }
+
+    #[test]
+    fn the_path_to_a_node_has_all_its_ancestors() {
+        for (path, source) in [
+            ("a.js", ""),
+            (
+                "a.js",
+                "// c\nclass A { m = memo(() => { f(a + b + c, ''); }); }",
+            ),
+            (
+                "a.js",
+                "const o = { p: { m() { return `x${a ? b : c}`; } } }",
+            ),
+            ("a.ts", "const f = (<F>(() => x! > 0)) as unknown as F;"),
+            ("a.tsx", "const B = () => <a b={c}>d{e && <f />}</a>;"),
+            (
+                "A.cs",
+                "class C { int P { get; } = 1; void M() { f = x => x > 0 && a[^1] is { B: 1 }; } }",
+            ),
+            ("A.cs", "#if A\nclass C { }\n#else\nclass D { }\n#endif\n"),
+            // Recovery from errors can add nodes without any code.
+            ("a.js", "function f( { a + ; if (b { c("),
+            ("a.ts", "class { m(: { x as } const = ;"),
+            ("A.cs", "class C { void M( { a + ; if (b { c("),
+        ] {
+            let file = parse(path, source);
+            let mut cursor = file.tree.walk();
+            let mut nodes = vec![file.tree.root_node()];
+            let mut i = 0;
+            while i < nodes.len() {
+                nodes.extend(nodes[i].children(&mut cursor));
+                i += 1;
+            }
+
+            for node in nodes {
+                let mut expected: Vec<_> =
+                    std::iter::successors(Some(node), Node::parent).collect();
+                expected.reverse();
+
+                assert_eq!(file.path_to(node), expected, "{path}: {source:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn long_chains_of_operators_take_no_cubic_time() {
+        let chain = vec!["x > 0"; 1500].join(" && ");
+        for (path, source) in [
+            ("a.js", format!("const f = () => {chain};")),
+            ("A.cs", format!("class C {{ bool f => {chain}; }}")),
+        ] {
+            let file = parse(path, &source);
+            let start = std::time::Instant::now();
+
+            let found = file.occurrences("x > 0");
+
+            // Takes a second or two in a debug build, and over a minute if every ancestor is
+            // searched from the root.
+            let elapsed = start.elapsed();
+            assert!(elapsed.as_secs() < 20, "{path}: {elapsed:?}");
+            assert_eq!(found.len(), 1500);
+            assert!(found.iter().all(|n| n.function == found[0].function));
+            assert!(found[0].function.is_some());
         }
     }
 

@@ -20,8 +20,11 @@
 //! # Reused results
 //!
 //! An incremental run takes results over from an earlier one. Those are no observations: they say
-//! nothing about the code and tests of this run. [`Reuse`] tells them apart. A run is incremental
-//! if the report's options say so or it was ingested as that. Other runs have no reused results.
+//! nothing about the code and tests of this run. [`Reuse`] tells them apart.
+//!
+//! **Stryker.NET** says so itself for each result (see `engine/stryker_net.rs`), whatever the mode
+//! and the scope of the run are. For all other engines, a run is incremental if the report's options
+//! say so or it was ingested as that. Other runs have no reused results.
 //!
 //! - **StrykerJS** has no field for it, but two side effects (see
 //!   `fixtures/stryker-sample/README.md`): a result it carried over from outside the run's scope
@@ -48,12 +51,12 @@
 //!   in another way, or not at all.
 //! - The results that StrykerJS before 10.1 reused inside the scope count as fresh. So do those of a
 //!   report that doesn't name its version.
-//! - For other engines, a mutant outside the scope that was tested again counts as reused. That
+//! - For engines other than these two, a mutant outside the scope that was tested again counts as reused. That
 //!   includes one whose code only lost lines, since the scope has no lines for a deletion, and one
 //!   on lines that only the engine's own diff takes for changed. Without a scope, their reused
 //!   results can't be told apart, and all count as fresh.
-//! - A run of another engine whose report has no `incremental` option has to be ingested as
-//!   incremental (`--mode incremental`). With `--base` alone it is a diff run, and all of its
+//! - A run of an engine other than these two whose report has no `incremental` option has to be
+//!   ingested as incremental (`--mode incremental`). With `--base` alone it is a diff run, and all of its
 //!   results count as fresh.
 
 use std::collections::BTreeMap;
@@ -174,6 +177,9 @@ impl<'a> Reuse<'a> {
     /// Whether the run took the result of `mutant` over from an earlier one. `path` is that of its
     /// file, relative to the top of the work tree.
     pub fn is_reused(&self, path: &str, mutant: &Mutant) -> bool {
+        if let Some(reused) = mutant.reused {
+            return reused;
+        }
         if !self.incremental {
             return false;
         }
@@ -334,6 +340,20 @@ mod tests {
     }
 
     #[test]
+    fn what_the_engine_says_about_a_result_wins() {
+        let mut report = report("irradiate", (1, 1), (1, 2));
+        let mut reused_as = |marked, mode| {
+            report.files.get_mut("a.js").unwrap().mutants[0].reused = Some(marked);
+            report.config = None;
+            reused(&report, mode, Some(&[]))
+        };
+
+        assert!(reused_as(true, Mode::Full));
+        // Outside the scope of an incremental run.
+        assert!(!reused_as(false, Mode::Incremental));
+    }
+
+    #[test]
     fn stryker_marks_reused_results_itself() {
         let mut report = report("StrykerJS", (1, 1), (1, 2));
         let nothing = [];
@@ -389,7 +409,7 @@ mod tests {
     #[test]
     fn other_engines_reused_what_is_outside_the_scope() {
         // Lines 3 to 5: the end is at the start of line 6.
-        let report = report("Stryker.NET", (3, 5), (6, 1));
+        let report = report("irradiate", (3, 5), (6, 1));
         let scope = |lines: Option<&[(u32, u32)]>| {
             [ScopedFile {
                 path: "a.js".to_string(),

@@ -87,11 +87,12 @@
 //! |---|---|---|
 //! | observed | all that are not below, also `NoCoverage`, `CompileError` and `Ignored` | yes |
 //! | reused | those marked as `reused` | no |
-//! | untested | `Pending` | no |
+//! | untested | `Pending`, also what Stryker.NET's `--since` left out | no |
 //!
 //! So an observed result wins over any later reused one. Without an observed one, the status is
-//! known and `tested_run_id` is `NULL`. `Ignored` in a `diff` run never counts, since Stryker.NET
-//! reports every mutant outside its `--since` diff like that.
+//! known and `tested_run_id` is `NULL`. `Ignored` in a `diff` run never counts, since it may only
+//! mean that the mutant is outside the diff. Stryker.NET reports those of its `--since` like that,
+//! but with a reason, so they are `Pending` here in any run.
 //!
 //! **Which run is later** doesn't depend on the order of processing, since a `diff` run can be
 //! ingested late. A run counts at the place of its commit in the chain, where each run comes after
@@ -170,7 +171,8 @@
 //! - A run on `main` that is limited to some files or lines but ingested without `--mode diff`
 //!   counts as full. The mutants it leaves out in its files lose their history if they come back.
 //! - `results` has every status as reported, including reused ones, which can be out of date. Only
-//!   those that aren't `reused` say something about their run. The limitations of
+//!   those that aren't `reused` say something about their run. The one status that differs from the
+//!   report is `Pending` for what Stryker.NET's `--since` left out. The limitations of
 //!   [`mutrends_ingest::scope`] apply.
 //! - Ingesting a run doesn't update the database. Rebuild it again.
 //!
@@ -300,8 +302,9 @@ use crate::retire::Retirement;
 /// The version of the database. Raise it whenever the same archive gives another one, so
 /// that readers can ask for a rebuild: if the schema, the matching, the fingerprints, the choice of
 /// the bases, the rules of the current state or those for reused results
-/// ([`mutrends_ingest::scope`]) change, or if a language is added, whose files were skipped before.
-pub const DB_VERSION: u32 = 7;
+/// ([`mutrends_ingest::scope`]) change, if a report is read in another way, or if a language is
+/// added, whose files were skipped before.
+pub const DB_VERSION: u32 = 8;
 
 // New fingerprints give other mutants: raise `DB_VERSION` along with them.
 const _: () = assert!(mutrends_ingest::fingerprint::VERSION == 1);

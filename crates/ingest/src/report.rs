@@ -5,12 +5,17 @@
 //!
 //! An optional field that is absent (or `null`) is `None`. That is not the same as an empty
 //! list: `killed_by: None` means the engine said nothing about which tests killed the mutant.
+//!
+//! A parsed report is not always just what the JSON says: what differs between engines is made the
+//! same, see `engine.rs`.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 
 use serde::Deserialize;
+
+use crate::engine;
 
 const SUPPORTED_MAJOR_VERSIONS: [&str; 2] = ["1", "2"];
 
@@ -57,7 +62,9 @@ impl Report {
         if !SUPPORTED_MAJOR_VERSIONS.contains(&major) {
             return Err(ReportError::UnsupportedSchemaVersion(schema_version));
         }
-        Ok(serde_json::from_slice(&json)?)
+        let mut report = serde_json::from_slice(&json)?;
+        engine::adapt(&mut report);
+        Ok(report)
     }
 
     /// Whether the report's options have `incremental`, as StrykerJS's do for an incremental run.
@@ -137,6 +144,10 @@ pub struct Mutant {
     /// Not part of the schema. StrykerJS sets it on results carried over from an earlier run,
     /// see `fixtures/stryker-sample/README.md`.
     pub relative_file_name: Option<String>,
+    /// Whether the run took the result over from an earlier one, for an engine that says so for
+    /// each result. Not a field of the format.
+    #[serde(skip)]
+    pub reused: Option<bool>,
 }
 
 /// The outcome of a mutant, as the engine reported it.

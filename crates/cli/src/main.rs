@@ -65,9 +65,10 @@ struct IngestArgs {
     /// The commit the diff of the run started from, e.g. origin/main: the engine was limited to
     /// what changed since HEAD branched off it
     ///
-    /// Stores the changed lines of the report's files as the scope of the run. If the run reused
-    /// earlier results but its report has no `incremental` option (only StrykerJS is known to
-    /// write one), pass `--mode incremental` as well, or they count as results of this run.
+    /// Stores the changed lines of the report's files as the scope of the run. Stryker.NET marks
+    /// the results it reused itself. If a run of another engine reused earlier results but its
+    /// report has no `incremental` option (only StrykerJS is known to write one), pass
+    /// `--mode incremental` as well, or they count as results of this run.
     #[arg(long, value_name = "REF", value_parser = NonEmptyStringValueParser::new())]
     base: Option<String>,
 
@@ -85,6 +86,9 @@ struct IngestArgs {
 
     /// The directory the engine ran in [default: the report's projectRoot if it is inside the
     /// repository, else the current directory]
+    ///
+    /// For a Stryker.NET report, give the directory that its projectRoot names instead: that of the
+    /// mutated project, or of the solution.
     #[arg(long, value_name = "DIR")]
     run_dir: Option<PathBuf>,
 
@@ -170,6 +174,12 @@ fn run_ingest(args: IngestArgs) -> Result<(), Box<dyn Error>> {
             format!("{error}. If the engine did run again and wrote the same report, use --again.")
                 .into()
         }
+        // A report with relative paths, which only fit below its run directory.
+        IngestError::UnusablePath(ref path) if path.starts_with("../") => format!(
+            "{error}. If the directory the report was made in is not here, give the one that its \
+             paths are relative to as --run-dir."
+        )
+        .into(),
         IngestError::OtherWorkTree { .. } => format!(
             "{error}. Ingest it there, or give the directory the engine ran in as --run-dir."
         )

@@ -15,6 +15,10 @@
 //! 2. the report's `projectRoot`, if that is a directory inside the work tree,
 //! 3. [`Request::current_dir`]. That is the case for a report made on another machine.
 //!
+//! The paths of a Stryker.NET report are relative to its `projectRoot` by the time they get here
+//! (see `engine/stryker_net.rs`). So for one, the run directory is where that directory is in the
+//! work tree, and not where the engine ran.
+//!
 //! Without [`Request::run_dir`], a report whose `projectRoot` is in another work tree on this
 //! machine is refused: the commit and the branch would be those of the wrong one. That includes
 //! a linked work tree or a submodule nested inside this one.
@@ -88,7 +92,7 @@
 //! - If `core.worktree` puts the work tree in a directory without a `.git`, every ingest fails:
 //!   the repository is opened again from the top of the work tree.
 //! - A file the report reaches through a symlink, and a file in a submodule, count as untracked.
-//! - Absolute paths of mutated files are refused.
+//! - Absolute paths of mutated files are refused, apart from those of Stryker.NET.
 //! - `\` in a report's path is taken for a separator, on every system.
 //! - Two ingests of the same report at the same time can both store it.
 //! - To find a repeated report, the metadata of all earlier runs is read. If one is damaged, that
@@ -112,7 +116,8 @@ use crate::scope::{Reuse, scope};
 pub struct Request {
     /// Where the ingest was called from.
     pub current_dir: PathBuf,
-    /// The directory the engine ran in, absolute or relative to `current_dir`.
+    /// The directory the report's paths are relative to (see the module docs), absolute or relative
+    /// to `current_dir`.
     pub run_dir: Option<PathBuf>,
     /// The engine's name. Its version is taken from the report.
     pub engine: String,

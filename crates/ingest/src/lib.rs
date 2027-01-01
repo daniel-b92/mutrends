@@ -5,6 +5,7 @@
 //! tree-sitter, computes fingerprints and pairs the mutants of two commits (see [`matching`]).
 //! Never runs tests.
 
+mod engine;
 pub mod fingerprint;
 pub mod git;
 pub mod ingest;

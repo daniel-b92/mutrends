@@ -206,6 +206,8 @@ fn assigned_name(value: Node) -> Option<Node> {
         "assignment_expression" if parent.child_by_field_name("right") == Some(value) => parent
             .child_by_field_name("left")
             .filter(|left| !matches!(left.kind(), "tuple_expression" | "declaration_expression")),
+        // `H = value` in `cart with { H = value }`. It has no fields, but its name comes first.
+        "with_initializer" => parent.named_child(0),
         _ => None,
     }
 }
@@ -402,6 +404,11 @@ mod tests {
                 "class C { object o = new Foo { H = x => x > 0 }; }",
                 Some("C.H"),
             ),
+            ("class C { R r = b with { H = x => x > 0 }; }", Some("C.H")),
+            (
+                "class C { R r = b with { G = 1, H = (F)(x => x > 0) }; }",
+                Some("C.H"),
+            ),
             ("var f = (Func<int, bool>)((x) => x > 0);", Some("f")),
             ("Func<int, bool> f = (x => x > 0)!;", Some("f")),
             // Calling the lambda does not name it, and neither does another one around it.
@@ -440,6 +447,10 @@ mod tests {
             ("var a = o?[0]?.Where(x => x > 0);", Some("a")),
             ("var a = checked(Sum(x => x > 0));", Some("a")),
             ("var a = unchecked((int)items?.Sum(x => x > 0));", Some("a")),
+            (
+                "class C { R r = b with { H = Memo(x => x > 0) }; }",
+                Some("C.H"),
+            ),
             // A property names what is in it already.
             ("class C { F P { get; } = Memo(x => x > 0); }", Some("C.P")),
             // Local variables are not names: the method around them is enough.

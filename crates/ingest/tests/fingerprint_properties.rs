@@ -558,6 +558,36 @@ fn check_inserted_field(
     Ok(())
 }
 
+/// C# expressions that set members of an object, up to their list of members.
+const INITIALIZERS: &[&str] = &["new R", "new()", "b with"];
+
+/// Must hold: a lambda in the value of a member that a C# initializer sets is named after the
+/// member, so setting another member to the same lambda above it changes none of its IDs.
+fn check_inserted_member(
+    statements: &[&str],
+    initializer: &str,
+    old_value: &[(&str, &str)],
+    new_value: &[(&str, &str)],
+) -> Result<(), TestCaseError> {
+    let set = |name, around: &[(&str, &str)]| {
+        let lambda = format!("(v) => {{\n{}  }}", indented(statements, 2));
+        let value = around
+            .iter()
+            .fold(lambda, |value, (head, tail)| format!("{head}{value}{tail}"));
+        format!("    {name} = {value},\n")
+    };
+    let class = |members: &str| {
+        format!("class C\n{{\n  static R r = {initializer} {{\n{members}  }};\n}}\n")
+    };
+    let old_member = set("Old", old_value);
+    let old = csharp_ids(&class(&old_member));
+    let new = csharp_ids(&class(&(set("Inserted", new_value) + &old_member)));
+
+    // The mutants are in source order, so those of the old member come last.
+    prop_assert_eq!(&old[..], &new[new.len() - old.len()..]);
+    Ok(())
+}
+
 /// Must hold: no two mutants of a file share an `id`.
 fn check_unique(path: &str, file: &FileResult) -> Result<(), TestCaseError> {
     let mut ids: Vec<_> = fingerprints(path, file).iter().map(|f| f.id).collect();
@@ -1990,5 +2020,15 @@ proptest! {
         new_value in prop::collection::vec(select(FIELD_VALUES), 0..4),
     ) {
         check_inserted_field(&statements, &old_value, &new_value)?;
+    }
+
+    #[test]
+    fn csharp_members_with_the_same_lambda_change_no_id(
+        statements in prop::collection::vec(select(CSHARP_STATEMENTS), 1..4),
+        initializer in select(INITIALIZERS),
+        old_value in prop::collection::vec(select(FIELD_VALUES), 0..4),
+        new_value in prop::collection::vec(select(FIELD_VALUES), 0..4),
+    ) {
+        check_inserted_member(&statements, initializer, &old_value, &new_value)?;
     }
 }

@@ -36,6 +36,10 @@
 //!   - Members of the same name in types that differ only in their type parameters, such as `Result`
 //!     and `Result<T>`.
 //!   - The accessors of a property, indexer or event.
+//! - The grammar parses the first branch of an `#if` as code, even one that isn't compiled, such as
+//!   after `#if false`. If that branch has an unclosed brace or text that isn't C#, the code after
+//!   it can get wrong names: after a `void Old() {` there, a method `M` of `class C` can be `Old.M`.
+//!   So adding such a branch can change the `id` of mutants in unchanged code below it.
 //! - The grammar doesn't parse the code from an `#else` or `#elif` to the `#endif`. There:
 //!   - A line that looks like such a directive counts as one, even inside a comment or string of
 //!     several lines.

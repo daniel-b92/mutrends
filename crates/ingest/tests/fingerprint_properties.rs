@@ -530,6 +530,7 @@ const FIELD_VALUES: &[(&str, &str)] = &[
     ("o?.p?[i]?.q.Memo(", ")"),
     ("checked(", ")"),
     ("unchecked(", ")"),
+    ("unsafe(", ")"),
     ("(F)(", ")"),
     ("(", ")!"),
 ];

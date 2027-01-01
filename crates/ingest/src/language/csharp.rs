@@ -230,7 +230,10 @@ fn call_of(value: Node) -> Option<Node> {
 fn with_wrappers(mut value: Node) -> Node {
     while let Some(parent) = value.parent()
         && match parent.kind() {
-            "parenthesized_expression" | "as_expression" | "checked_expression" => true,
+            "parenthesized_expression"
+            | "as_expression"
+            | "checked_expression"
+            | "unsafe_expression" => true,
             // Not the condition: `value?.Count` evaluates to `Count`.
             "conditional_access_expression" => {
                 parent.child_by_field_name("condition") != Some(value)
@@ -440,12 +443,13 @@ mod tests {
                 Some("C.a"),
             ),
             ("var a = items.Where(x => x > 0);", Some("a")),
-            // `?.` and `checked` around the call are part of the assigned value.
+            // `?.`, `checked` and `unsafe` around the call are part of the assigned value.
             ("var a = items?.Where(x => x > 0);", Some("a")),
             ("var a = o?.items?.Where(x => x > 0);", Some("a")),
             ("var a = o?.items.Where(x => x > 0)!;", Some("a")),
             ("var a = o?[0]?.Where(x => x > 0);", Some("a")),
             ("var a = checked(Sum(x => x > 0));", Some("a")),
+            ("var a = unsafe(Sum(x => x > 0));", Some("a")),
             ("var a = unchecked((int)items?.Sum(x => x > 0));", Some("a")),
             (
                 "class C { R r = b with { H = Memo(x => x > 0) }; }",

@@ -33,6 +33,13 @@
 //!   - Overloads.
 //!   - A static constructor and the instance constructors.
 //!   - Members of the same name in different `extension(…)` blocks of a class.
+//!   - Members of the same name in types that differ only in their type parameters, such as `Result`
+//!     and `Result<T>`.
+//!   - The accessors of a property, indexer or event.
+//! - The grammar parses the first branch of an `#if` as code, even one that isn't compiled, such as
+//!   after `#if false`. If that branch has an unclosed brace or text that isn't C#, the code after
+//!   it can get wrong names: after a `void Old() {` there, a method `M` of `class C` can be `Old.M`.
+//!   So adding such a branch can change the `id` of mutants in unchanged code below it.
 //! - The grammar doesn't parse the code from an `#else` or `#elif` to the `#endif`. There:
 //!   - A line that looks like such a directive counts as one, even inside a comment or string of
 //!     several lines.
@@ -213,6 +220,13 @@ fn assigned_name(value: Node) -> Option<Node> {
             .filter(|left| !matches!(left.kind(), "tuple_expression" | "declaration_expression")),
         // `H = value` in `cart with { H = value }`. It has no fields, but its name comes first.
         "with_initializer" => parent.named_child(0),
+        // `new { H = value }`. All members are its direct children, so the name is the one before.
+        "anonymous_object_creation_expression" => {
+            let mut before = std::iter::successors(value.prev_sibling(), Node::prev_sibling)
+                .filter(|node| !node.is_extra());
+            before.next().filter(|node| node.kind() == "=")?;
+            before.next()
+        }
         _ => None,
     }
 }
@@ -426,6 +440,14 @@ mod tests {
             ),
             ("class C { R r = b with { H = x => x > 0 }; }", Some("C.H")),
             (
+                "class C { object o = new { H = (F)(x => x > 0) }; }",
+                Some("C.H"),
+            ),
+            (
+                "class C { object o = new { G = 1, a.B, H /* c */ = /* c */ (F)(x => x > 0) }; }",
+                Some("C.H"),
+            ),
+            (
                 "class C { R r = b with { G = 1, H = (F)(x => x > 0) }; }",
                 Some("C.H"),
             ),
@@ -481,6 +503,10 @@ mod tests {
                 "class C { R r = b with { H = Memo(x => x > 0) }; }",
                 Some("C.H"),
             ),
+            (
+                "class C { object o = new { H = Memo(x => x > 0) }; }",
+                Some("C.H"),
+            ),
             // A property names what is in it already.
             ("class C { F P { get; } = Memo(x => x > 0); }", Some("C.P")),
             // Local variables are not names: the method around them is enough.
@@ -494,6 +520,10 @@ mod tests {
             ("var a = items?.Where(x => x > 0)?.Count;", None),
             ("var a = Get(x => x > 0)?.Count;", None),
             ("var a = Get(x => x > 0)?.Run();", None),
+            (
+                "class C { object o = new { G = 1, Memo(x => x > 0).H }; }",
+                Some("C"),
+            ),
             ("var a = Memo(new[] { (F)(x => x > 0) });", None),
             ("app.MapGet(\"/\", x => x > 0);", None),
             // Deconstruction takes the value apart, so what is on the left does not name it.

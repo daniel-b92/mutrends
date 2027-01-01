@@ -30,7 +30,8 @@
 //! - The same file gives the same IDs.
 //! - A new function between two others, or at the start or the end of the file, changes no
 //!   other mutant's `id`, if no other code in the file has its qualified name. Not in C# code
-//!   after an `#else` or `#elif`. See the known limitations for both.
+//!   after an `#else` or `#elif`, or if the first branch of an `#if` doesn't parse on its own. See
+//!   the known limitations for all of these.
 //!
 //! # Best effort
 //!
@@ -90,6 +91,9 @@
 //!   rarely have mutants in such a file, since they parse it too.
 //! - A C# file with a `#line` directive that renumbers lines has no fingerprints: the report's
 //!   locations can't be found in it.
+//! - The C# grammar parses the first branch of an `#if` as code, even one that isn't compiled. If
+//!   that branch has an unclosed brace or text that isn't C#, mutants after it can get another
+//!   function, and with it other IDs. See the docs of `language::csharp`.
 //! - The C# grammar doesn't parse the code after an `#else` or `#elif`. A mutant there has the
 //!   node type `preproc_else` and no name from a function declared in that code, and all places
 //!   with its text in such code of the same function or class count for its occurrence index. So

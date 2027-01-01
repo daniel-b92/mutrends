@@ -597,7 +597,7 @@ fn check_inserted_field(
 }
 
 /// C# expressions that set members of an object, up to their list of members.
-const INITIALIZERS: &[&str] = &["new R", "new()", "b with"];
+const INITIALIZERS: &[&str] = &["new R", "new()", "new", "b with"];
 
 /// Must hold: a lambda in the value of a member that a C# initializer sets is named after the
 /// member, so setting another member to the same lambda above it changes none of its IDs.

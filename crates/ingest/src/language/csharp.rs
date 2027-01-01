@@ -33,6 +33,9 @@
 //!   - Overloads.
 //!   - A static constructor and the instance constructors.
 //!   - Members of the same name in different `extension(…)` blocks of a class.
+//!   - Members of the same name in types that differ only in their type parameters, such as `Result`
+//!     and `Result<T>`.
+//!   - The accessors of a property, indexer or event.
 //! - The grammar doesn't parse the code from an `#else` or `#elif` to the `#endif`. There:
 //!   - A line that looks like such a directive counts as one, even inside a comment or string of
 //!     several lines.

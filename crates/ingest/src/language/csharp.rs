@@ -28,8 +28,11 @@
 //! - A `#line` directive that renumbers lines makes the whole file fail: Stryker.NET reports the
 //!   renumbered lines, and the report doesn't say which lines of the source they are. That goes
 //!   for every branch of an `#if`, also one that isn't compiled.
-//! - Overloads share their name, so a new one above another can take over the `id` of its
-//!   mutant, see `crate::fingerprint`.
+//! - Some members of a type share their name, so a new one above another can take over the `id` of
+//!   its mutant, see `crate::fingerprint`:
+//!   - Overloads.
+//!   - A static constructor and the instance constructors.
+//!   - Members of the same name in different `extension(…)` blocks of a class.
 //! - The grammar doesn't parse the code from an `#else` or `#elif` to the `#endif`. There:
 //!   - A line that looks like such a directive counts as one, even inside a comment or string of
 //!     several lines.

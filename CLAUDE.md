@@ -36,6 +36,10 @@
 - Before finishing a change, run the normal tests, and 20,000 cases of only the properties that are
   new or changed:
   `PROPTEST_CASES=20000 cargo test --release -p mutrends-ingest --test fingerprint_properties -- --exact <property>`
+- `current_state_properties` is a single test for all of its rules, so there is no way to run only
+  the changed one. Run it locally with its normal number of cases, and leave the 20,000 to CI.
+  Only if I ask for them:
+  `PROPTEST_CASES=20000 cargo test --release -p mutrends-store --test current_state_properties`
 - Say in the summary that the full run is still to come in CI. Don't claim that it passed.
 - When the CI job fails, take the seed (the `cc` line) from its log or artifact, add it to the
   `.proptest-regressions` file of that test and reproduce the failure locally before fixing it.

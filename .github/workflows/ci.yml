@@ -68,7 +68,8 @@ jobs:
         id: changes
         run: |
           changed=$(git diff --name-only HEAD^1 HEAD -- \
-            crates/ingest crates/store fixtures Cargo.toml Cargo.lock .github/workflows/ci.yml)
+            crates/archive crates/ingest crates/store fixtures Cargo.toml Cargo.lock \
+            .github/workflows/ci.yml)
           echo "$changed"
           if [ -n "$changed" ]; then echo "relevant=true" >> "$GITHUB_OUTPUT"; fi
       - name: Install Rust

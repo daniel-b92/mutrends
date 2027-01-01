@@ -1,28 +1,36 @@
 //! Finds the syntax node a mutant changed, and the function around it.
 //!
-//! Report locations are counted the way Babel, StrykerJS's parser, counts them: a line ends at
-//! any JavaScript line terminator, also one inside a string, and columns are UTF-16 code units.
-//! Tree-sitter counts bytes and only knows `\n`, so locations are turned into byte offsets here.
+//! Report locations are counted the way the parser of the language's engine counts them: a line
+//! ends at any of its line terminators, also one inside a string, and columns are UTF-16 code
+//! units. Tree-sitter counts bytes and only knows `\n`, so locations are turned into byte offsets
+//! here.
+//!
+//! What differs between the languages is in the `language` module: the grammar, the line
+//! terminators and the names of functions. The docs of its submodules have the rules of each.
 
 use std::ops::Range;
 
-use tree_sitter::{Language, Node, Parser, Tree};
+use tree_sitter::{Node, Parser, Tree};
 
+use crate::language::{self, Language};
 use crate::report::{Location, Position};
 
 /// Why a mutant could not be located.
 #[derive(Debug, thiserror::Error)]
 pub enum LocateError {
-    #[error("unsupported file type: {0:?} (supported: JavaScript and TypeScript)")]
+    #[error("unsupported file type: {0:?} (supported: JavaScript, TypeScript and C#)")]
     UnsupportedFileType(String),
     #[error("location {0:?} is not inside the source")]
     OutOfBounds(Location),
+    #[error("a #line directive renumbers the lines, so the report's locations can't be found")]
+    RenumberedLines,
 }
 
 /// A parsed source file of a report.
 #[derive(Debug)]
 pub struct SourceFile<'a> {
     source: &'a str,
+    language: &'static dyn Language,
     tree: Tree,
     /// Byte offset of the start of each line.
     line_starts: Vec<usize>,
@@ -42,7 +50,8 @@ pub struct MutatedNode<'a> {
     /// Byte range of the node. Differs from `range` if no node spans exactly the mutated code.
     pub node_range: Range<usize>,
     /// Name of the enclosing function or method, qualified by the functions, classes and
-    /// objects around it, such as `Cart.add`. A function counts as enclosing itself, and
+    /// objects around it, such as `Cart.add`. These are the rules of JavaScript and TypeScript;
+    /// those of C# are in the docs of `language::csharp`. A function counts as enclosing itself, and
     /// anonymous functions are left out, with one exception: outside named functions, an
     /// anonymous function that is an argument of a call takes the name of what the call is
     /// assigned to, such as `B` in `const B = memo(() => …)`. Outside any named function this
@@ -56,25 +65,34 @@ pub struct MutatedNode<'a> {
 }
 
 impl<'a> SourceFile<'a> {
-    /// Parses `source`. The extension of `path` selects the grammar.
+    /// Parses `source`. The extension of `path` selects the language.
     ///
     /// Tree-sitter recovers from syntax errors, so invalid code is not rejected.
     pub fn parse(path: &str, source: &'a str) -> Result<Self, LocateError> {
-        let language =
-            language(path).ok_or_else(|| LocateError::UnsupportedFileType(path.to_owned()))?;
+        let language = language::for_path(path)
+            .ok_or_else(|| LocateError::UnsupportedFileType(path.to_owned()))?;
         let mut parser = Parser::new();
         parser
-            .set_language(&language)
+            .set_language(&language.grammar())
             .expect("the grammars are built for this version of tree-sitter");
         let tree = parser
             .parse(source, None)
             .expect("parsing is never cancelled");
 
+        language.check_locations(source, &tree)?;
+
         Ok(Self {
             source,
+            language,
             tree,
-            line_starts: line_starts(source),
+            line_starts: line_starts_of(language, source),
         })
+    }
+
+    /// Whether tree-sitter had to recover from a syntax error.
+    #[cfg(test)]
+    pub(crate) fn has_errors(&self) -> bool {
+        self.tree.root_node().has_error()
     }
 
     /// Finds the node at a mutant's location.
@@ -173,7 +191,7 @@ impl<'a> SourceFile<'a> {
             if units == 0 {
                 return Some(start + i);
             }
-            if is_line_terminator(c) {
+            if self.language.is_line_terminator(c) {
                 return None;
             }
             // Fails for a column in the middle of a surrogate pair.
@@ -190,83 +208,32 @@ impl<'a> SourceFile<'a> {
         // named functions. Inside one, the function around it already tells mutants apart,
         // and the name would depend on the name of a local variable.
         let mut in_named_function = false;
-        let mut name_nodes: Vec<Option<Node>> = ancestors
+        let mut names: Vec<Option<String>> = ancestors
             .iter()
             .rev()
             .map(|&node| {
-                let name = name_of(node).or_else(|| {
-                    (!in_named_function && is_function(node))
-                        .then(|| call_assigned_name(node))
+                let is_function = self.language.is_function(node);
+                let name = self.language.name(self.source, node).or_else(|| {
+                    (!in_named_function && is_function)
+                        .then(|| self.language.call_assigned_name(self.source, node))
                         .flatten()
                 });
-                in_named_function |= name.is_some() && is_function(node);
+                in_named_function |= name.is_some() && is_function;
                 name
             })
             .collect();
-        name_nodes.reverse();
+        names.reverse();
 
-        let mut names = Vec::new();
-        for (node, name) in ancestors.into_iter().zip(name_nodes) {
-            // An object only qualifies what is inside it: a value in `const o = { a: 1 }`
-            // belongs to the function around `o`.
-            if node.kind() == "object" && names.is_empty() {
+        let mut parts: Vec<String> = Vec::new();
+        for (node, name) in ancestors.into_iter().zip(names) {
+            if parts.is_empty() && self.language.names_only_its_content(node) {
                 continue;
             }
-            if let Some(name) = name {
-                names.push(unquoted(&self.tokens(name)).to_owned());
-            }
+            parts.extend(name);
         }
-        names.reverse();
-        (!names.is_empty()).then(|| names.join("."))
+        parts.reverse();
+        (!parts.is_empty()).then(|| parts.join("."))
     }
-
-    /// The code of `node` without the whitespace and comments between its tokens, so that
-    /// `module.exports\n  .f` is `module.exports.f`. Whitespace inside a token, as in a string,
-    /// is kept.
-    fn tokens(&self, node: Node) -> String {
-        let mut text = String::new();
-        let mut at = node.start_byte();
-        // Code between the tokens that no child spans, such as the content of a string in some
-        // grammars, is kept if it is more than whitespace.
-        let push_gap = |text: &mut String, gap: &str| {
-            if !gap.trim().is_empty() {
-                text.push_str(gap);
-            }
-        };
-        for leaf in leaves(node) {
-            push_gap(&mut text, &self.source[at..leaf.start_byte()]);
-            if !leaf.is_extra() {
-                text.push_str(&self.source[leaf.byte_range()]);
-            }
-            at = leaf.end_byte();
-        }
-        push_gap(&mut text, &self.source[at..node.end_byte()]);
-        text
-    }
-}
-
-/// The tokens of `node` in source order, comments included.
-fn leaves(node: Node) -> Vec<Node> {
-    if node.child_count() == 0 || node.is_extra() {
-        return vec![node];
-    }
-    let mut cursor = node.walk();
-    node.children(&mut cursor).flat_map(leaves).collect()
-}
-
-fn language(path: &str) -> Option<Language> {
-    let (_, extension) = path.rsplit_once('.')?;
-    let language = match extension.to_ascii_lowercase().as_str() {
-        "js" | "jsx" | "mjs" | "cjs" => tree_sitter_javascript::LANGUAGE,
-        "ts" | "mts" | "cts" => tree_sitter_typescript::LANGUAGE_TYPESCRIPT,
-        "tsx" => tree_sitter_typescript::LANGUAGE_TSX,
-        _ => return None,
-    };
-    Some(language.into())
-}
-
-pub(crate) fn is_line_terminator(c: char) -> bool {
-    matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
 }
 
 /// The length of the start of `source` that equals `text` once its `\r\n` are turned into `\n`,
@@ -292,110 +259,30 @@ fn matched_len(source: &str, text: &str) -> Option<usize> {
     Some(i)
 }
 
-/// The byte offset at which each line of `source` starts, with lines as a report counts them: see
-/// the module docs.
-pub fn line_starts(source: &str) -> Vec<usize> {
+/// The byte offset at which each line of `source` starts, with lines as a report of the file at
+/// `path` counts them: see the module docs. A file of an unsupported type counts as JavaScript.
+pub fn line_starts(path: &str, source: &str) -> Vec<usize> {
+    line_starts_of(language_or_default(path), source)
+}
+
+/// `line` without the line terminators at its end, as [`line_starts`] takes them.
+pub(crate) fn trim_line_end<'a>(path: &str, line: &'a str) -> &'a str {
+    let language = language_or_default(path);
+    line.trim_end_matches(|c| language.is_line_terminator(c))
+}
+
+fn language_or_default(path: &str) -> &'static dyn Language {
+    language::for_path(path).unwrap_or(&language::Ecmascript::Js)
+}
+
+fn line_starts_of(language: &dyn Language, source: &str) -> Vec<usize> {
     let ends = source.char_indices().filter_map(|(i, c)| {
         let end = i + c.len_utf8();
         // `\r\n` is one terminator, which ends after the `\n`.
         let inside_crlf = c == '\r' && source[end..].starts_with('\n');
-        (is_line_terminator(c) && !inside_crlf).then_some(end)
+        (language.is_line_terminator(c) && !inside_crlf).then_some(end)
     });
     std::iter::once(0).chain(ends).collect()
-}
-
-/// The node holding the name of `node`, if it is a named function, class or object.
-fn name_of(node: Node) -> Option<Node> {
-    match node.kind() {
-        "function_declaration"
-        | "generator_function_declaration"
-        | "method_definition"
-        | "class_declaration"
-        | "abstract_class_declaration" => node.child_by_field_name("name"),
-        // These are usually anonymous and named after what they are assigned to.
-        "function_expression" | "generator_function" | "arrow_function" | "class" | "object" => {
-            node.child_by_field_name("name")
-                .or_else(|| assigned_name(node))
-        }
-        _ => None,
-    }
-}
-
-fn is_function(node: Node) -> bool {
-    matches!(
-        node.kind(),
-        "function_declaration"
-            | "generator_function_declaration"
-            | "method_definition"
-            | "function_expression"
-            | "generator_function"
-            | "arrow_function"
-    )
-}
-
-/// `name` without the quotes of a key such as `'add'`.
-fn unquoted(name: &str) -> &str {
-    let quotes = ['"', '\''];
-    name.strip_prefix(quotes)
-        .and_then(|name| name.strip_suffix(quotes))
-        .unwrap_or(name)
-}
-
-/// The name of the variable, property or field that `value` is assigned to.
-fn assigned_name(value: Node) -> Option<Node> {
-    let value = with_wrappers(value);
-    let parent = value.parent()?;
-    let (name_field, value_field) = match parent.kind() {
-        "variable_declarator" | "public_field_definition" => ("name", "value"),
-        "field_definition" => ("property", "value"),
-        "pair" => ("key", "value"),
-        // The augmented one is for `f ??= () => {}`.
-        "assignment_expression" | "augmented_assignment_expression" => ("left", "right"),
-        _ => return None,
-    };
-    if parent.child_by_field_name(value_field) != Some(value) {
-        return None;
-    }
-    // Destructuring takes the value apart, so the pattern does not name it.
-    parent
-        .child_by_field_name(name_field)
-        .filter(|name| !matches!(name.kind(), "object_pattern" | "array_pattern"))
-}
-
-/// The name of the variable, property or field that a call is assigned to, if `function` is an
-/// argument of that call, as in `const B = memo(() => …)`. The call may be an argument of
-/// another call, as in `memo(forwardRef(() => …))`.
-fn call_assigned_name(function: Node) -> Option<Node> {
-    let mut value = function;
-    loop {
-        let arguments = with_wrappers(value).parent()?;
-        let call = arguments.parent()?;
-        if arguments.kind() != "arguments"
-            || call.kind() != "call_expression"
-            || call.child_by_field_name("arguments") != Some(arguments)
-        {
-            // `value` is no argument. That is the end, unless it is a call itself.
-            return (value != function).then(|| assigned_name(value)).flatten();
-        }
-        value = call;
-    }
-}
-
-/// The outermost node around `value` that still evaluates to it, such as `(value) as T`.
-fn with_wrappers(mut value: Node) -> Node {
-    while let Some(parent) = value.parent()
-        && matches!(
-            parent.kind(),
-            "parenthesized_expression"
-                | "as_expression"
-                | "satisfies_expression"
-                | "type_assertion"
-                | "non_null_expression"
-        )
-    {
-        value = parent;
-    }
-    value
 }
 
 #[cfg(test)]

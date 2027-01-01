@@ -300,8 +300,8 @@ use crate::retire::Retirement;
 /// The version of the database. Raise it whenever the same archive gives another one, so
 /// that readers can ask for a rebuild: if the schema, the matching, the fingerprints, the choice of
 /// the bases, the rules of the current state or those for reused results
-/// ([`mutrends_ingest::scope`]) change.
-pub const DB_VERSION: u32 = 6;
+/// ([`mutrends_ingest::scope`]) change, or if a language is added, whose files were skipped before.
+pub const DB_VERSION: u32 = 7;
 
 // New fingerprints give other mutants: raise `DB_VERSION` along with them.
 const _: () = assert!(mutrends_ingest::fingerprint::VERSION == 1);

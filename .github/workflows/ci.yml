@@ -39,3 +39,57 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Test
         run: cargo test --workspace --locked
+
+  # Many more cases than the default of the `check` job, to find rare failures.
+  properties:
+    if: github.event_name == 'pull_request'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - package: mutrends-ingest
+            test: fingerprint_properties
+          - package: mutrends-store
+            test: current_state_properties
+    name: properties (${{ matrix.test }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    # Only the newest commit of a pull request counts.
+    concurrency:
+      group: properties-${{ matrix.test }}-${{ github.ref }}
+      cancel-in-progress: true
+    steps:
+      # The merge commit and its parents. The first parent is the base branch.
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+      # Not a `paths` filter: a required check that never starts blocks the pull request.
+      - name: Look for relevant changes
+        id: changes
+        run: |
+          changed=$(git diff --name-only HEAD^1 HEAD -- \
+            crates/archive crates/ingest crates/store fixtures Cargo.toml Cargo.lock \
+            .github/workflows/ci.yml)
+          echo "$changed"
+          if [ -n "$changed" ]; then echo "relevant=true" >> "$GITHUB_OUTPUT"; fi
+      - name: Install Rust
+        if: steps.changes.outputs.relevant == 'true'
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: Test with 20,000 cases
+        if: steps.changes.outputs.relevant == 'true'
+        env:
+          PROPTEST_CASES: 20000
+        run: cargo test --release --locked -p ${{ matrix.package }} --test ${{ matrix.test }}
+      - name: Show the seeds of the failures
+        if: failure()
+        run: |
+          git add --intent-to-add -- crates
+          git diff -- '*.proptest-regressions'
+      - name: Save the seeds of the failures
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: seeds-${{ matrix.test }}
+          path: crates/**/*.proptest-regressions

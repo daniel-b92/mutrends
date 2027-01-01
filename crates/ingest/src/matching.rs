@@ -63,7 +63,8 @@
 //!   and it has at least 3 lines and 20 letters and digits. So do several that follow each other, also
 //!   if they move to different files, under two conditions: those that move to the same one shift by the
 //!   same width, and all lines between the first and the last one of each are blank or indented more
-//!   than these two. None of their mutants goes to another one.
+//!   than these two. None of their mutants goes to another one. With braces on their own lines, as is
+//!   usual in C#, the second condition doesn't hold, so keeping them is not guaranteed there.
 //! - **Nothing pairs across files** if the block stays in the old file, if a second file reads the
 //!   same as the one it is in, before or after, if [`Changes`] doesn't list one of the two files, or
 //!   if the report leaves out the modified or renamed file the block was in.
@@ -110,7 +111,9 @@
 //! - for a mutant whose lines aren't all in one block,
 //! - at the end of a function, if the one that followed it moves to another file, below one that ends
 //!   the same way, and that end has a line that is indented no more than the closing bracket, such as
-//!   the text of a template literal that spans lines,
+//!   the text of a template literal that spans lines. The function that it moves below can lose the
+//!   mutants at its end the same way. A brace on its own line is such a line too: then this happens
+//!   if the two ends are the same from that brace on, as with two functions that have the same body,
 //! - out of a file that the report leaves out. StrykerJS leaves out a file without mutants, and a
 //!   run limited to a diff often has no file whose lines were only removed.
 //! - in uncommitted changes, or between commits that the repository doesn't have.

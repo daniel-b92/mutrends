@@ -45,7 +45,8 @@ The report still has each file's source and each mutant's location, mutator and 
 own path, mutants only match in a file that git takes for renamed (`renamed`) or in lines that moved
 to another file (`moved`). The mutants of files that only one report has are counted in `only-old`
 and `only-new`, also those that match through a rename. A file of an unsupported type, such as
-`App.vue`, is skipped: its mutants are counted apart, and `skipped` is the number of such files.
+`App.vue`, or a C# file with a `#line` directive that renumbers lines is skipped: its
+mutants are counted apart, and `skipped` is the number of such files.
 
 ## Setup
 
@@ -95,7 +96,7 @@ hunks.
   that aren't skipped, that matched at their path.
 - *Only old* / *only new*: mutants in files that only the old or only the new report has, without
   skipped files.
-- *Skipped*: files of an unsupported type.
+- *Skipped*: files of an unsupported type, or C# files with renumbered lines.
 - *Outside*: unmatched mutants that no diff hunk touches on any of their lines. Each one would need
   a look. Unmatched mutants that a hunk touches are expected.
 

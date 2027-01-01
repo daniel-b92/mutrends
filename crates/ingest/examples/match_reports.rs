@@ -9,8 +9,10 @@
 //! matched at once, as the rebuild of the database does, and the matches are counted by where the
 //! partner is: at the same path, in a renamed file, or in another file that its lines moved to.
 //! Mutants in a file that only one report has (added, deleted, renamed or moved) are counted apart,
-//! too. So are those in a file of an unsupported type, such as `App.vue`. Each such file is listed.
-//! A mutant outside its file's source is an error, since the report or `locate` must be wrong.
+//! too. So are those in a file that can't have fingerprints: one of an unsupported type, such as
+//! `App.vue`, or a C# file with a `#line` directive that renumbers lines. Each such file is listed,
+//! and skipped in both reports, even if only one of them has the directive. A mutant outside its
+//! file's source is an error, since the report or `locate` must be wrong.
 //!
 //! `DIFF` is optional: the output of
 //!
@@ -46,7 +48,7 @@
 //! the smallest blocks first, so that they can be reviewed.
 //!
 //! A listed mutant has the line and column of the report. Git counts other lines if the file has a
-//! carriage return without `\n`, U+2028 or U+2029.
+//! carriage return without `\n`, U+2028 or U+2029, or, in C#, U+0085.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -105,7 +107,7 @@ fn main() -> ExitCode {
 
 struct Comparison {
     totals: Totals,
-    /// One line per file of an unsupported type.
+    /// One line per file that can't have fingerprints.
     skipped: Vec<String>,
     /// The unmatched mutants outside every hunk.
     outside: Vec<String>,
@@ -143,7 +145,9 @@ fn compare(before: &Report, after: &Report, diff: Option<&Diff>) -> Comparison {
             let fingerprints = file.map(|file| fingerprint_file(path, file)).transpose();
             match fingerprints {
                 Ok(fingerprints) => Ok(fingerprints),
-                Err(error @ LocateError::UnsupportedFileType(_)) => Err(error),
+                Err(
+                    error @ (LocateError::UnsupportedFileType(_) | LocateError::RenumberedLines),
+                ) => Err(error),
                 // Skipping the file would hide a bug: the rates leave out skipped files.
                 Err(error) => panic!("{path} in the {report} report: {error}"),
             }
@@ -153,7 +157,8 @@ fn compare(before: &Report, after: &Report, diff: Option<&Diff>) -> Comparison {
             fingerprinted("new", files[1]),
         ) {
             (Ok(old_fp), Ok(new_fp)) => (old_fp, new_fp),
-            // The type only depends on the path, so the error is the same for both reports.
+            // Without fingerprints on one side, the mutants of the other can't match at this path
+            // and would count as removed or added. So the file is skipped in both reports.
             (Err(error), _) | (_, Err(error)) => {
                 totals.skipped_before += count(files[0]);
                 totals.skipped_after += count(files[1]);
@@ -247,7 +252,7 @@ fn compare(before: &Report, after: &Report, diff: Option<&Diff>) -> Comparison {
         totals.removed += unmatched_old.clone().count();
         let Some(diff) = diff else { continue };
         let file_hunks = diff.files.get(path);
-        let lines = [old_file, new_file].map(|file| Lines::new(&file.file.source));
+        let lines = [old_file, new_file].map(|file| Lines::new(path, &file.file.source));
         let mut check = |side: Side, file: &FileResult, index: usize| {
             let mutant = &file.mutants[index];
             let ranges = file_hunks.map(|h| match side {
@@ -302,7 +307,8 @@ fn describe_moved(before: (&str, &FileResult, usize), after: (&str, &FileResult,
     let (old_path, old_file, i) = before;
     let (new_path, new_file, j) = after;
     let (old, new) = (&old_file.mutants[i], &new_file.mutants[j]);
-    let lines = [old_file, new_file].map(|file| Lines::new(&file.source));
+    let lines = [(old_path, old_file), (new_path, new_file)]
+        .map(|(path, file)| Lines::new(path, &file.source));
     let block = block_size(
         (&old_file.source, lines[0].git_line(old.location.start.line)),
         (&new_file.source, lines[1].git_line(new.location.start.line)),
@@ -371,9 +377,9 @@ struct Totals {
     /// Mutants in a file that only the new report has: added, renamed or moved. Without those in a
     /// skipped file.
     only_after: usize,
-    /// Mutants of the old report in a file of an unsupported type.
+    /// Mutants of the old report in a skipped file.
     skipped_before: usize,
-    /// Mutants of the new report in a file of an unsupported type.
+    /// Mutants of the new report in a skipped file.
     skipped_after: usize,
     id_disagrees: usize,
     removed_inside: usize,
@@ -456,7 +462,7 @@ fn describe(side: Side, path: &str, lines: &Lines, mutant: &Mutant) -> String {
 }
 
 /// The lines of a source, as the report counts them and as git does. A report also ends a line at
-/// a carriage return without `\n` and at U+2028 and U+2029, also inside a string.
+/// a carriage return without `\n` and at U+2028 and U+2029, also inside a string, and in C# at U+0085.
 struct Lines<'a> {
     source: &'a str,
     /// Where each line of the report starts.
@@ -466,11 +472,11 @@ struct Lines<'a> {
 }
 
 impl<'a> Lines<'a> {
-    fn new(source: &'a str) -> Self {
+    fn new(path: &str, source: &'a str) -> Self {
         let after_line_feeds = source.match_indices('\n').map(|(at, _)| at + 1);
         Self {
             source,
-            report: line_starts(source),
+            report: line_starts(path, source),
             git: std::iter::once(0).chain(after_line_feeds).collect(),
         }
     }
@@ -844,7 +850,7 @@ index 3333333..0000000
         let files: serde_json::Map<_, _> = files
             .iter()
             .map(|&(path, source, line)| {
-                let text = line_starts(source)[line as usize - 1];
+                let text = line_starts(path, source)[line as usize - 1];
                 let column = source[text..].find("1 > 0").unwrap() + 1;
                 let file = json!({
                     "language": "javascript",
@@ -925,6 +931,36 @@ index 3333333..0000000
                 r#"skipped App.vue: unsupported file type: "App.vue""#,
                 r#"skipped gone.vue: unsupported file type: "gone.vue""#,
             ]
+        );
+    }
+
+    #[test]
+    fn files_with_renumbered_lines_are_skipped() {
+        let (plain, renumbered) = ("var x = 1 > 0;\n", "#line 200\nvar x = 1 > 0;\n");
+        let before = report(&[
+            ("Both.cs", renumbered, 2),
+            ("New.cs", plain, 1),
+            ("Old.cs", renumbered, 2),
+            ("Plain.cs", plain, 1),
+        ]);
+        let after = report(&[
+            ("Both.cs", renumbered, 2),
+            ("New.cs", renumbered, 2),
+            ("Old.cs", plain, 1),
+            ("Plain.cs", plain, 1),
+        ]);
+
+        let comparison = compare(&before, &after, None);
+
+        let totals = comparison.totals;
+        assert_eq!((totals.skipped_before, totals.skipped_after), (3, 3));
+        assert_eq!((totals.only_before, totals.only_after), (0, 0));
+        assert_eq!((totals.removed, totals.added), (0, 0));
+        assert_eq!(totals.same_id, 1);
+        let error = LocateError::RenumberedLines;
+        assert_eq!(
+            comparison.skipped,
+            ["Both.cs", "New.cs", "Old.cs"].map(|path| format!("skipped {path}: {error}"))
         );
     }
 

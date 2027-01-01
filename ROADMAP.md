@@ -210,11 +210,10 @@ archive nor SQLite.
   - Done in `crates/ingest/src/fingerprint.rs`: SHA-256 over length-prefixed fields, with a
     version in every hash (`VERSION`). `Fingerprint` has a strict `id` and a `fuzzy_key` (without
     path, function or index). The grammars are pinned with `=`, because they decide the IDs. The call
-    naming is in `call_assigned_name` in `locate.rs`.
+    naming is in `call_assigned_name` of each language in `crates/ingest/src/language/`.
   - The module docs of `fingerprint.rs` list what is guaranteed, what is best effort and what
     is a known limitation. `crates/ingest/tests/fingerprint_properties.rs` checks the
-    guarantees with property tests. Run more cases with `PROPTEST_CASES=20000 cargo test
-    --release -p mutrends-ingest --test fingerprint_properties`.
+    guarantees with property tests. CI runs them with 20,000 cases, see `CLAUDE.md`.
   - History must follow the matching, not the `id`: an identical place inserted above shifts
     the occurrence index, so a new mutant can get an old one's `id`.
   - Limits, accepted for now:

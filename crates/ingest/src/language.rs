@@ -60,8 +60,21 @@ pub(crate) fn for_path(path: &str) -> Option<&'static dyn Language> {
 /// `module.exports\n  .f` is `module.exports.f`. Whitespace inside a token, as in a string, is
 /// kept.
 fn tokens(source: &str, node: Node) -> String {
+    joined_tokens(source, node, false)
+}
+
+/// Like [`tokens`], but with one space between two words, such as those of `int a`.
+fn spaced_tokens(source: &str, node: Node) -> String {
+    joined_tokens(source, node, true)
+}
+
+fn joined_tokens(source: &str, node: Node, space_words: bool) -> String {
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
     let mut text = String::new();
     let mut at = node.start_byte();
+    // Whether whitespace or a comment was left out since the end of `text`. Tokens without any
+    // between them, such as the parts of a string around an escape sequence, get no space.
+    let mut left_out = false;
     // Code between the tokens that no child spans, such as the content of a string in some
     // grammars, is kept if it is more than whitespace.
     let push_gap = |text: &mut String, gap: &str| {
@@ -71,8 +84,18 @@ fn tokens(source: &str, node: Node) -> String {
     };
     for leaf in leaves(node) {
         push_gap(&mut text, &source[at..leaf.start_byte()]);
+        left_out |= at < leaf.start_byte() || leaf.is_extra();
         if !leaf.is_extra() {
-            text.push_str(&source[leaf.byte_range()]);
+            let token = &source[leaf.byte_range()];
+            if space_words
+                && left_out
+                && text.ends_with(is_word)
+                && token.starts_with(|c| is_word(c) || c == '@')
+            {
+                text.push(' ');
+            }
+            text.push_str(token);
+            left_out = false;
         }
         at = leaf.end_byte();
     }

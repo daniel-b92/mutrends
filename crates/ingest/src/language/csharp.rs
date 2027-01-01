@@ -16,6 +16,8 @@
 //! - The `checked` form of an operator has that in its name, as in `Cart.operator checked +`.
 //! - A member that implements an interface explicitly has its name in front, as in
 //!   `Cart.IList.Add`.
+//! - Whitespace and comments in a name don't count, except that two words keep a space between them,
+//!   as in `Cart.operator (int a,int b)`.
 //! - Accessors add no part: the property or event is enough.
 //! - A lambda or anonymous method is named after the variable, field or member it is assigned to.
 //!   Outside named functions, one that is an argument of a call or constructor takes the name of
@@ -43,7 +45,7 @@
 
 use tree_sitter::{Node, Tree};
 
-use super::{Language, tokens};
+use super::{Language, spaced_tokens};
 use crate::locate::LocateError;
 
 #[derive(Debug)]
@@ -84,7 +86,7 @@ impl Language for CSharp {
     }
 
     fn name(&self, source: &str, node: Node) -> Option<String> {
-        let field = |field: &str| Some(tokens(source, node.child_by_field_name(field)?));
+        let field = |field: &str| Some(spaced_tokens(source, node.child_by_field_name(field)?));
         let name = match node.kind() {
             "class_declaration"
             | "struct_declaration"
@@ -106,7 +108,7 @@ impl Language for CSharp {
             }
             "indexer_declaration" => Some(explicit_interface(source, node) + "this[]"),
             "lambda_expression" | "anonymous_method_expression" => {
-                assigned_name(node).map(|name| tokens(source, name))
+                assigned_name(node).map(|name| spaced_tokens(source, name))
             }
             _ => None,
         };
@@ -122,7 +124,7 @@ impl Language for CSharp {
                 return (value != function)
                     .then(|| assigned_name(value))
                     .flatten()
-                    .map(|name| tokens(source, name));
+                    .map(|name| spaced_tokens(source, name));
             };
             value = call;
         }
@@ -181,7 +183,7 @@ fn explicit_interface(source: &str, member: Node) -> String {
     member
         .children(&mut cursor)
         .find(|child| child.kind() == "explicit_interface_specifier")
-        .map(|interface| tokens(source, interface))
+        .map(|interface| spaced_tokens(source, interface))
         .unwrap_or_default()
 }
 
@@ -358,6 +360,14 @@ mod tests {
                 Some("C.operator int"),
             ),
             (
+                "class C { public static implicit operator (int a, N.T<U> @b)(C c) => F(x > 0); }",
+                Some("C.operator (int a,N.T<U>@b)"),
+            ),
+            (
+                "class C { public static implicit operator ( int/* c */a,\n  int\n b )(C c) => F(x > 0); }",
+                Some("C.operator (int a,int b)"),
+            ),
+            (
                 "class C { public static C operator checked -(C a) => F(x > 0); }",
                 Some("C.operator checked -"),
             ),
@@ -382,6 +392,10 @@ mod tests {
             ("bool L() => x > 0;", Some("L")),
             ("class C { void I.M() { var y = x > 0; } }", Some("C.I.M")),
             ("class C { bool I<T>.P => x > 0; }", Some("C.I<T>.P")),
+            (
+                "class C { bool I<(int a, int b)>.P => x > 0; }",
+                Some("C.I<(int a,int b)>.P"),
+            ),
             (
                 "class C { bool I.this[int x] => x > 0; }",
                 Some("C.I.this[]"),
@@ -411,6 +425,15 @@ mod tests {
             (
                 "class C { R r = b with { G = 1, H = (F)(x => x > 0) }; }",
                 Some("C.H"),
+            ),
+            // No space inside a string, also where an escape sequence splits it.
+            (
+                "class C { void M() { d[\"a\\tb c\"] = x => x > 0; } }",
+                Some("C.M.d[\"a\\tb c\"]"),
+            ),
+            (
+                "class C { void M() { d[new K()] = x => x > 0; } }",
+                Some("C.M.d[new K()]"),
             ),
             ("var f = (Func<int, bool>)((x) => x > 0);", Some("f")),
             ("Func<int, bool> f = (x => x > 0)!;", Some("f")),

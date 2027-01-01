@@ -521,6 +521,43 @@ fn check_checked_operator(
     Ok(())
 }
 
+/// Elements of a C# tuple type, as a type and maybe a name. Some only differ in where a word ends.
+const TUPLE_ELEMENTS: &[&[&str]] = &[
+    &["A"],
+    &["AB"],
+    &["A", "B"],
+    &["A", "BC"],
+    &["AB", "C"],
+    &["ABC"],
+    &["A[]", "B"],
+];
+
+/// What can be between two words in C#.
+const WORD_GAPS: &[&str] = &[" ", "  ", "\n", " /* c */ ", "/* c */"];
+
+/// Must hold: conversions to different C# types have different names, so adding one above another
+/// with the same code changes none of that one's IDs. Nor does formatting its type.
+fn check_inserted_conversion(
+    statements: &[&str],
+    old_type: &[&[&str]],
+    new_type: &[&[&str]],
+    gap: &str,
+) -> Result<(), TestCaseError> {
+    let declare = |elements: &[&[&str]], gap: &str| {
+        let elements: Vec<_> = elements.iter().map(|words| words.join(gap)).collect();
+        let to = elements.join(", ");
+        let body = indented(statements, 1);
+        format!("public static implicit operator ({to})(C c)\n{{\n{body}}}\n")
+    };
+    let class = |members: &str| format!("class C\n{{\n{members}}}\n");
+    let old = csharp_ids(&class(&declare(old_type, " ")));
+    let new = csharp_ids(&class(&(declare(new_type, " ") + &declare(old_type, gap))));
+
+    // The mutants are in source order, so those of the old conversion come last.
+    prop_assert_eq!(&old[..], &new[new.len() - old.len()..]);
+    Ok(())
+}
+
 /// C# code around a value that keeps the name of the field it is assigned to. It has none of the
 /// `CSHARP_TEXTS`, since a mutant outside of the lambda belongs to the class.
 const FIELD_VALUES: &[(&str, &str)] = &[
@@ -2004,6 +2041,18 @@ proptest! {
         operator in select(CHECKED_OPERATORS),
     ) {
         check_checked_operator(&statements, operator)?;
+    }
+
+    #[test]
+    fn csharp_conversions_to_other_types_change_no_id(
+        statements in prop::collection::vec(select(CSHARP_STATEMENTS), 1..4),
+        (old_type, new_type) in {
+            let to = || prop::collection::vec(select(TUPLE_ELEMENTS), 2..4);
+            (to(), to()).prop_filter("the same type", |(old, new)| old != new)
+        },
+        gap in select(WORD_GAPS),
+    ) {
+        check_inserted_conversion(&statements, &old_type, &new_type, gap)?;
     }
 
     #[test]

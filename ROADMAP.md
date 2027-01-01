@@ -452,12 +452,22 @@ to prove that another language and engine fit, so it doesn't depend on Python.
     functions that move together doesn't cover braces on their own lines, which C# usually has:
     functions with the same body can lose the history of mutants. It is a known limitation in
     `matching.rs`. How much that costs on real code needs measuring on real reports.
-- [ ] Ingest Stryker.NET reports, with a small mapping per engine next to the ingest core
+- [x] Ingest Stryker.NET reports, with a small mapping per engine next to the ingest core
   - Its paths of mutated files are absolute: make them relative to the repo root, as for test files.
   - With `--since`, mutants it didn't test are `Ignored`, with the `statusReason` "Removed by since
     filter". They are "not tested this run" (key decision 3), not a new status.
   - The scope can't tell which results are fresh: it tests all mutants of a changed file, and those whose
     tests changed. Its `statusReason` can.
+  - The mapping is `crates/ingest/src/engine/stryker_net.rs`. It is applied when a report is parsed,
+    so `ingest` and `rebuild` didn't change for it. The archive keeps the report as it was. The one
+    addition to the core: a result can say itself whether it was reused (`Mutant::reused`).
+  - The `projectRoot` of Stryker.NET is the directory of the mutated project, not the one it ran in.
+    So the run directory of its reports is where that one is.
+  - `--mutate` can put a placeholder in place of an excluded file, which `ingest` refused. It is left
+    out.
+  - Checked with real reports of Stryker.NET 5.2.0, see `fixtures/stryker-net-sample`. They also
+    showed that its disk baseline finds no file: it looks for relative paths, but writes absolute
+    ones.
 - [ ] Wrapper mode `mutrends run -- <engine cmd>` with engine presets
       (StrykerJS, Stryker.NET: report path, scope from arguments)
   - Close a gap of explicit ingest (task 8): it reads the git state after the engine ran, so a
@@ -473,6 +483,8 @@ to prove that another language and engine fit, so it doesn't depend on Python.
   - `--since:main` of Stryker.NET compares with the tip of `main`, but `--base` with the merge base.
     Pass the merge base's commit ID, or warn.
 - [ ] Review the abstraction and refactor where needed
+  - The rules of StrykerJS for reused results are still in `crates/ingest/src/scope.rs`, not in a
+    mapping next to the one of Stryker.NET.
 
 **Done when:** a new engine/language only needs a new tree-sitter grammar and, at most,
 a small mapping layer – the ingest core is untouched.

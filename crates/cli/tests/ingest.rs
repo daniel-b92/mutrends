@@ -1347,3 +1347,130 @@ fn a_file_in_a_submodule_is_in_scope_as_a_whole() {
     let scope = repo.only_run().metadata.scope.unwrap();
     assert_eq!(scope, [scoped("lib/src/a.js", None)]);
 }
+
+const CSHARP: &str = "class A\n{\n    int F(int a) => a + 1;\n}\n";
+
+/// A report as Stryker.NET writes it, made in `root`, with one mutant in the project `App` and one
+/// in a file outside of it. `status` and `reason` are those of both.
+fn stryker_net(root: &Path, status: &str, reason: &str) -> Vec<u8> {
+    let file = json!({
+        "language": "cs",
+        "source": CSHARP,
+        "mutants": [{
+            "id": "0",
+            "mutatorName": "Arithmetic mutation",
+            "replacement": "a - 1",
+            "location": {
+                "start": { "line": 3, "column": 21 },
+                "end": { "line": 3, "column": 26 }
+            },
+            "status": status,
+            "statusReason": reason
+        }]
+    });
+    let excluded = json!({
+        "language": "none",
+        "source": "File ignored by mutate filter",
+        "mutants": []
+    });
+    let path = |path: &str| root.join(path).to_str().unwrap().to_string();
+    let mut files = serde_json::Map::new();
+    files.insert(path("App/A.cs"), file.clone());
+    files.insert(path("Shared/B.cs"), file);
+    files.insert(path("App/Excluded/C.cs"), excluded);
+    bytes(&json!({
+        "schemaVersion": "2",
+        "projectRoot": path("App"),
+        "files": files
+    }))
+}
+
+/// A repository with the files of [`stryker_net`], and a test project.
+fn csharp_repo() -> Repo {
+    let repo = Repo::new(&["App.Tests/Tests.cs"]);
+    for path in ["App/A.cs", "Shared/B.cs", "App/Excluded/C.cs"] {
+        write(repo.path(), path, CSHARP);
+    }
+    commit_all(repo.path());
+    repo
+}
+
+/// The status and the run that tested it of each mutant in the current state, by path.
+fn current_state(repo: &Repo) -> Vec<(String, String, Option<i64>)> {
+    succeeded(&repo.mutrends("", &["rebuild"]));
+    let db = rusqlite::Connection::open(repo.path().join(".mutrends/history.db")).unwrap();
+    let mut query = db
+        .prepare(
+            "SELECT path, c.status, tested_run_id FROM current_state c
+             JOIN results r ON r.run_id = reported_run_id AND r.mutant_id = c.mutant_id
+             JOIN files ON files.id = file_id ORDER BY path",
+        )
+        .unwrap();
+    let rows = query.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)));
+    rows.unwrap().map(Result::unwrap).collect()
+}
+
+fn expected(status: &str, tested: Option<i64>) -> Vec<(String, String, Option<i64>)> {
+    ["App/A.cs", "Shared/B.cs"]
+        .map(|path| (path.to_string(), status.to_string(), tested))
+        .to_vec()
+}
+
+#[test]
+fn a_stryker_net_report_with_absolute_paths_is_ingested() {
+    let repo = csharp_repo();
+    let root = fs::canonicalize(repo.path()).unwrap();
+    let report = stryker_net(&root, "Killed", "");
+    let engine = ["--engine", "stryker.net"];
+
+    // From the test project, where the engine runs.
+    let summary = succeeded(&repo.ingest_in("App.Tests", &report, &engine, &[]));
+
+    let run = repo.only_run();
+    assert_eq!(run.report, report);
+    assert_eq!(run.metadata.run_dir, "App");
+    assert!(!run.metadata.dirty);
+    assert!(
+        summary.contains("report:   2 mutants in 2 files"),
+        "{summary}"
+    );
+    assert_eq!(current_state(&repo), expected("Killed", Some(1)));
+
+    // `--since` with nothing changed, on the next commit.
+    write(repo.path(), "README.md", "read me\n");
+    commit_all(repo.path());
+    let report = stryker_net(&root, "Ignored", "Removed by since filter");
+
+    let summary = succeeded(&repo.ingest_in("App.Tests", &report, &engine, &[]));
+
+    assert!(summary.contains("statuses: 2 Pending"), "{summary}");
+    assert_eq!(current_state(&repo), expected("Killed", Some(1)));
+}
+
+#[test]
+fn mutants_that_only_since_left_out_were_never_tested() {
+    let repo = csharp_repo();
+    let root = fs::canonicalize(repo.path()).unwrap();
+    let report = stryker_net(&root, "Ignored", "Removed by since filter");
+
+    succeeded(&repo.ingest(&report, &["--engine", "stryker.net"]));
+
+    assert_eq!(current_state(&repo), expected("Pending", None));
+}
+
+#[test]
+fn a_stryker_net_report_from_another_machine_needs_the_project_directory() {
+    let repo = csharp_repo();
+    let report = stryker_net(Path::new("/ci/build"), "Killed", "");
+    let engine = ["--engine", "stryker.net"];
+
+    let error = refused(&repo, &repo.ingest(&report, &engine));
+    assert!(error.contains("\"../Shared/B.cs\""), "{error}");
+    assert!(error.contains("as --run-dir"), "{error}");
+
+    let args = ["--engine", "stryker.net", "--run-dir", "App"];
+    succeeded(&repo.ingest(&report, &args));
+
+    assert_eq!(repo.only_run().metadata.run_dir, "App");
+    assert_eq!(current_state(&repo), expected("Killed", Some(1)));
+}

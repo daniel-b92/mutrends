@@ -42,7 +42,7 @@ without Stryker.NET:
 | `killedBy` differs between two runs for 80 of the 193 killed mutants | A kill matrix from one run is incomplete |
 | No `framework` and no `config` | The version of the engine isn't in the report, nor whether it was a diff run |
 | No `duration` | No cost per kill |
-| Files excluded with `--mutate` are included with their source, and their mutants are `Ignored` | Nothing to do |
+| Files excluded with `--mutate` are included with their source, and their mutants are `Ignored` | Only so for files at the top of the project. Others have a placeholder as their source, which `ingest` leaves out, see `fixtures/stryker-net-sample` |
 
 ## `--since`
 

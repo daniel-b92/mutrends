@@ -142,8 +142,8 @@ impl Observations {
         let Some(Counted { key, diff }) = self.timeline.runs[run] else {
             return;
         };
-        // Stryker.NET reports every mutant outside its `--since` diff like that, so it says nothing.
-        // The run of the chain that has the mutant always has a result.
+        // It may only mean that the mutant is outside the diff, so it says nothing. The run of the
+        // chain that has the mutant always has a result.
         if diff && status == MutantStatus::Ignored {
             return;
         }

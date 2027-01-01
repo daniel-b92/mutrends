@@ -2,7 +2,7 @@
 
 **Mutation testing with memory.** History and analytics for mutation testing, for any engine.
 
-> **Status:** early development (phase 1 of the [roadmap](ROADMAP.md)). It can collect reports
+> **Status:** early development (phase 2 of the [roadmap](ROADMAP.md)). It can collect reports
 > and build a history database from them, but it has no commands to query that history yet.
 
 ## Why
@@ -56,8 +56,8 @@ says it was incremental. In CI, this needs enough of the history to reach that c
 versions of the changed files: run `git diff origin/main...HEAD` before `ingest`, which fetches
 them.
 
-If another engine than StrykerJS reused earlier results, pass `--mode incremental` as well: unless
-its report has an `incremental` option, they count as results of this run otherwise.
+If another engine than StrykerJS or Stryker.NET reused earlier results, pass `--mode incremental` as
+well: unless its report has an `incremental` option, they count as results of this run otherwise.
 
 On your main branch, `origin/main` is the commit you just pushed, so nothing differs from it. Name
 the commit before the push instead, for example in GitHub Actions:
@@ -81,6 +81,28 @@ Each work tree has its own archive. If you use `git worktree`, copy the files in
 `.mutrends/archive/` to the archive of another work tree before you remove one: `git worktree
 remove` deletes them without a warning.
 
+### Stryker.NET
+
+Stryker.NET writes each report to a new directory unless you give one:
+
+```sh
+(cd test/MyApp.Tests && dotnet stryker --reporter json --output ../../StrykerOutput/latest)
+mutrends ingest StrykerOutput/latest/reports/mutation-report.json --engine stryker.net
+```
+
+With `--since`, give it the commit ID of the merge base, such as
+`--since:$(git merge-base origin/main HEAD)`: it compares with the target itself, while `--base`
+takes the commit where your branch left it. Its report still has all mutants, and those it didn't
+test are stored as `Pending`, so they keep their earlier status. So on your main branch, ingest it
+with `--mode incremental`: the run is then part of the history. If you limit a run with `--mutate`
+instead, ingest it with `--mode diff`, or what it left out counts as ignored.
+
+A report made on another machine, such as a CI artifact, may need `--run-dir`: give it the directory
+of the mutated project, or of the solution if there are several projects. That is where its
+`projectRoot` is in your repository, not the directory Stryker.NET ran in.
+
+### The database
+
 Then build the database from all runs so far:
 
 ```sh
@@ -90,7 +112,8 @@ mutrends rebuild
 It creates `.mutrends/history.db`, an SQLite database with the runs, commits, mutants and one
 result per mutant and run. A result that an incremental run of StrykerJS took over from an earlier
 one is marked as `reused`: it says nothing about that run, and it can be out of date. Before
-StrykerJS 10.1, this only works for results from outside the diff. The database is only a cache: run
+StrykerJS 10.1, this only works for results from outside the diff. So is a result that Stryker.NET
+took from a baseline. The database is only a cache: run
 `rebuild` again after new runs, and delete it whenever you like.
 
 The table `current_state` says what holds now for each mutant of your main branch: its last known
@@ -191,7 +214,7 @@ JSON format, which several engines can write.
 | Language | Engine | Status |
 |---|---|---|
 | JavaScript / TypeScript | [StrykerJS](https://stryker-mutator.io/) | Reports can be ingested (phase 1) |
-| C# | [Stryker.NET](https://github.com/stryker-mutator/stryker-net) | Planned (phase 2) |
+| C# | [Stryker.NET](https://github.com/stryker-mutator/stryker-net) | Reports can be ingested (phase 2) |
 
 ## Development
 
